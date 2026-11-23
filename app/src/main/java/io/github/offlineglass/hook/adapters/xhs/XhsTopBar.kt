@@ -196,6 +196,7 @@ internal object XhsTopBar {
         var nativeOrder = emptyList<View>()
         var menuSource: View? = null
         var searchSource: View? = null
+        private var searchChrome: XhsSearchChrome? = null
         var channelSource: View? = null
         var channelRow: View? = null
         private val channelSelection = XhsTopChannel()
@@ -325,7 +326,11 @@ internal object XhsTopBar {
                 listOf(following, explore) + nativeOrder.filter { it !== following && it !== explore }
                 else nativeOrder
             menuSource = XhsTopBinding.headerAction(nativeTabs, false)
-            searchSource = XhsTopBinding.headerAction(nativeTabs, true)
+            val foundSearch = XhsTopBinding.headerAction(nativeTabs, true)
+            if (foundSearch !== searchSource) {
+                searchSource = foundSearch
+                searchChrome = foundSearch?.let { XhsSearchChrome(root, nativeTabs, menuSource, it) }
+            }
             channelRow = XhsTopBinding.channelRow(root)
             channelSelection.bind(channelRow)
             val nativeBar = XhsTopBinding.find(root) {
@@ -458,6 +463,7 @@ internal object XhsTopBar {
             topHosts[1].updateAdapterSlotCount(3, selection)
             hide(nativeTabs); hide(menuSource); hide(searchSource)
             headerChrome.suppress { view, decorative -> hide(view, decorative) }
+            searchChrome?.suppress { view, decorative -> hide(view, decorative) }
             clear(clearedChrome)
             viewport.update(headerBottom)
             refreshIndicator.update(root, headerBottom)
