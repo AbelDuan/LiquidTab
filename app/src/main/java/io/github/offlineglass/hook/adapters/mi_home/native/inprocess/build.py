@@ -6,7 +6,31 @@ sys.path.insert(0,str(I));from engine_consumers import rewrite_engine_literals,v
 root=Path.cwd().resolve()
 out=root/'app/build/home-inprocess';out.mkdir(parents=True,exist_ok=True)
 assets=root/'app/src/main/assets/mi_home_inprocess';assets.mkdir(parents=True,exist_ok=True)
-tool=Path('D:/CodexAndroidBuild/sdk/ndk/android-ndk-r30/toolchains/llvm/prebuilt/windows-x86_64/bin')
+def _ndk_bin():
+    """Locate the NDK toolchain on any host; the pinned Windows path stays last."""
+    import os
+    for env in ('ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT', 'NDK_HOME', 'ANDROID_NDK'):
+        value = os.environ.get(env)
+        if value and Path(value).is_dir():
+            return Path(value)
+    for env in ('ANDROID_HOME', 'ANDROID_SDK_ROOT', 'ANDROID_SDK'):
+        value = os.environ.get(env)
+        if not value:
+            continue
+        candidates = sorted((Path(value) / 'ndk').glob('*'), reverse=True)
+        for candidate in candidates:
+            if (candidate / 'toolchains' / 'llvm' / 'prebuilt').is_dir():
+                return candidate
+    return Path('D:/CodexAndroidBuild/sdk/ndk/android-ndk-r30')
+
+def _host_tag():
+    import os, sys
+    if os.name == 'nt':
+        return 'windows-x86_64'
+    return 'darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64'
+
+_SUFFIX = '.cmd' if __import__('os').name == 'nt' else ''
+tool=Path(_ndk_bin())/'toolchains/llvm/prebuilt'/Path(_host_tag())/'bin'
 # Generated descriptors carry semantic owners and verified code/field/call
 # relationships. Numeric baseline PCs stay in this offline rewrite evidence.
 mapping={int(k):v for k,v in json.loads((I/'engine_rewrite_evidence.json').read_text()).items()}
@@ -31,7 +55,7 @@ for folder in [P,N]:
 xz_objects=[]
 for name in ['xz_crc32','xz_crc64','xz_dec_lzma2','xz_dec_stream']:
  obj=out/(name+'.o')
- subprocess.run([str(tool/'aarch64-linux-android35-clang.cmd'),'-c','-fPIC','-O2','-DXZ_USE_CRC64','-I'+str(I/'xz'),str(I/'xz'/(name+'.c')),'-o',str(obj)],check=True)
+ subprocess.run([str(tool/('aarch64-linux-android35-clang'+_SUFFIX)),'-c','-fPIC','-O2','-DXZ_USE_CRC64','-I'+str(I/'xz'),str(I/'xz'/(name+'.c')),'-o',str(obj)],check=True)
  xz_objects.append(str(obj))
 jobs=[
  ('libliquidtab_home_probe_v3.so',P/'scaffold_bridge_v3.cpp',P/'scaffold_v3.S'),
@@ -105,7 +129,7 @@ extern "C" __attribute__((visibility("default"))) uint64_t mi_home_refresh_owned
  if(!storage)return;storage(&owned_menu_bits,&owned_menu_valid);if(!owned_menu_bits||!owned_menu_valid)return;'''+s[end:]
   assert not re.search(r'"/data/local/tmp/liquidtab-home-probe/lib[^"/]+\.so"',s)
  generated=out/(name+'.cpp');generated.write_text(s)
- cmd=[str(tool/'aarch64-linux-android35-clang++.cmd'),'-shared','-fPIC','-O2','-std=c++17','-DXZ_USE_CRC64','-DLIQUIDTAB_LSP_INPROCESS','-static-libstdc++','-Wl,--exclude-libs,ALL','-Wl,--no-undefined','-Wl,-z,max-page-size=16384','-I'+str(out),'-I'+str(N),'-I'+str(P),'-I'+str(I),str(generated)]
+ cmd=[str(tool/('aarch64-linux-android35-clang++'+_SUFFIX)),'-shared','-fPIC','-O2','-std=c++17','-DXZ_USE_CRC64','-DLIQUIDTAB_LSP_INPROCESS','-static-libstdc++','-Wl,--exclude-libs,ALL','-Wl,--no-undefined','-Wl,-z,max-page-size=16384','-I'+str(out),'-I'+str(N),'-I'+str(P),'-I'+str(I),str(generated)]
  if name=='libliquidtab_home_runtime.so':
   guard_name='libliquidtab_home_code_guard_settings_v33.so'
   guard_source=P/'cold_code_guard_settings_v33.cpp'
