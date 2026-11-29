@@ -214,7 +214,12 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
             val selected = index == frame.selectedIndex
             val bitmap = (if (selected) selectedIcons else icons).getOrNull(index)
             val centerX = horizontalPadding + (visualIndex + .5f) * frame.slotWidth
-            canvas.save(); canvas.scale(itemScale, itemScale, centerX, frame.height / 2f)
+            // The shared collapse helper moves the active slot to the compact
+            // circle and fades the others out; drawing every slot here left
+            // five icons squeezed into one circle.
+            val saved = frame.beginFeedArtwork(canvas, visualIndex, index, centerX)
+            if (saved < 0) return@forEachIndexed
+            canvas.scale(itemScale, itemScale, centerX, frame.height / 2f)
             canvas.translate(0f, centerOffset)
             iconPaint.alpha = if (selected) 255 else 238
             iconPaint.colorFilter = if (frame.darkGlass && !selected)
@@ -224,14 +229,18 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
                 centerX + iconSize / 2f, centerY + iconSize / 2f), iconPaint)
             labelPaint.color = if (selected) ACCENT_COLOR else normalColor
             labelPaint.alpha = if (selected) 255 else 238
-            if (!frame.iconOnly) canvas.drawText(frame.localizeNavigationLabel(LABELS[index]), centerX, LABEL_BASELINE_DP * frame.density, labelPaint)
+            if (!frame.iconOnly) {
+                val caption = frame.labelFraction(index)
+                if (caption > 0f) canvas.drawText(frame.localizeNavigationLabel(LABELS[index]),
+                    centerX, LABEL_BASELINE_DP * frame.density, labelPaint)
+            }
             badgeTexts.getOrNull(index)?.takeUnless(String::isNullOrBlank)?.let { badge ->
                 val bx = centerX + 13f * frame.density; val by = 13f * frame.density
                 canvas.drawCircle(bx, by, (if (badge.length <= 1) 8f else 10f) * frame.density, badgePaint)
                 val fm = badgeTextPaint.fontMetrics
                 canvas.drawText(badge, bx, by - (fm.ascent + fm.descent) / 2f, badgeTextPaint)
             }
-            canvas.restore()
+            canvas.restoreToCount(saved)
         }
         iconPaint.alpha = 255; iconPaint.colorFilter = null; labelPaint.alpha = 255
     }
