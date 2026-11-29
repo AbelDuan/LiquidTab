@@ -65,7 +65,6 @@ object HookConfigReader {
      * so back off after a provider failure and serve the last fallback value
      * from memory until the backoff window expires.
      */
-    @Volatile private var providerFailedAt = 0L
     @Volatile private var fallbackCache: Cached? = null
 
     /**
@@ -85,11 +84,6 @@ object HookConfigReader {
 
     fun readStartupConfig(context: Context, packageName: String): GlassConfig? {
         startupSnapshot(packageName)?.let { return it }
-        val now = System.currentTimeMillis()
-        if (now - providerFailedAt >= PROVIDER_FAILURE_BACKOFF_MS) {
-            if (readThroughProvider(context, packageName) != null) return startupSnapshot(packageName)
-            providerFailedAt = now
-        }
         // The module now exports this exact preferences file through LSPosed.
         // All targets must be able to use it, not only adapters with a former opt-in.
         readThroughLsposed(packageName, commitStartup = true)
@@ -159,45 +153,12 @@ object HookConfigReader {
     fun requestConfigSync(context: Context, packageName: String,
         complete: ((GlassConfig?) -> Unit)? = null) {
         if (AppCatalog.forPackage(packageName) == null) return
-        val now = android.os.SystemClock.uptimeMillis()
-        val previous = lastSyncRequest[packageName]
-        if (previous != null && now - previous < 5_000L) {
-            if (complete != null) {
-                val pending = syncCallbacks[packageName]
-                if (pending != null) pending.add(complete)
-                else mainHandler.post { complete(pushedConfig(packageName)) }
-            }
-            return
-        }
-        lastSyncRequest[packageName] = now
-        // Drop callbacks of a timed-out request; bound retained closures.
-        syncCallbacks[packageName] = mutableListOf<(GlassConfig?) -> Unit>().apply {
-            if (complete != null) add(complete)
-        }
-        val app = context.applicationContext ?: context
-        runCatching {
-            app.sendOrderedBroadcast(android.content.Intent(ConfigContract.ACTION_CONFIG_REQUEST)
-                .setComponent(android.content.ComponentName(MODULE_PACKAGE,
-                    "$MODULE_PACKAGE.config.ConfigRequestReceiver"))
-                .addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND or
-                    android.content.Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
-                .putExtra(ConfigContract.EXTRA_REQUEST_PACKAGE, packageName), null,
-                object : android.content.BroadcastReceiver() {
-                    override fun onReceive(ctx: Context?, intent: android.content.Intent?) {
-                        val reply = getResultExtras(false)
-                        if (reply == null || resultCode != android.app.Activity.RESULT_OK ||
-                            reply.getString(ConfigContract.KEY_PACKAGE) != packageName) {
-                            deliverSync(packageName)
-                            return
-                        }
-                        acceptPushedConfig(packageName, GlassConfig.fromBundle(reply),
-                            revision = reply.getLong(ConfigContract.KEY_REVISION, -1L))
-                        deliverSync(packageName)
-                        android.util.Log.i("LiquidTabConfig", "sync reply pkg=$packageName revision=" +
-                            reply.getLong(ConfigContract.KEY_REVISION, -1L))
-                    }
-                }, mainHandler, android.app.Activity.RESULT_CANCELED, null, null)
-        }.onFailure { android.util.Log.w("LiquidTabConfig", "sync request failed pkg=$packageName", it) }
+        if (complete == null) return
+        // The manager used to be woken by an ordered broadcast for a value the
+        // target already holds (or reads from the exported preferences at
+        // startup), which started its process on every call. Answer here.
+        val snapshot = pushedConfig(packageName)
+        mainHandler.post { complete(snapshot) }
     }
 
     /**
@@ -217,20 +178,6 @@ object HookConfigReader {
 
     private fun readUnpushedCurrent(context: Context, packageName: String): GlassConfig {
         val now = System.currentTimeMillis()
-        if (AppCatalog.forPackage(packageName) != null &&
-            now - providerFailedAt >= PROVIDER_FAILURE_BACKOFF_MS
-        ) {
-            val viaProvider = readThroughProvider(context, packageName)
-            if (viaProvider != null) {
-                providerFailedAt = 0L
-                return viaProvider
-            }
-            providerFailedAt = now
-            XposedBridge.log(
-                "[OfflineGlass][CfgDiag] provider unavailable for $packageName, " +
-                    "falling back to XSharedPreferences",
-            )
-        }
         fallbackCache?.takeIf {
             it.packageName == packageName && now - it.time < PROVIDER_FAILURE_BACKOFF_MS
         }?.let { return it.config }

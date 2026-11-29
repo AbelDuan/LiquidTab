@@ -11432,36 +11432,6 @@ internal fun drawOuterGlass(canvas: Canvas) {
                 }
             }
 
-            context.sendBroadcast(
-
-                android.content.Intent(
-
-                    io.github.offlineglass.config.ConfigContract.ACTION_CONFIG_REQUEST,
-
-                )
-
-                    .setComponent(
-
-                        android.content.ComponentName(
-
-                            MODULE_PACKAGE,
-
-                            "$MODULE_PACKAGE.config.ConfigRequestReceiver",
-
-                        ),
-
-                    )
-
-                    .putExtra(
-
-                        io.github.offlineglass.config.ConfigContract.EXTRA_REQUEST_PACKAGE,
-
-                        context.packageName,
-
-                    ),
-
-            )
-
         }.onFailure {
 
             XposedBridge.log("[OfflineGlass][ConfigSync] register/request failed: $it")
@@ -13869,6 +13839,14 @@ internal fun isDarkGlass(): Boolean {
 
         else -> appNavigationState?.resolveAutoDarkMode(this) ?: if (
 
+            targetAdapter?.disablePlatformForceDark == true
+
+        ) {
+
+            pageSurfaceDark() ?: detectedContentDark ?: false
+
+        } else if (
+
             targetAdapter?.usesContentDarkMode == true ||
 
             targetAdapter?.hideRedrawnNavigationSource == true
@@ -13902,6 +13880,99 @@ internal fun isDarkGlass(): Boolean {
      * ([GlassConfig.systemDark]) is the signal that still reports dark.
 
      */
+    private var surfaceProbes = 0
+
+    private var surfaceDarkCache: Pair<Long, Boolean?>? = null
+
+    /**
+     * Light or dark as the page is actually painted.
+     *
+     * An app that disables platform force-dark draws its own palette, so the
+     * system night switch and the process configuration say nothing about it
+     * (Weibo renders a white page with the global night mode on). The opaque
+     * colour behind the host is that page: the native row when the bar has one,
+     * otherwise the host's own page-wide ancestors, the window and the theme.
+     */
+    private fun pageSurfaceDark(): Boolean? {
+        val now = SystemClock.uptimeMillis()
+        surfaceDarkCache?.let { (at, value) -> if (now - at < 300L) return value }
+        val value = runCatching { resolvePageSurfaceDark() }.getOrNull()
+        surfaceDarkCache = now to value
+        return value
+    }
+
+    private fun resolvePageSurfaceDark(): Boolean? {
+        val metrics = resources.displayMetrics
+        val minWidth = metrics.widthPixels * PAGE_SURFACE_MIN_WIDTH
+        val minHeight = metrics.heightPixels * PAGE_SURFACE_MIN_HEIGHT
+        var view: View? = navigationSource ?: (parent as? View)
+        var depth = 0
+        while (view != null && depth < 8) {
+            if (view.width >= minWidth && view.height >= minHeight) {
+                colorOfDrawable(view.background)?.let {
+                    noteSurface("page", it)
+                    return it
+                }
+            }
+            view = view.parent as? View
+            depth++
+        }
+        val window = context.findActivity()?.window
+        colorOfDrawable(window?.decorView?.background)?.let {
+            noteSurface("decor", it)
+            return it
+        }
+        themeSurfaceColor(window)?.let { color ->
+            colorOfSurface(color)?.let {
+                noteSurface("theme", it)
+                return it
+            }
+        }
+        var probe: View? = navigationSource ?: (parent as? View)
+        var level = 0
+        while (probe != null && level < 6) {
+            colorOfDrawable(probe.background)?.let {
+                noteSurface("view" + level, it)
+                return it
+            }
+            probe = probe.parent as? View
+            level++
+        }
+        noteSurface("none", null)
+        return null
+    }
+
+    private fun themeSurfaceColor(window: android.view.Window?): Int? = runCatching {
+        val theme = window?.context?.theme ?: return@runCatching null
+        val attrs = theme.obtainStyledAttributes(intArrayOf(android.R.attr.colorBackground))
+        val color = attrs.getColor(0, 0)
+        attrs.recycle()
+        color
+    }.getOrNull()
+
+    private fun colorOfDrawable(drawable: android.graphics.drawable.Drawable?): Boolean? = when (drawable) {
+        is android.graphics.drawable.ColorDrawable -> colorOfSurface(drawable.color)
+        is android.graphics.drawable.GradientDrawable -> runCatching {
+            drawable.color?.defaultColor
+        }.getOrNull()?.let { colorOfSurface(it) }
+        else -> null
+    }
+
+    private fun colorOfSurface(color: Int?): Boolean? {
+        if (color == null || Color.alpha(color) < 200) return null
+        val luminance = 0.2126f * Color.red(color) +
+            0.7152f * Color.green(color) +
+            0.0722f * Color.blue(color)
+        return luminance < DARK_SURFACE_LUMINANCE
+    }
+
+    private fun noteSurface(level: String, dark: Boolean?) {
+        if (surfaceProbes >= 4) return
+        surfaceProbes++
+        XposedBridge.log("[OfflineGlass][Surface] " + context.packageName +
+            " level=" + level + " dark=" + dark)
+    }
+
     internal fun adapterContentOrSystemDark(): Boolean =
         systemNightMode() || config.systemDark || detectedContentDark == true
 
@@ -14583,6 +14654,13 @@ internal fun isDarkGlass(): Boolean {
         const val NAVIGATION_SNAPSHOT_STABLE_FRAMES = 3
 
         const val DARK_LABEL_LUMINANCE = 145f
+
+        /** An opaque surface darker than this reads as a dark-mode page. */
+        const val DARK_SURFACE_LUMINANCE = 96f
+
+        /** A page surface spans most of the screen; chrome containers do not. */
+        const val PAGE_SURFACE_MIN_WIDTH = 0.8f
+        const val PAGE_SURFACE_MIN_HEIGHT = 0.3f
 
         // QQ's drawer/page layers animate independently while remaining
 
