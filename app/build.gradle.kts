@@ -80,7 +80,9 @@ android {
 val homeNativeSource = file("src/main/java/io/github/offlineglass/hook/adapters/mi_home/native")
 val buildHomeLspNative by tasks.registering(Exec::class) {
     workingDir(rootProject.projectDir)
-    commandLine("py", File(homeNativeSource, "inprocess/build.py").absolutePath)
+    // "py" is the Windows launcher; the release build runs on Linux runners.
+    val pythonLauncher = if (org.gradle.internal.os.OperatingSystem.current().isWindows) "py" else "python3"
+    commandLine(pythonLauncher, File(homeNativeSource, "inprocess/build.py").absolutePath)
     inputs.dir(homeNativeSource)
     outputs.dir(file("src/main/assets/mi_home_inprocess"))
     outputs.dir(file("src/main/jniLibs/arm64-v8a"))
