@@ -1,0 +1,16 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AbelDuan <32724782+AbelDuan@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:52:54 +0800
+Subject: [PATCH 18/20] chore: bump upstream base to v2.2.0
+
+---
+ fork/upstream-base | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fork/upstream-base b/fork/upstream-base
+index 5969682..a4b6ac3 100644
+--- a/fork/upstream-base
++++ b/fork/upstream-base
+@@ -1 +1 @@
+-v2.1.2
++v2.2.0

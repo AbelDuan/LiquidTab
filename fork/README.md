@@ -83,3 +83,33 @@ CI 会创建 Release 并附 APK。
 ## 新应用版本适配
 
 上游没跟上某个应用改版时，看 [`ADAPTING.md`](ADAPTING.md)。
+
+## 合并记录：v2.1.2 → v2.2.0（2026-11-29）
+
+上游 v2.2.0（`dded476`）是一次大改：新增 hongguo、apple_classical、mi_home 原生载荷适配器，
+重写 `GlassHostLayout`、`GlassConfig`、`LocalSettings`、`TargetAdapter`、`GlassInstaller`。
+补丁栈按 `tools/sync-upstream.sh v2.2.0` 的方法搬过来，结果分三类：
+
+**自动应用**：xhs 搜索胶囊（`XhsSearchChrome` + `PadHomeTabLayout`）、CI 相关补丁、全部文档。
+`XhsTopBar.kt` 有一处冲突，因为 v2.2.0 改成无 id 的 `headerAction(nativeTabs, true)`；
+按新签名保留我们的 `searchChrome` 创建与 `suppress` 调用。
+
+**上游已自带，删除我方补丁**：
+- `isDarkGlass()` 的 AUTO 分支在 v2.2.0 里已经先问 `appNavigationState?.resolveAutoDarkMode`
+  （我们 custom.14 的同一条判断），不再重复；
+- `updateAdapterSlotCount` 与 `MeituanMainTabContract.SLOT_COUNT` 上游已有，美团槽位不再单独改。
+
+**在新基底上重做**：
+- `XhsNavigationState.resolveAutoDarkMode` → `XhsTopTheme.dark`（底栏与顶栏同一皮肤来源）；
+- `isDarkGlass`：`disablePlatformForceDark` 的 App（微博）按**页面实际底色**判定，不看系统夜间开关；
+  新增 `pageSurfaceDark()`（页面级容器 ≥80%宽×30%高 → 窗口背景 → 主题背景 → 父容器链）；
+- `HookConfigReader`：配置请求只答内存快照，删掉 ordered broadcast 与 SettingsProvider 探测，
+  宿主 attach 时的多余 `ACTION_CONFIG_REQUEST` 广播一并删除。
+
+**上游自身的 CI 缺陷（fork 修）**：
+- `app/build.gradle.kts` 用 Windows 启动器 `py` 跑 native 脚本 → Linux runner 上直接失败；
+- `mi_home/native/inprocess/build.py` 硬编码 `D:/CodexAndroidBuild/...windows-x86_64/bin/*.cmd`
+  → 改为读 `ANDROID_NDK_HOME`/`ANDROID_NDK_ROOT`/`ANDROID_SDK_ROOT/ndk/*`，按宿主加 `.cmd` 后缀。
+
+装机验证（versionCode 226 / 2.2.0）：小红书深色顶栏底栏都深、微博浅色两栏都浅、
+模块进程被拉起 0 次。

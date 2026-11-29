@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AbelDuan <32724782+AbelDuan@users.noreply.github.com>
 Date: Mon, 23 Nov 2026 19:40:54 +0800
-Subject: [PATCH 11/17] feat(xhs): support PadHomeTabLayout header on fold
+Subject: [PATCH 11/20] feat(xhs): support PadHomeTabLayout header on fold
  inner screen
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH 11/17] feat(xhs): support PadHomeTabLayout header on fold
  1 file changed, 21 insertions(+), 14 deletions(-)
 
 diff --git a/app/src/main/java/io/github/offlineglass/hook/adapters/xhs/XhsTopBar.kt b/app/src/main/java/io/github/offlineglass/hook/adapters/xhs/XhsTopBar.kt
-index f253da4..3fb654f 100644
+index a5e7de7..554bc9b 100644
 --- a/app/src/main/java/io/github/offlineglass/hook/adapters/xhs/XhsTopBar.kt
 +++ b/app/src/main/java/io/github/offlineglass/hook/adapters/xhs/XhsTopBar.kt
 @@ -38,20 +38,27 @@ internal object XhsTopBar {
