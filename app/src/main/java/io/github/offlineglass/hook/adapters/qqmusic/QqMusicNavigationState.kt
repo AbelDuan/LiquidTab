@@ -250,7 +250,11 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             val cell = current.getOrNull(index) ?: continue
             val art = holders[cell] ?: continue
             val center = 4f * frame.density + (visual + 0.5f) * frame.slotWidth
-            val save = canvas.save()
+            // The shared helper moves the active slot into the collapsed circle
+            // and fades the others out; drawing every slot here kept the whole
+            // row inside the compact shape.
+            val save = frame.beginFeedArtwork(canvas, visual, index, center)
+            if (save < 0) return@forEachIndexed
             canvas.scale(frame.extraScale, frame.extraScale, center, frame.height / 2f)
             val image = art.icons.singleOrNull {
                 io.github.offlineglass.hook.adapters.AdapterNavigationSearch.resourceEntryName(it) ==
@@ -258,7 +262,10 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             } ?: art.icons.firstOrNull { it.visibility == View.VISIBLE && it.drawable != null }
                 ?: art.icons.firstOrNull { it.drawable != null }
             val pair = nativeIcons[cell]
-            (pair?.let { if (foregroundIdle) it.normal else it.selected } ?: image?.drawable)?.let { drawable ->
+            // The selected resources are optional in the bound pair; fall back to
+            // the normal one so the active slot never disappears.
+            (pair?.let { if (foregroundIdle) it.normal else (it.selected ?: it.normal) } ?:
+                image?.drawable)?.let { drawable ->
                 val oldState = drawable.state.clone()
                 val oldFilter = drawable.colorFilter
                 val oldAlpha = drawable.alpha
