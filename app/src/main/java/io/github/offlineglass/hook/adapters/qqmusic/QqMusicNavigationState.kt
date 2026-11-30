@@ -110,13 +110,27 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         val stamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
         }
+        if (prepareDiag < 6) {
+            prepareDiag++
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] prepare cells=" + current.size +
+                    " same=" + (current == lastCells) + " stamp=" + (stamp == artworkStamp) +
+                    " holders=" + holders.size)
+        }
         if (current == lastCells && stamp == artworkStamp) return
         holders.clear()
         lastCells = current
         nativeIcons.clear()
         for (cell in current) {
-            holders[cell] = QqMusicBinding.extractArtwork(cell)
-            QqMusicBinding.nativeIconPair(source, cell)?.let { nativeIcons[cell] = it }
+            holders[cell] = runCatching { QqMusicBinding.extractArtwork(cell) }
+                .onFailure {
+                    io.github.offlineglass.hook.compat.XposedBridge.log(
+                        "[OfflineGlass][QqMusic] artwork failed for " +
+                            cell.javaClass.simpleName + ": " + it)
+                }
+                .getOrNull() ?: QqMusicBinding.Artwork(emptyList(), null, emptyList())
+            runCatching { QqMusicBinding.nativeIconPair(source, cell) }
+                .getOrNull()?.let { nativeIcons[cell] = it }
         }
         artworkStamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
@@ -208,6 +222,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     }
 
     private var drawDiag = 0
+    private var prepareDiag = 0
 
     override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
         if (drawDiag < 6) {
