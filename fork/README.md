@@ -113,3 +113,31 @@ CI 会创建 Release 并附 APK。
 
 装机验证（versionCode 226 / 2.2.0）：小红书深色顶栏底栏都深、微博浅色两栏都浅、
 模块进程被拉起 0 次。
+
+## 与上游 v2.2.0 的差异核对（2026-11-30）
+
+用户报 QQ 音乐底栏异常、怀疑没有完全同步。核对结果：
+
+**真被回退的两处（已修）**：早期“整文件重写”的补丁把两个 mi_home 原生文件带回了 v2.1.2 ——
+`payload/arm64_direct_branch.h` 整个丢失、`payload/material_roles_v59.cpp` 丢掉了
+`write_role_relay` 的转移范围检查。两者已按上游 v2.2.0 原文恢复，`-w` 差异表里只剩我们自己的改动。
+
+**QQ 音乐是上游 v2.2.0 的回归，不是本地改坏**：用纯上游 v2.2.0 构建（仅加 CI 必需的 python3/NDK 修复）
+装机复现，底栏同样没有图标、顶部搜索栏同样与状态栏重叠。v2.2.0 重写了
+`QqMusicAdapter` / `QqMusicBinding` / `QqMusicContentInsets` / `QqMusicNavigationState`
+并新增 `QqMusicBackdropSources`。
+
+处理：适配器、绑定、内容边距、导航状态回退到 v2.1.2（本机最后验证可用的实现），
+共享框架缺的方法走默认实现。回退后又定位到一个真正的原因：
+
+- `QqMusicNavigationState.draw()` 走的是适配器自己的前景绘制路径
+  （`drawForeground` → `draw`），而 **`prepare()` 只在共享渲染器那条路里被调用**；
+- 于是 `holders` 永远是空的：`cells=5`、`enabled=[0..4]`、`slotWidth=162.7`，但一个图标都不画；
+- 修法是把填充抽成 `ensureArtwork(source)`，`prepare()` 与 `draw()` 都调用它；
+- 另外单个 cell 的 `extractArtwork` 抛异常不再中断整栏（原来会让五格全空）。
+
+装机验证：底栏五个图标（首页/视频/刷歌/星光/我）与标签都回来了，顶部搜索栏回到状态栏下方不再重叠。
+
+**微信**：`adapters/wechat/` 在 v2.2.0 里有 3 个文件更新（`WeChatChatToolbarGradient`、
+`WeChatFoldTouchProxy`、`WeChatStatusGradientSurface`），本地就是这三个文件的 v2.2.0 版本，
+我们一行没碰；真机实测深色模式下顶栏、底栏都正常。
