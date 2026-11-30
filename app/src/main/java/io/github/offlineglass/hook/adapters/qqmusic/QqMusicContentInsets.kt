@@ -16,6 +16,7 @@ internal class QqMusicContentInsets {
     private val margins = WeakHashMap<View, Int>()
     private val paddings = WeakHashMap<ViewGroup, Pair<Int, Boolean>>()
     private val plates = WeakHashMap<View, Int>()
+    private val tops = WeakHashMap<View, Int>()
     private var activePage: Int? = null
     private var reservedHeight = 0
 
@@ -37,6 +38,10 @@ internal class QqMusicContentInsets {
         if (pageIndex != 1 && pageIndex != 3) {
             val params = pager.layoutParams as? ViewGroup.MarginLayoutParams ?: return
             margins.getOrPut(pager) { params.bottomMargin }
+            // QQMusic lays its search row straight against the status bar area
+            // (most obvious on the wide screen). Give the page content a small
+            // breathing gap; the original padding is kept for restore().
+            tops.getOrPut(pager) { pager.paddingTop }
             applyInsets()
             return
         }
@@ -93,6 +98,11 @@ internal class QqMusicContentInsets {
 
     private fun applyInsets() {
         plates.keys.forEach { it.visibility = View.INVISIBLE }
+        tops.forEach { (view, original) ->
+            val gap = (TOP_BREATHING_DP * view.resources.displayMetrics.density).toInt()
+            val top = original + gap
+            if (view.paddingTop != top) view.setPadding(view.paddingLeft, top, view.paddingRight, view.paddingBottom)
+        }
         margins.keys.forEach { view ->
             (view.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
                 if (it.bottomMargin != 0) {
@@ -111,6 +121,10 @@ internal class QqMusicContentInsets {
     fun restore() {
         plates.forEach { (view, visibility) -> view.visibility = visibility }
         plates.clear()
+        tops.forEach { (view, original) ->
+            if (view.paddingTop != original) view.setPadding(view.paddingLeft, original, view.paddingRight, view.paddingBottom)
+        }
+        tops.clear()
         activePage = null
         margins.forEach { (view, bottom) ->
             (view.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
@@ -127,5 +141,10 @@ internal class QqMusicContentInsets {
         margins.clear()
         paddings.clear()
         reservedHeight = 0
+    }
+
+    private companion object {
+        /** Extra space below the system status bar for the search row. */
+        const val TOP_BREATHING_DP = 8f
     }
 }
