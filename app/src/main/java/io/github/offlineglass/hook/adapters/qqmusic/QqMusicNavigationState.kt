@@ -259,6 +259,8 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             val image = art.icons.singleOrNull {
                 io.github.offlineglass.hook.adapters.AdapterNavigationSearch.resourceEntryName(it) ==
                     "main_desk_bottom_navigate_item_img"
+            } ?: art.icons.firstOrNull {
+                it.visibility == View.VISIBLE && it.imageAlpha > 0 && it.drawable != null
             } ?: art.icons.firstOrNull { it.visibility == View.VISIBLE && it.drawable != null }
                 ?: art.icons.firstOrNull { it.drawable != null }
             val pair = nativeIcons[cell]
@@ -275,7 +277,11 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
                 // QQMusic applies night/skin colours on the ImageView, after
                 // loading the resource. Reuse that native presentation as well.
                 drawable.colorFilter = image?.colorFilter
-                drawable.alpha = image?.imageAlpha ?: 255
+                // The active cell's native view is often faded out (alpha 0)
+                // because QQMusic highlights it elsewhere; copying that alpha
+                // drew the icon fully transparent. Keep the artwork visible and
+                // let the colour filter carry the selected tint.
+                drawable.alpha = image?.imageAlpha?.takeIf { it > 0 } ?: 255
                 image?.drawableState?.let { drawable.state = it }
                 val oldBounds = Rect(drawable.bounds)
                 val ratio = if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0)
