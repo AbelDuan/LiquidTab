@@ -140,6 +140,9 @@ internal interface TargetAdapter {
     val suppressPlatformElevation: Boolean get() = false
     val contentAncestorMaxDepth: Int? get() = null
     val feedCollapseUsesDwell: Boolean get() = false
+
+    /** A media bar keeps its feed gesture on the wide screen too. */
+    val feedCollapseAllowsLandscape: Boolean get() = false
     fun pageFeedCollapseEnabled(config: GlassConfig): Boolean? = null
     val feedCollapseUsesStructuralScrollTarget: Boolean get() = false
     val sourceParentVisibilityOnly: Boolean get() = false

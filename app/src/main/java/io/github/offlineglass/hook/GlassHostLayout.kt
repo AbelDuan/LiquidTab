@@ -5584,9 +5584,13 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
     private var feedNavigationCollapse: io.github.offlineglass.hook.navigation.FeedNavigationCollapse? = null
+    private val feedCollapseAllowedOrientation: Boolean
+        get() = resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE ||
+            targetAdapter?.feedCollapseAllowsLandscape == true
+
     private val feedCollapseProgress: Float
         get() = if (feedCollapseEnabled() && sliderEnabled && slotCount > 1 &&
-            resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE)
+            feedCollapseAllowedOrientation)
             feedNavigationCollapse?.progress ?: 0f else 0f
 
     private fun feedCollapseEnabled(): Boolean =
@@ -5598,7 +5602,7 @@ internal fun syncOpticalVisibilityCompanions() {
         sliderEnabled && (selectedIndex == 0 || targetAdapter?.feedCollapseUsesDwell == true ||
             targetAdapter?.pageFeedCollapseEnabled(config) != null) &&
             slotCount > 1 && alpha > 0.01f && !isNavigationEntryDisabled(selectedIndex) &&
-            resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE &&
+            feedCollapseAllowedOrientation &&
             appNavigationState?.feedCircleArtworkReady() != false &&
             appNavigationState?.allowsHostTouch() != false
 
@@ -5651,6 +5655,9 @@ internal fun syncOpticalVisibilityCompanions() {
         return if (collapse != null && feedCollapseProgress > 0f) collapse.layout(layout, width, height, slotCount)
             else layout
     }
+
+    /** The collapse gesture follows the adapter's orientation policy. */
+    internal fun feedCollapseLandscapeAllowed(): Boolean = feedCollapseAllowedOrientation
 
     internal fun refreshAnimatedBarGeometry() {
         rebuildBarPath()

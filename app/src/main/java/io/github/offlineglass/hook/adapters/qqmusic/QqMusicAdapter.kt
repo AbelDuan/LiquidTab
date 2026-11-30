@@ -41,6 +41,9 @@ internal object QqMusicAdapter : TargetAdapter {
     override val refreshOpticsOnBarShow = true
     override fun hiddenBarTranslationPx(hostHeight: Int, density: Float) = maxOf(hostHeight * .12f, 10f * density)
     override fun scrollStopHideTab(selectedIndex: Int) = selectedIndex == 1
+
+    // Music apps are used sideways; the feed gesture should still fold the bar.
+    override val feedCollapseAllowsLandscape = true
     override fun resetScrollStopHideOnOtherTabs() = true
     override fun isBackPeekTab(selectedIndex: Int) = selectedIndex == 1
     override val backPeekDurationMs = 1_500L

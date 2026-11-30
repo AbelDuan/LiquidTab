@@ -41,6 +41,8 @@ internal class FeedNavigationCollapse(
         var owner = WeakReference<FeedNavigationCollapse>(null)
     }
     private var session = Session()
+
+    private fun landscapeAllowed(): Boolean = host.feedCollapseLandscapeAllowed()
     private var window = WeakReference<View>(null)
     val progress get() = session.motion.progress
     private val bounds = Rect()
@@ -173,7 +175,8 @@ internal class FeedNavigationCollapse(
     }
 
     private fun hasGestureWindow() = host.isAttachedToWindow && host.isShown && host.hasWindowFocus() &&
-        host.alpha > .01f && host.resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE &&
+        host.alpha > .01f && (host.resources.configuration.orientation !=
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE || landscapeAllowed()) &&
         host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) != true
 
     private fun resumeMotion() {
