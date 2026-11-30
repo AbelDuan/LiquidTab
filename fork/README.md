@@ -157,3 +157,15 @@ CI 会创建 Release 并附 APK。
 `[QqMusic] icon slot=… img=WxHa… pair=…` —— 正是后者打出
 `slot=0 sel=true img=66x66a255 pair=66x66/66x66 draw=true`，说明数据没问题，
 才把方向转到「画了但被裁掉」。
+
+### 横屏也要能收起（custom.7 of 2.2.0）
+
+共享规则原本在横屏跳过收起（`orientation != LANDSCAPE`），折叠屏内屏横放时底栏就永远不收 ——
+用户正是这么用的，所以看到“最新版没有上滑收缩”。
+
+- `TargetAdapter.feedCollapseAllowsLandscape`（默认 false）作为适配器级开关；
+- `GlassHostLayout` 的进度与 `canCollapseFeedNavigation`、`FeedNavigationCollapse.hasGestureWindow`
+  三处都改走这个开关；
+- `QqMusicAdapter` 打开它（音乐类 App 基本横着用）。
+
+实测：竖屏上滑收成一个圆；横屏（2364×1672）上滑同样收成左下角一个圆。
