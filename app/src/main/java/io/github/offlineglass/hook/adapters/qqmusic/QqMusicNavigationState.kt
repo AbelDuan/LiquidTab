@@ -104,26 +104,19 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         }.getOrNull()
     }
 
-    override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
-        if (prepareDiag < 8) {
-            prepareDiag++
-            io.github.offlineglass.hook.compat.XposedBridge.log(
-                "[OfflineGlass][QqMusic] prepare arg=" + (source?.javaClass?.simpleName ?: "null") +
-                    "@" + System.identityHashCode(source) +
-                    " hostSrc=" + System.identityHashCode(host.adapterNavigationSource) +
-                    " player=" + isPlayer)
-        }
-        if (source == null) return
+    /**
+     * Fills the per-cell artwork the bar draws from.
+     *
+     * draw() runs from two places: the shared bar renderer, which calls
+     * prepare() first, and the adapter's own foreground pass, which does not.
+     * QQMusic takes the second path, so this ran only from prepare and the bar
+     * stayed empty with five cells and no icons. Both entry points now share
+     * one fill, and draw() can rely on it.
+     */
+    private fun ensureArtwork(source: ViewGroup) {
         val current = cells(source)
         val stamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
-        }
-        if (prepareDiag < 6) {
-            prepareDiag++
-            io.github.offlineglass.hook.compat.XposedBridge.log(
-                "[OfflineGlass][QqMusic] prepare cells=" + current.size +
-                    " same=" + (current == lastCells) + " stamp=" + (stamp == artworkStamp) +
-                    " holders=" + holders.size)
         }
         if (current == lastCells && stamp == artworkStamp) return
         holders.clear()
@@ -143,6 +136,19 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         artworkStamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
         }
+        if (barDiag < 3) {
+            barDiag++
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] artwork cells=" + current.size +
+                    " icons=" + current.map { holders[it]?.icons?.count { icon -> icon.drawable != null } })
+        }
+    }
+
+    private var barDiag = 0
+
+    override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
+        if (source == null) return
+        ensureArtwork(source)
     }
 
     override fun onHostPreDraw(
@@ -229,21 +235,10 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
                 QqMusicPlayerGlass.hasVisibleNativeContent(player)))
     }
 
-    private var drawDiag = 0
-    private var prepareDiag = 0
-
     override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
-        if (drawDiag < 6) {
-            drawDiag++
-            io.github.offlineglass.hook.compat.XposedBridge.log(
-                "[OfflineGlass][QqMusic] draw player=" + isPlayer +
-                    " src=" + (host.adapterNavigationSource?.javaClass?.simpleName ?: "null") +
-                    " slots=" + frame.slotCount + " enabled=" + frame.enabledIndices +
-                    " slotWidth=" + frame.slotWidth + " holders=" + holders.size +
-                    " cells=" + host.adapterNavigationSource?.let { cells(it).size })
-        }
         if (isPlayer) return
         val source = host.adapterNavigationSource ?: return
+        ensureArtwork(source)
         val current = cells(source)
         val iconSize = min(28f * frame.density * frame.iconScale, frame.height * 0.52f) * 1.32f
         val textSize = frame.textSize * frame.scaledDensity
