@@ -262,10 +262,13 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             } ?: art.icons.firstOrNull { it.visibility == View.VISIBLE && it.drawable != null }
                 ?: art.icons.firstOrNull { it.drawable != null }
             val pair = nativeIcons[cell]
-            // The selected resources are optional in the bound pair; fall back to
-            // the normal one so the active slot never disappears.
-            (pair?.let { if (foregroundIdle) it.normal else (it.selected ?: it.normal) } ?:
-                image?.drawable)?.let { drawable ->
+            // The selected drawable can be empty on this app (measured 0x0), and
+            // drawing it left the active slot blank; use the normal artwork then.
+            val paired = pair?.let { binding ->
+                val preferred = if (foregroundIdle) binding.normal else binding.selected
+                preferred.takeIf { it.intrinsicWidth > 0 && it.intrinsicHeight > 0 } ?: binding.normal
+            }
+            (paired ?: image?.drawable)?.let { drawable ->
                 val oldState = drawable.state.clone()
                 val oldFilter = drawable.colorFilter
                 val oldAlpha = drawable.alpha
