@@ -145,6 +145,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     }
 
     private var barDiag = 0
+    private var iconDiag = 0
 
     override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
         if (source == null) return
@@ -266,11 +267,24 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             val pair = nativeIcons[cell]
             // The selected drawable can be empty on this app (measured 0x0), and
             // drawing it left the active slot blank; use the normal artwork then.
+            fun sized(d: android.graphics.drawable.Drawable?) =
+                d?.takeIf { it.intrinsicWidth > 0 && it.intrinsicHeight > 0 }
             val paired = pair?.let { binding ->
                 val preferred = if (foregroundIdle) binding.normal else binding.selected
-                preferred.takeIf { it.intrinsicWidth > 0 && it.intrinsicHeight > 0 } ?: binding.normal
+                sized(preferred) ?: sized(binding.normal)
             }
-            (paired ?: image?.drawable)?.let { drawable ->
+            if (iconDiag < 4) {
+                iconDiag++
+                io.github.offlineglass.hook.compat.XposedBridge.log(
+                    "[OfflineGlass][QqMusic] icon slot=" + index + " sel=" + (index == frame.selectedIndex) +
+                        " img=" + (image?.let { it.drawable?.intrinsicWidth.toString() + "x" +
+                            it.drawable?.intrinsicHeight + "a" + it.imageAlpha } ?: "null") +
+                        " pair=" + (pair?.let { it.normal.intrinsicWidth.toString() + "x" +
+                            it.normal.intrinsicHeight + "/" + it.selected.intrinsicWidth + "x" +
+                            it.selected.intrinsicHeight } ?: "null") +
+                        " draw=" + (sized(paired) != null || sized(image?.drawable) != null))
+            }
+            (paired ?: sized(image?.drawable))?.let { drawable ->
                 val oldState = drawable.state.clone()
                 val oldFilter = drawable.colorFilter
                 val oldAlpha = drawable.alpha
