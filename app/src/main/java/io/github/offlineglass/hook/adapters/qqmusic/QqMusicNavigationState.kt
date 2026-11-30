@@ -254,7 +254,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             // and fades the others out; drawing every slot here kept the whole
             // row inside the compact shape.
             val save = frame.beginFeedArtwork(canvas, visual, index, center)
-            if (save < 0) return@forEachIndexed
+            if (save < 0) continue
             canvas.scale(frame.extraScale, frame.extraScale, center, frame.height / 2f)
             val image = art.icons.singleOrNull {
                 io.github.offlineglass.hook.adapters.AdapterNavigationSearch.resourceEntryName(it) ==
