@@ -36,7 +36,6 @@ internal object QqMusicAdapter : TargetAdapter {
     override val skipBackdropStableDelay = true
     override val usesContentDarkMode = true
     override val liveBackdropFramePump = true
-    override val retainsExistingBackdropRenderNode = true
     override val requestedFrameRateMax = 120f
     override val sceneVisibilityAnimation = true
     override val refreshOpticsOnBarShow = true
@@ -58,48 +57,10 @@ internal object QqMusicAdapter : TargetAdapter {
 
     override fun createNavigationState(context: Context, host: GlassHostLayout) = QqMusicNavigationState(host)
 
-    private var navDiag = 0
-
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {
-        val shell = AdapterNavigationSearch.findFirst(root, QqMusicNativeChrome::isMainShell)
-        if (navDiag < 5) {
-            navDiag++
-            val stackLikes = ArrayList<String>()
-            val containers = ArrayList<String>()
-            val minibars = ArrayList<String>()
-            val queue = ArrayDeque<View>()
-            if (root is ViewGroup) queue.add(root)
-            var visited = 0
-            while (queue.isNotEmpty() && visited < 4000) {
-                val view = queue.removeFirst(); visited++
-                val name = view.javaClass.name
-                if (name.contains("StackLayout")) stackLikes.add(name.substringAfterLast('.'))
-                if (name.contains("Navigate") || name.contains("TabBar") || name.contains("BottomTab"))
-                    containers.add(name.substringAfterLast('.') + "#" + (view as? ViewGroup)?.childCount)
-                if (name.contains("MinibarRoot")) minibars.add(name.substringAfterLast('.'))
-                if (view is ViewGroup) for (i in 0 until view.childCount) queue.add(view.getChildAt(i))
-            }
-            io.github.offlineglass.hook.compat.XposedBridge.log(
-                "[OfflineGlass][QqMusic] shell=" + (shell?.javaClass?.name ?: "none") +
-                    " stackLikes=" + stackLikes.joinToString(",") +
-                    " navLikes=" + containers.joinToString(",") +
-                    " minibar=" + minibars.joinToString(",") + " visited=" + visited)
-        }
-        shell ?: return null
+        val shell = AdapterNavigationSearch.findFirst(root, QqMusicNativeChrome::isMainShell) ?: return null
         QqMusicNativeChrome.clear(shell, HookConfigReader.read(shell.context, spec.packageName))
-        val navigation = QqMusicNativeChrome.navigation(shell)
-        if (navDiag <= 5 && navigation != null) {
-            val detail = (0 until navigation.childCount).joinToString(",") { index ->
-                val child = navigation.getChildAt(index)
-                child.javaClass.simpleName + "/" + (child.tag?.javaClass?.simpleName ?: "-") + "/" +
-                    child.visibility + "/" + child.width + "x" + child.height
-            }
-            io.github.offlineglass.hook.compat.XposedBridge.log(
-                "[OfflineGlass][QqMusic] nav=" + navigation.javaClass.simpleName +
-                    " children=" + navigation.childCount +
-                    " cells=" + QqMusicNavigationState.cells(navigation).size + " [" + detail + "]")
-        }
-        navigation ?: return null
+        val navigation = QqMusicNativeChrome.navigation(shell) ?: return null
         val count = QqMusicNavigationState.cells(navigation).size
         return navigation.takeIf { it.isShown && it.width > 0 && it.height > 0 && count in 2..7 }
             ?.let { NavigationCandidate(it, count, 1_000) }
