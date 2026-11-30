@@ -142,9 +142,23 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         }.getOrNull()
     }
 
+    private var diagReports = 0
+
     override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
         if (isPlayer || source == null) return
         val current = cells(source)
+        if (diagReports < 6) {
+            diagReports++
+            val tags = (0 until source.childCount).map { index ->
+                val child = source.getChildAt(index)
+                child.javaClass.simpleName + ":" + (child.tag?.javaClass?.simpleName ?: "-") +
+                    ":" + child.visibility
+            }
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] source=" + source.javaClass.name +
+                    " children=" + source.childCount + " cells=" + current.size +
+                    " tags=" + tags.joinToString(","))
+        }
         val stamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
         }
@@ -155,6 +169,13 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         for (cell in current) {
             holders[cell] = QqMusicBinding.extractArtwork(cell)
             QqMusicBinding.nativeIconPair(source, cell)?.let { nativeIcons[cell] = it }
+        }
+        if (diagReports <= 6) {
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] artwork=" + current.map { cell ->
+                    (holders[cell]?.icons?.count { it.drawable != null } ?: -1).toString() +
+                        (if (nativeIcons.containsKey(cell)) "n" else "")
+                }.joinToString(","))
         }
         artworkStamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
