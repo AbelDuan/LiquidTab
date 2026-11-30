@@ -200,7 +200,18 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
                 QqMusicPlayerGlass.hasVisibleNativeContent(player)))
     }
 
+    private var drawDiag = 0
+
     override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
+        if (drawDiag < 6) {
+            drawDiag++
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] draw player=" + isPlayer +
+                    " src=" + (host.adapterNavigationSource?.javaClass?.simpleName ?: "null") +
+                    " slots=" + frame.slotCount + " enabled=" + frame.enabledIndices +
+                    " slotWidth=" + frame.slotWidth + " holders=" + holders.size +
+                    " cells=" + host.adapterNavigationSource?.let { cells(it).size })
+        }
         if (isPlayer) return
         val source = host.adapterNavigationSource ?: return
         val current = cells(source)
