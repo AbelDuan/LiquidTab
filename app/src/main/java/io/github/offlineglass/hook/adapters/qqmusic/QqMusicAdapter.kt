@@ -58,8 +58,34 @@ internal object QqMusicAdapter : TargetAdapter {
 
     override fun createNavigationState(context: Context, host: GlassHostLayout) = QqMusicNavigationState(host)
 
+    private var navDiag = 0
+
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {
-        val shell = AdapterNavigationSearch.findFirst(root, QqMusicNativeChrome::isMainShell) ?: return null
+        val shell = AdapterNavigationSearch.findFirst(root, QqMusicNativeChrome::isMainShell)
+        if (navDiag < 5) {
+            navDiag++
+            val stackLikes = ArrayList<String>()
+            val containers = ArrayList<String>()
+            val minibars = ArrayList<String>()
+            val queue = ArrayDeque<View>()
+            if (root is ViewGroup) queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 4000) {
+                val view = queue.removeFirst(); visited++
+                val name = view.javaClass.name
+                if (name.contains("StackLayout")) stackLikes.add(name.substringAfterLast('.'))
+                if (name.contains("Navigate") || name.contains("TabBar") || name.contains("BottomTab"))
+                    containers.add(name.substringAfterLast('.') + "#" + (view as? ViewGroup)?.childCount)
+                if (name.contains("MinibarRoot")) minibars.add(name.substringAfterLast('.'))
+                if (view is ViewGroup) for (i in 0 until view.childCount) queue.add(view.getChildAt(i))
+            }
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] shell=" + (shell?.javaClass?.name ?: "none") +
+                    " stackLikes=" + stackLikes.joinToString(",") +
+                    " navLikes=" + containers.joinToString(",") +
+                    " minibar=" + minibars.joinToString(",") + " visited=" + visited)
+        }
+        shell ?: return null
         QqMusicNativeChrome.clear(shell, HookConfigReader.read(shell.context, spec.packageName))
         val navigation = QqMusicNativeChrome.navigation(shell) ?: return null
         val count = QqMusicNavigationState.cells(navigation).size
