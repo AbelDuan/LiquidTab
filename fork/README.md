@@ -141,3 +141,19 @@ CI 会创建 Release 并附 APK。
 **微信**：`adapters/wechat/` 在 v2.2.0 里有 3 个文件更新（`WeChatChatToolbarGradient`、
 `WeChatFoldTouchProxy`、`WeChatStatusGradientSurface`），本地就是这三个文件的 v2.2.0 版本，
 我们一行没碰；真机实测深色模式下顶栏、底栏都正常。
+
+### QQ 音乐补齐（custom.5 of 2.2.0）
+
+回退之后还剩两个问题，都在真机日志里定死了：
+
+1. **选中格没有图标**：`drawForeground` 先 `clipOutPath(selectionPath)` 再画整栏，
+   选中格正好落在被裁掉的区域里 —— 画了又被擦掉。这条底栏没有额外的选中层要保护，
+   去掉裁剪后五格齐全。
+2. **不上滑收起**：`qqmusic` 不在 `FeedScrollCollapseTargets`，且绘制没用共享的收起入口。
+   加进名单并在 `draw()` 里套 `frame.beginFeedArtwork`（选中项进圆心、其余按进度淡出）。
+   横屏不收起是共享规则（`orientation != LANDSCAPE`），竖屏上滑即收起成一个圆。
+
+排查时用到的探针（已移除）：`[QqMusic] artwork cells=… icons=…`、
+`[QqMusic] icon slot=… img=WxHa… pair=…` —— 正是后者打出
+`slot=0 sel=true img=66x66a255 pair=66x66/66x66 draw=true`，说明数据没问题，
+才把方向转到「画了但被裁掉」。
