@@ -87,7 +87,19 @@ internal object QqMusicAdapter : TargetAdapter {
         }
         shell ?: return null
         QqMusicNativeChrome.clear(shell, HookConfigReader.read(shell.context, spec.packageName))
-        val navigation = QqMusicNativeChrome.navigation(shell) ?: return null
+        val navigation = QqMusicNativeChrome.navigation(shell)
+        if (navDiag <= 5 && navigation != null) {
+            val detail = (0 until navigation.childCount).joinToString(",") { index ->
+                val child = navigation.getChildAt(index)
+                child.javaClass.simpleName + "/" + (child.tag?.javaClass?.simpleName ?: "-") + "/" +
+                    child.visibility + "/" + child.width + "x" + child.height
+            }
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] nav=" + navigation.javaClass.simpleName +
+                    " children=" + navigation.childCount +
+                    " cells=" + QqMusicNavigationState.cells(navigation).size + " [" + detail + "]")
+        }
+        navigation ?: return null
         val count = QqMusicNavigationState.cells(navigation).size
         return navigation.takeIf { it.isShown && it.width > 0 && it.height > 0 && count in 2..7 }
             ?.let { NavigationCandidate(it, count, 1_000) }
