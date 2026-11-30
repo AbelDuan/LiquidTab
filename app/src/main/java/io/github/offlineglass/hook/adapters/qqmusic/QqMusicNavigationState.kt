@@ -148,7 +148,6 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     }
 
     private var barDiag = 0
-    private var iconDiag = 0
 
     override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
         if (source == null) return
@@ -275,17 +274,6 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             val paired = pair?.let { binding ->
                 val preferred = if (foregroundIdle) binding.normal else binding.selected
                 sized(preferred) ?: sized(binding.normal)
-            }
-            if (iconDiag < 4) {
-                iconDiag++
-                io.github.offlineglass.hook.compat.XposedBridge.log(
-                    "[OfflineGlass][QqMusic] icon slot=" + index + " sel=" + (index == frame.selectedIndex) +
-                        " img=" + (image?.let { it.drawable?.intrinsicWidth.toString() + "x" +
-                            it.drawable?.intrinsicHeight + "a" + it.imageAlpha } ?: "null") +
-                        " pair=" + (pair?.let { it.normal.intrinsicWidth.toString() + "x" +
-                            it.normal.intrinsicHeight + "/" + it.selected.intrinsicWidth + "x" +
-                            it.selected.intrinsicHeight } ?: "null") +
-                        " draw=" + (sized(paired) != null || sized(image?.drawable) != null))
             }
             (paired ?: sized(image?.drawable))?.let { drawable ->
                 val oldState = drawable.state.clone()
