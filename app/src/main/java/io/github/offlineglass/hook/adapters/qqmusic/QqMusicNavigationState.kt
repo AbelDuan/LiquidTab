@@ -20,7 +20,14 @@ import kotlin.math.roundToInt
  * obfuscated holder accessors that QQMusic renames between builds.
  */
 internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNavigationState {
-    private val isPlayer get() = QqMusicBinding.isPlayerRoot(host.adapterNavigationSource ?: host)
+    /**
+     * A host that already owns the native navigation row is the bar, never the
+     * player panel. Falling back to the host's own subtree before the row is
+     * bound matched the minibar nested in the shell, so prepare() returned
+     * early for the real bar and its artwork stayed empty.
+     */
+    private val isPlayer get() = host.adapterNavigationSource == null &&
+        QqMusicBinding.isPlayerRoot(host)
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val labelBounds = Rect()
     private val holders = HashMap<View, QqMusicBinding.Artwork>()
@@ -98,7 +105,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     }
 
     override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
-        if (isPlayer || source == null) return
+        if (source == null) return
         val current = cells(source)
         val stamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
