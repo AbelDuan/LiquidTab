@@ -84,7 +84,10 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         selectionPath: android.graphics.Path, drawSource: () -> Unit): Boolean {
         if (isPlayer) return false
         val save = canvas.save()
-        canvas.clipOutPath(selectionPath)
+        // This bar draws its own icons for every slot, including the active one
+        // the selection pill sits under. Clipping the pill out painted the row
+        // and then erased the active slot, which is what "no icon on the
+        // selected tab" looked like; the artwork is sized to sit inside it.
         foregroundIdle = true
         try { draw(canvas, frame) } finally {
             foregroundIdle = false
