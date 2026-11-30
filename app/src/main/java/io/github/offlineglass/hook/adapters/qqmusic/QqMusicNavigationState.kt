@@ -105,6 +105,14 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     }
 
     override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
+        if (prepareDiag < 8) {
+            prepareDiag++
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] prepare arg=" + (source?.javaClass?.simpleName ?: "null") +
+                    "@" + System.identityHashCode(source) +
+                    " hostSrc=" + System.identityHashCode(host.adapterNavigationSource) +
+                    " player=" + isPlayer)
+        }
         if (source == null) return
         val current = cells(source)
         val stamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
