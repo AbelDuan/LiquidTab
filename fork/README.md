@@ -182,3 +182,11 @@ CI 会创建 Release 并附 APK。
   列表末尾的编辑按钮就停在浮动玻璃下面。首页加入 `scrollSafetyPage`。
 - **上滑收起**：做过又撤了（用户明确不要这个 App 的收起），`mihome` 不在
   `FeedScrollCollapseTargets`，绘制也不用 `beginFeedArtwork`。
+
+#### 浅色玻璃上的图标（custom.9 of 2.2.0）
+
+米家底栏的图标不是矢量，是把原生 `mImageView` / `mAnimView` 直接投影上来的。米家深色皮肤用的
+是一套浅色图标，所以系统切到浅色、模块画浅色玻璃时，图标也是浅色 → 看不见。
+
+处理：`frame.darkGlass == false` 时给投影的 `ImageView` 临时 `setColorFilter(0xFF8A8A8A, SRC_IN)`
+（跟原生浅色栏用的灰一致），画完恢复原 filter。深色玻璃不染色，保持原生观感。
