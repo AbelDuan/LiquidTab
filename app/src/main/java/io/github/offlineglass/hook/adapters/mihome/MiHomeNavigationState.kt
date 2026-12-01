@@ -128,10 +128,19 @@ internal class MiHomeNavigationState : AppNavigationState {
                 canvas.scale(destination.width() / icon.width.coerceAtLeast(1),
                     destination.height() / icon.height.coerceAtLeast(1))
                 val alpha = icon.alpha
+                // Mi Home loads a light icon set for its dark palette. On a light
+                // glass the projected icon then disappears, so tint the artwork
+                // to the same grey the native bar uses in light mode.
+                val tintView = icon as? android.widget.ImageView
+                val previousFilter = tintView?.colorFilter
                 try {
                     icon.alpha = 1f
+                    if (tintView != null && !frame.darkGlass) {
+                        tintView.setColorFilter(LIGHT_GLASS_ICON_TINT, android.graphics.PorterDuff.Mode.SRC_IN)
+                    }
                     icon.draw(canvas)
                 } finally {
+                    if (tintView != null && !frame.darkGlass) tintView.colorFilter = previousFilter
                     icon.alpha = alpha
                     canvas.restoreToCount(save)
                 }
@@ -172,6 +181,8 @@ internal class MiHomeNavigationState : AppNavigationState {
 
     private companion object {
         const val BOTTOM_NAV_CLASS = "com.xiaomi.smarthome.newui.buttomtab.TabPageIndicatorNew"
+        /** Matches the grey the native bar draws its icons with in light mode. */
+        const val LIGHT_GLASS_ICON_TINT = 0xFF8A8A8A.toInt()
         val LABELS_FOUR = arrayOf("米家", "智能", "产品", "我的")
         val LABELS_FIVE = arrayOf("米家", "智能", "产品", "商城", "我的")
     }
