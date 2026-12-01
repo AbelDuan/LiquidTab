@@ -169,3 +169,16 @@ CI 会创建 Release 并附 APK。
 - `QqMusicAdapter` 打开它（音乐类 App 基本横着用）。
 
 实测：竖屏上滑收成一个圆；横屏（2364×1672）上滑同样收成左下角一个圆。
+
+### 米家（custom.8 of 2.2.0）
+
+用户报三件事：编辑按钮被底栏盖住、底栏颜色不跟系统、上滑不收。按最后的要求只做前两件：
+
+- **颜色跟系统**：新增 `TargetAdapter.themeFollowsSystem`（默认 false），`isDarkGlass()` 的 AUTO
+  分支最前面判断它，为真就直接用 `systemNightMode()`。米家打开它 —— 原来走
+  `usesContentDarkMode` → `detectedContentDark`，是从卡片内容取色，所以深浅会跟着页面里
+  某块图走而不是系统开关。
+- **编辑按钮**：`MiHomeNativeLayout` 的底部预留原来只给「我的」和「产品」页，首页不在其中，
+  列表末尾的编辑按钮就停在浮动玻璃下面。首页加入 `scrollSafetyPage`。
+- **上滑收起**：做过又撤了（用户明确不要这个 App 的收起），`mihome` 不在
+  `FeedScrollCollapseTargets`，绘制也不用 `beginFeedArtwork`。
