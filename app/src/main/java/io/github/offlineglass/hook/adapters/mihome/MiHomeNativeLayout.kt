@@ -232,7 +232,10 @@ internal fun GlassHostLayout.adjustMiHomeBottomActions() {
 
         // list is also a full-height scroller with no native bar inset left.
 
-        val scrollSafetyPage = selected == adapterSlotCount - 1 ||
+        // The home page carries its edit action at the end of the list; without
+        // the reservation it stops underneath the floating glass.
+        val scrollSafetyPage = selected == 0 ||
+            selected == adapterSlotCount - 1 ||
 
             selected == MI_HOME_PRODUCT_INDEX
 

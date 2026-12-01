@@ -115,7 +115,10 @@ internal class MiHomeNavigationState : AppNavigationState {
         frame.enabledIndices.forEachIndexed { visualIndex, index ->
             val item = items.getOrNull(index)
             val centerX = horizontalPadding + (visualIndex + .5f) * frame.slotWidth
-            canvas.save(); canvas.scale(frame.iconScale * frame.extraScale, frame.iconScale * frame.extraScale,
+            // Shared helper: the active slot folds into the circle, the rest fade.
+            val slotSave = frame.beginFeedArtwork(canvas, visualIndex, index, centerX)
+            if (slotSave < 0) return@forEachIndexed
+            canvas.scale(frame.iconScale * frame.extraScale, frame.iconScale * frame.extraScale,
                 centerX, frame.height / 2f)
             val image = item?.let { readField(it, "mImageView") } as? View
             val animation = item?.let { readField(it, "mAnimView") } as? View
@@ -139,8 +142,11 @@ internal class MiHomeNavigationState : AppNavigationState {
             val text = item?.let { readField(it, "mText") } as? TextView
             val label = text?.text?.toString()?.trim().orEmpty().ifEmpty { labels.getOrElse(index) { "" } }
             labelPaint.color = text?.currentTextColor ?: if (index == frame.selectedIndex) 0xFF2587E8.toInt() else normalColor
-            if (!frame.iconOnly || icon == null) canvas.drawText(frame.localizeNavigationLabel(label), centerX, labelBaseline, labelPaint)
-            canvas.restore()
+            val caption = frame.labelFraction(index)
+            if ((!frame.iconOnly || icon == null) && caption > 0f) {
+                canvas.drawText(frame.localizeNavigationLabel(label), centerX, labelBaseline, labelPaint)
+            }
+            canvas.restoreToCount(slotSave)
         }
     }
 

@@ -143,6 +143,9 @@ internal interface TargetAdapter {
 
     /** A media bar keeps its feed gesture on the wide screen too. */
     val feedCollapseAllowsLandscape: Boolean get() = false
+
+    /** The bar follows the system light/dark switch instead of sampling content. */
+    val themeFollowsSystem: Boolean get() = false
     fun pageFeedCollapseEnabled(config: GlassConfig): Boolean? = null
     val feedCollapseUsesStructuralScrollTarget: Boolean get() = false
     val sourceParentVisibilityOnly: Boolean get() = false

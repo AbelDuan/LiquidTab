@@ -13844,7 +13844,8 @@ internal fun isDarkGlass(): Boolean {
 
         GlassConfig.THEME_DARK -> true
 
-        else -> appNavigationState?.resolveAutoDarkMode(this) ?: if (
+        else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
+            else appNavigationState?.resolveAutoDarkMode(this) ?: if (
 
             targetAdapter?.disablePlatformForceDark == true
 
