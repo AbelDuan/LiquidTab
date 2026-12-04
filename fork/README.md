@@ -190,3 +190,25 @@ CI 会创建 Release 并附 APK。
 
 处理：`frame.darkGlass == false` 时给投影的 `ImageView` 临时 `setColorFilter(0xFF8A8A8A, SRC_IN)`
 （跟原生浅色栏用的灰一致），画完恢复原 filter。深色玻璃不染色，保持原生观感。
+
+### 底栏深浅按页面自己的颜色（custom.10 of 2.2.0）
+
+用户报：拼多多这种本身不兼容夜间模式的应用，系统开着深色时底栏被画成黑色，压在白页面上很突兀。
+要求是「应用在浅色状态就浅色，在深色状态就深色」——也就是看页面自己画的颜色，不看系统开关。
+
+`isDarkGlass()` 的 AUTO 分支最后一格（没有任何主题声明、也没有 `resolveAutoDarkMode` 的应用）
+原来直接 `systemNightMode()`。现在改成：
+
+```
+pagePaintedDark() ?: detectedContentDark ?: systemNightMode()
+```
+
+- `pagePaintedDark()` 复用微博那套页面底色采样，但**不看主题属性**：主题说的是应用
+  「声明」什么，不是它「画」什么（DayNight 主题却不重绘的应用会是白页面；平台强制深色是在
+  绘制时反色，属性也仍是浅的）。它只认页面真正填满的不透明背景：页面级祖先（≥80% 宽、≥30% 高）
+  → window 装饰层 → 由底栏往上 6 层的背景。取不到就返回 null，交回原来的判定。
+- 采样结果为 null 时再看 `detectedContentDark`（从文字明暗反推），最后才是系统开关 —— 
+  取不到任何页面证据的应用，行为和以前完全一样。
+- 需要「只跟系统开关」的应用仍可用 `TargetAdapter.themeFollowsSystem`（米家）覆盖。
+
+改的是一个共享判定格，标志位、`usesContentDarkMode`、`disablePlatformForceDark` 三条既有分支没动。

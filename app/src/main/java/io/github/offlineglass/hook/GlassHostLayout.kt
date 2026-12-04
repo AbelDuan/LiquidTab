@@ -13865,7 +13865,9 @@ internal fun isDarkGlass(): Boolean {
 
         } else {
 
-            systemNightMode()
+            // 不跟夜间开关走的应用（拼多多没有深色模式）始终画自己的浅色页面，
+            // 此时页面画的颜色才是真相：页面取不到再看文字明暗，最后才退回开关。
+            pagePaintedDark() ?: detectedContentDark ?: systemNightMode()
 
         }
 
@@ -13892,6 +13894,8 @@ internal fun isDarkGlass(): Boolean {
 
     private var surfaceDarkCache: Pair<Long, Boolean?>? = null
 
+    private var paintedDarkCache: Pair<Long, Boolean?>? = null
+
     /**
      * Light or dark as the page is actually painted.
      *
@@ -13901,15 +13905,29 @@ internal fun isDarkGlass(): Boolean {
      * colour behind the host is that page: the native row when the bar has one,
      * otherwise the host's own page-wide ancestors, the window and the theme.
      */
-    private fun pageSurfaceDark(): Boolean? {
+    private fun pageSurfaceDark(): Boolean? = sampledPageDark(trustTheme = true)
+
+    /**
+     * Light or dark as the page draws itself, with the theme left out of the verdict.
+     *
+     * A theme attribute states what an app declares, not what it paints: an app with a
+     * DayNight theme that never redraws for night keeps a white page, and under platform
+     * force-dark a light palette is repainted dark at draw time. Only an opaque surface
+     * the page really fills counts for the bar's tone; when nothing is opaque the night
+     * switch keeps deciding, which is what every other app did before.
+     */
+    private fun pagePaintedDark(): Boolean? = sampledPageDark(trustTheme = false)
+
+    private fun sampledPageDark(trustTheme: Boolean): Boolean? {
         val now = SystemClock.uptimeMillis()
-        surfaceDarkCache?.let { (at, value) -> if (now - at < 300L) return value }
-        val value = runCatching { resolvePageSurfaceDark() }.getOrNull()
-        surfaceDarkCache = now to value
+        val cache = if (trustTheme) surfaceDarkCache else paintedDarkCache
+        cache?.let { (at, value) -> if (now - at < 300L) return value }
+        val value = runCatching { resolvePageSurfaceDark(trustTheme) }.getOrNull()
+        if (trustTheme) surfaceDarkCache = now to value else paintedDarkCache = now to value
         return value
     }
 
-    private fun resolvePageSurfaceDark(): Boolean? {
+    private fun resolvePageSurfaceDark(trustTheme: Boolean): Boolean? {
         val metrics = resources.displayMetrics
         val minWidth = metrics.widthPixels * PAGE_SURFACE_MIN_WIDTH
         val minHeight = metrics.heightPixels * PAGE_SURFACE_MIN_HEIGHT
@@ -13930,10 +13948,12 @@ internal fun isDarkGlass(): Boolean {
             noteSurface("decor", it)
             return it
         }
-        themeSurfaceColor(window)?.let { color ->
-            colorOfSurface(color)?.let {
-                noteSurface("theme", it)
-                return it
+        if (trustTheme) {
+            themeSurfaceColor(window)?.let { color ->
+                colorOfSurface(color)?.let {
+                    noteSurface("theme", it)
+                    return it
+                }
             }
         }
         var probe: View? = navigationSource ?: (parent as? View)

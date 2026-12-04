@@ -10,6 +10,12 @@
 | `5b76f2e` `fix(xhs): discover native search capsule in tab band` | 9.55 的放大镜是 `TextView` 的 compound drawable，不是独立图标；改为扫描顶栏带内、标签右侧、带背景的文字胶囊。 |
 | `f8be902` `feat(xhs): support PadHomeTabLayout` | 内屏走 `PadHomeTabLayout`，与 `HomeTabLayout` 是兄弟类；补 hook，否则内屏完全退回原生头部。 |
 
+## 共享判定：底栏深浅
+
+| 提交 | 说明 |
+| --- | --- |
+| `fix(theme): take the bar tone from the page, not the night switch` | AUTO 分支最后一格改为 `pagePaintedDark() ?: detectedContentDark ?: systemNightMode()`；新增不看主题属性的页面底色采样，拼多多这类没有深色模式的应用不再被画成黑栏。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |
