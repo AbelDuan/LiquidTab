@@ -285,3 +285,32 @@ else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
   `detectedContentDark` 参与裁决）。
 - 文字明暗扫描只保留给声明 `usesContentDarkMode` 的适配器（小米健康）。
 - 米家继续不用 `themeFollowsSystem`：它的页面底色就是它自己的主题。
+
+### 定案二：窗口背景（windowBackground）裁决（custom.15 of 2.2.0）
+
+custom.13 的页面祖先底色在本机实测**又错了一次**：拼多多横屏时，页面容器背景是深的，
+而它真正画出来的商品页是白的 —— 祖先背景同样不是「应用画了什么」。
+
+在 232 上把三件事同时打日志，同一台机器（系统深色）实测：
+
+| 应用 | 页面实际 | windowBackground | colorBackground | 进程 uiMode |
+| --- | --- | --- | --- | --- |
+| 拼多多 | 白 | **浅 ✓** | 浅 | 深 |
+| 微信 | 深 | **深 ✓** | 深 | 深 |
+| 高德 | 浅色地图 | **浅 ✓** | 深 | 深 |
+| 米家 | 浅（系统深色时它没转深） | **浅 ✓** | 深 | 深 |
+| B 站 | — | 未解析 | 深 | 深 |
+
+结论：`windowBackground` 才是应用**自己往窗口里填的那块面**，随应用真实主题走；
+`colorBackground` 跟着 DayNight 主题声明走（拼多多/高德/米家在深色系统下都被判深）；
+进程 uiMode 一律是深（Android 会把夜间配置下发给所有进程）。
+
+最终链：
+
+```kotlin
+resolveAutoDarkMode(app) ?: themePageDark() ?: appThemeNight()
+```
+
+`themePageDark()` = `windowBackground` → `colorBackground`（解析不到时）→ 300ms 缓存。
+这是**资源解析**，不是逐帧采样：滚动不改变它，所以基调稳定；应用换主题才会变一次。
+祖先背景扫描、文字明暗、像素探针全部退出裁决。

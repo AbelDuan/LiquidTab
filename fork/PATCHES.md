@@ -21,6 +21,8 @@
 
 | `fix(theme): settle on the page surface with uiMode as fallback` | 定案：`resolveAutoDarkMode ?: pagePaintedDark() ?: appThemeNight()`。页面底色只读不透明背景、滚动不变；uiMode 只作兜底（Android 会把夜间配置下发给所有进程，包括不实现深色的应用）。像素探针与文字明暗退出裁决。 |
 
+| `fix(theme): decide the tone from the window background` | 定案：`resolveAutoDarkMode ?: themePageDark() ?: appThemeNight()`，`themePageDark()` 解析 `windowBackground`（其次 `colorBackground`）并缓存 300ms。实机日志证明 windowBackground 与页面一致（拼多多白、微信深、高德浅、米家浅），而 colorBackground/uiMode 在深色系统下一律判深。祖先背景扫描等采样全部退出裁决。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |
