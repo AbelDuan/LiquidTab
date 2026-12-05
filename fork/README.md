@@ -239,3 +239,26 @@ pagePaintedDark() ?: detectedContentDark ?: systemNightMode()
 地图、视频这类 GL/Surface 页面的背景色更是什么都不说明，而像素永远是画出来的样子。
 
 读失败（窗口不可见、受保护内容）就保持上一次结果并继续往下走，不吞异常、也不当成功。
+
+### 底栏基调改成「应用当前模式」，不再逐帧采样（custom.12 of 2.2.0）
+
+用户实测反馈：拼多多开着自动深色时，上下滑动底栏会不断变色。根因是 custom.11 让**像素/内容**
+参与裁决——滚动时采样区域的内容变了，判定就跟着来回翻。这不是需求。
+
+需求是**稳定**：应用现在是深色模式，底栏就深色；应用是浅色模式，底栏就浅色。
+
+改成单一来源 `appThemeNight()`：
+
+```kotlin
+else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
+    else appNavigationState?.resolveAutoDarkMode(this) ?: appThemeNight()
+```
+
+- 取值是**本进程的 `resources.configuration.uiMode`**：这就是应用此刻真正应用的主题
+  （系统切换会改它，应用自己的深色开关也会改它），且只在模式变化时变一次 → 不随滚动变色。
+- 刻意**不看** `Resources.getSystem()`、`UiModeManager`、`Settings.Global dark_mode`：那三个说的是
+  「设备想怎样」，不是「这个应用画成什么样」。拼多多不跟系统走，进程是 DAY，之前却被这三个判成深色。
+- 随之删掉 custom.10/11 加的页面底色采样与 `PixelCopy` 探针（含 `pageSurfaceDark`、`pagePaintedDark`、
+  `barPixelDark`、`noteBarPixel` 与相关常量），它们是这次变色的来源。`detectedContentDark`
+  的文字扫描只留给适配器自己声明 `usesContentDarkMode` 的应用（小米健康），其余应用不再每 500ms 走一遍。
+- 米家去掉 `themeFollowsSystem`：它自己的模式（含系统切换带来的变化）已经是准的，不需要再旁路。

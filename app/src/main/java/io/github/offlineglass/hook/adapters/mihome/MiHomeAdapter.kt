@@ -12,9 +12,6 @@ internal object MiHomeAdapter : TargetAdapter {
     // Initializes native tab artwork and the host used by chrome/edit-mode handling.
     override val hasPerFrameScene = true
     override val usesContentDarkMode = true
-    // The tint follows the system switch; content sampling picked up card
-    // artwork and flipped the bar colour on the home page.
-    override val themeFollowsSystem = true
     override fun createNavigationState(context: Context): AppNavigationState = MiHomeNavigationState()
     override fun hookSignals() = io.github.offlineglass.hook.adapters.mihome.hookSignals()
 }

@@ -94,7 +94,6 @@ import android.util.Log
 
 import android.util.TypedValue
 
-import android.view.PixelCopy
 import android.view.Choreographer
 
 import android.view.MotionEvent
@@ -13765,6 +13764,11 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
         if (config.themeMode != GlassConfig.THEME_SYSTEM) return
 
+        // Only apps that opt into content-based theming read this scan; for everyone
+        // else it is a per-500ms walk of the visible labels that nothing consumes.
+        if (targetAdapter?.usesContentDarkMode != true &&
+            targetAdapter?.hideRedrawnNavigationSource != true) return
+
         val now = SystemClock.uptimeMillis()
 
         val probeInterval = targetAdapter?.themeProbeIntervalMs ?: THEME_PROBE_INTERVAL_MS
@@ -13845,261 +13849,34 @@ internal fun isDarkGlass(): Boolean {
 
         GlassConfig.THEME_DARK -> true
 
-        // AUTO：谁画这个页面，谁说了算。顺序从“最贴近应用自己”到“最远离”：
-        // 应用自己的判定 → 页面实际画出的像素 → 页面底色 → 主题底色 → 文字明暗 → 系统开关。
-        // 不跟系统深色走的应用（拼多多、小红书、微博都是白页面）在这里拿回自己的色，
-        // 平台强制深色反色过的页面也会由像素那一格纠正。
+        // AUTO：只看应用自己现在是什么模式。进程的 uiMode 就是应用当前真正应用的
+        // 主题（应用自己切深色也会改它），并且只在切换时变化 —— 用内容/像素逐帧采样会
+        // 让底栏随滚动不断变色，那不是需求。应用自己的判定优先，其次才是这个模式。
         else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
-            else appNavigationState?.resolveAutoDarkMode(this)
-                ?: barPixelDark()
-                ?: pagePaintedDark()
-                ?: pageSurfaceDark()
-                ?: detectedContentDark
-                ?: if (targetAdapter?.disablePlatformForceDark == true) false
-                    else systemNightMode()
+            else appNavigationState?.resolveAutoDarkMode(this) ?: appThemeNight()
 
     }
 
     }
 
 
-
-    /**
-
-     * One dark switch drives Weibo's glass fill, icon set and label colors �?
-
-     * the same chain bilibili uses. In-process uiMode signals cover the normal
-
-     * day/night flips; under HyperOS force-dark Weibo's process stays on the
-
-     * day configuration, and the module-side provider's live device state
-
-     * ([GlassConfig.systemDark]) is the signal that still reports dark.
-
-     */
-    private var surfaceProbes = 0
-
-    private var surfaceDarkCache: Pair<Long, Boolean?>? = null
-
-    private var paintedDarkCache: Pair<Long, Boolean?>? = null
-
-    /** Tone read from the window's own pixels just above the bar; null until measured. */
-    private var barPixelTone: Boolean? = null
-
-    private var barPixelBitmap: Bitmap? = null
-
-    private var barPixelReadInFlight = false
-
-    private var barPixelReadAt = 0L
-
-    private var barPixelProbes = 0
-
-    /**
-     * The tone of the page as the app paints it right above the bar.
-     *
-     * Every other signal describes what an app declares (theme attributes), what its
-     * views carry (backgrounds) or what its labels look like; only the window's own
-     * pixels show what it really draws, platform force-dark included. The strip sits
-     * above the host box so the bar's own drawing never feeds back into the reading.
-     * The read is asynchronous: this returns the last completed measurement and asks
-     * for a fresh one at most every [BAR_PIXEL_INTERVAL_MS].
-     */
-    private fun barPixelDark(): Boolean? {
-        val now = SystemClock.uptimeMillis()
-        if (!barPixelReadInFlight && now - barPixelReadAt >= BAR_PIXEL_INTERVAL_MS) {
-            barPixelReadAt = now
-            requestBarPixelRead()
-        }
-        return barPixelTone
-    }
-
-    private fun requestBarPixelRead() {
-        if (!isAttachedToWindow || width <= 0 || height <= 0) return
-        val window = context.findActivity()?.window ?: return
-        val density = resources.displayMetrics.density
-        val gap = (5f * density).toInt().coerceAtLeast(2)
-        val thickness = (16f * density).toInt().coerceAtLeast(4)
-        val location = IntArray(2)
-        getLocationInWindow(location)
-        val lower = location[1] - gap
-        if (lower <= thickness) return
-        val left = location[0] + (width * 0.25f).toInt()
-        val right = location[0] + (width * 0.75f).toInt()
-        if (right - left < 8) return
-        val source = Rect(left, lower - thickness, right, lower)
-        val cached = barPixelBitmap
-        val bitmap = if (cached != null && !cached.isRecycled &&
-            cached.width == source.width() && cached.height == source.height()) {
-            cached
-        } else {
-            cached?.recycle()
-            Bitmap.createBitmap(source.width(), source.height(), Bitmap.Config.ARGB_8888)
-                .also { barPixelBitmap = it }
-        }
-        barPixelReadInFlight = true
-        val posted = runCatching {
-            PixelCopy.request(window, source, bitmap, { result ->
-                barPixelReadInFlight = false
-                if (result == PixelCopy.SUCCESS) {
-                    applyBarPixelRead(bitmap)
-                } else {
-                    noteBarPixel("fail$result", null, source)
-                }
-            }, Handler(Looper.getMainLooper()))
-            true
-        }.getOrElse { error ->
-            noteBarPixel("throw:" + error.javaClass.simpleName, null, source)
-            false
-        }
-        if (!posted) barPixelReadInFlight = false
-    }
-
-    private fun applyBarPixelRead(bitmap: Bitmap) {
-        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return
-        val stepX = (bitmap.width / 24).coerceAtLeast(1)
-        val stepY = (bitmap.height / 6).coerceAtLeast(1)
-        var total = 0.0
-        var samples = 0
-        var y = 0
-        while (y < bitmap.height) {
-            var x = 0
-            while (x < bitmap.width) {
-                val color = bitmap.getPixel(x, y)
-                total += 0.2126 * Color.red(color) +
-                    0.7152 * Color.green(color) +
-                    0.0722 * Color.blue(color)
-                samples++
-                x += stepX
-            }
-            y += stepY
-        }
-        if (samples == 0) return
-        val average = total / samples
-        val dark = average < DARK_SURFACE_LUMINANCE
-        noteBarPixel("avg=" + average.toInt(), dark, null)
-        if (barPixelTone != dark) {
-            barPixelTone = dark
-            invalidate()
-        }
-    }
-
-    /** Bounded diagnostics: five lines per process, same budget the surface probe uses. */
-    private fun noteBarPixel(detail: String, dark: Boolean?, source: Rect?) {
-        if (barPixelProbes >= 5) return
-        barPixelProbes++
-        XposedBridge.log("[OfflineGlass][Surface] " + context.packageName +
-            " level=pixel " + detail +
-            " dark=" + dark +
-            (source?.let { " rect=" + it.left + "," + it.top + "-" + it.right + "," + it.bottom } ?: ""))
-    }
-
-    /**
-     * Light or dark as the page is actually painted.
-     *
-     * An app that disables platform force-dark draws its own palette, so the
-     * system night switch and the process configuration say nothing about it
-     * (Weibo renders a white page with the global night mode on). The opaque
-     * colour behind the host is that page: the native row when the bar has one,
-     * otherwise the host's own page-wide ancestors, the window and the theme.
-     */
-    private fun pageSurfaceDark(): Boolean? = sampledPageDark(trustTheme = true)
-
-    /**
-     * Light or dark as the page draws itself, with the theme left out of the verdict.
-     *
-     * A theme attribute states what an app declares, not what it paints: an app with a
-     * DayNight theme that never redraws for night keeps a white page, and under platform
-     * force-dark a light palette is repainted dark at draw time. Only an opaque surface
-     * the page really fills counts for the bar's tone; when nothing is opaque the night
-     * switch keeps deciding, which is what every other app did before.
-     */
-    private fun pagePaintedDark(): Boolean? = sampledPageDark(trustTheme = false)
-
-    private fun sampledPageDark(trustTheme: Boolean): Boolean? {
-        val now = SystemClock.uptimeMillis()
-        val cache = if (trustTheme) surfaceDarkCache else paintedDarkCache
-        cache?.let { (at, value) -> if (now - at < 300L) return value }
-        val value = runCatching { resolvePageSurfaceDark(trustTheme) }.getOrNull()
-        if (trustTheme) surfaceDarkCache = now to value else paintedDarkCache = now to value
-        return value
-    }
-
-    private fun resolvePageSurfaceDark(trustTheme: Boolean): Boolean? {
-        val metrics = resources.displayMetrics
-        val minWidth = metrics.widthPixels * PAGE_SURFACE_MIN_WIDTH
-        val minHeight = metrics.heightPixels * PAGE_SURFACE_MIN_HEIGHT
-        var view: View? = navigationSource ?: (parent as? View)
-        var depth = 0
-        while (view != null && depth < 8) {
-            if (view.width >= minWidth && view.height >= minHeight) {
-                colorOfDrawable(view.background)?.let {
-                    noteSurface("page", it)
-                    return it
-                }
-            }
-            view = view.parent as? View
-            depth++
-        }
-        val window = context.findActivity()?.window
-        colorOfDrawable(window?.decorView?.background)?.let {
-            noteSurface("decor", it)
-            return it
-        }
-        if (trustTheme) {
-            themeSurfaceColor(window)?.let { color ->
-                colorOfSurface(color)?.let {
-                    noteSurface("theme", it)
-                    return it
-                }
-            }
-        }
-        var probe: View? = navigationSource ?: (parent as? View)
-        var level = 0
-        while (probe != null && level < 6) {
-            colorOfDrawable(probe.background)?.let {
-                noteSurface("view" + level, it)
-                return it
-            }
-            probe = probe.parent as? View
-            level++
-        }
-        noteSurface("none", null)
-        return null
-    }
-
-    private fun themeSurfaceColor(window: android.view.Window?): Int? = runCatching {
-        val theme = window?.context?.theme ?: return@runCatching null
-        val attrs = theme.obtainStyledAttributes(intArrayOf(android.R.attr.colorBackground))
-        val color = attrs.getColor(0, 0)
-        attrs.recycle()
-        color
-    }.getOrNull()
-
-    private fun colorOfDrawable(drawable: android.graphics.drawable.Drawable?): Boolean? = when (drawable) {
-        is android.graphics.drawable.ColorDrawable -> colorOfSurface(drawable.color)
-        is android.graphics.drawable.GradientDrawable -> runCatching {
-            drawable.color?.defaultColor
-        }.getOrNull()?.let { colorOfSurface(it) }
-        else -> null
-    }
-
-    private fun colorOfSurface(color: Int?): Boolean? {
-        if (color == null || Color.alpha(color) < 200) return null
-        val luminance = 0.2126f * Color.red(color) +
-            0.7152f * Color.green(color) +
-            0.0722f * Color.blue(color)
-        return luminance < DARK_SURFACE_LUMINANCE
-    }
-
-    private fun noteSurface(level: String, dark: Boolean?) {
-        if (surfaceProbes >= 4) return
-        surfaceProbes++
-        XposedBridge.log("[OfflineGlass][Surface] " + context.packageName +
-            " level=" + level + " dark=" + dark)
-    }
 
     internal fun adapterContentOrSystemDark(): Boolean =
         systemNightMode() || config.systemDark || detectedContentDark == true
+
+    /**
+     * The mode the app itself is in right now.
+     *
+     * A process's configuration is the theme the app actually applied: the system may
+     * have switched it, or the app's own night switch may have. It changes on a mode
+     * change only, so the bar keeps one tone while the user scrolls. System-wide sources
+     * (system resources, UiModeManager, Settings.Global) are deliberately not consulted:
+     * they say what the *device* wants, not what this app draws, and that mismatch is
+     * what painted a black bar over Pinduoduo's white pages.
+     */
+    private fun appThemeNight(): Boolean =
+        resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
 
     private fun systemNightMode(): Boolean {
 
@@ -14779,12 +14556,6 @@ internal fun isDarkGlass(): Boolean {
         const val NAVIGATION_SNAPSHOT_STABLE_FRAMES = 3
 
         const val DARK_LABEL_LUMINANCE = 145f
-
-        /** An opaque surface darker than this reads as a dark-mode page. */
-        const val DARK_SURFACE_LUMINANCE = 96f
-
-        /** A pixel read every half second is enough for a tone; cheaper than per frame. */
-        const val BAR_PIXEL_INTERVAL_MS = 500L
 
         /** A page surface spans most of the screen; chrome containers do not. */
         const val PAGE_SURFACE_MIN_WIDTH = 0.8f

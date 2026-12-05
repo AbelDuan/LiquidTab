@@ -17,6 +17,8 @@
 | `fix(theme): take the bar tone from the page, not the night switch` | AUTO 分支最后一格改为 `pagePaintedDark() ?: detectedContentDark ?: systemNightMode()`；新增不看主题属性的页面底色采样，拼多多这类没有深色模式的应用不再被画成黑栏。 |
 | `fix(theme): let the window's own pixels decide the bar tone` | AUTO 收敛成一条链：应用判定 → 窗口像素 → 页面底色 → 主题底色 → 文字明暗 → 系统开关。新增 `barPixelDark()`（PixelCopy 读底栏上方 16dp），修掉小红书/B 站（采样没被走到）和高德（地图页面没有可读背景）在系统深色下的黑栏。 |
 
+| `fix(theme): keep one bar tone and follow the app's own mode` | AUTO 收敛为 `resolveAutoDarkMode ?: appThemeNight()`：只看本进程 uiMode，删掉 custom.10/11 的页面采样与 PixelCopy 探针；文字明暗扫描只对声明 `usesContentDarkMode` 的应用运行；米家去掉 `themeFollowsSystem`。修掉滚动时底栏反复变色。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |
