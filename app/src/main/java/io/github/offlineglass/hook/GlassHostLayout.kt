@@ -13853,88 +13853,13 @@ internal fun isDarkGlass(): Boolean {
         // 主题（应用自己切深色也会改它），并且只在切换时变化 —— 用内容/像素逐帧采样会
         // 让底栏随滚动不断变色，那不是需求。应用自己的判定优先，其次才是这个模式。
         else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
-            else appNavigationState?.resolveAutoDarkMode(this)
-                ?: themePageDark()
-                ?: appThemeNight()
+            else appNavigationState?.resolveAutoDarkMode(this) ?: appThemeNight()
 
     }
 
     }
 
 
-
-    private var surfaceProbes = 0
-
-    private var pageToneCache: Pair<Long, Boolean?>? = null
-
-    /**
-     * The tone of the page as the app's own theme declares it under the configuration it
-     * is actually running in.
-     *
-     * `windowBackground` is the surface the app fills its window with, so it follows the
-     * app's real theme whatever the system switch says: Pinduoduo's stays white with dark
-     * mode on, WeChat's turns dark. `colorBackground` is the second choice because some
-     * apps leave the window background unresolved; the process configuration is only the
-     * last resort, since Android hands the night configuration to every process - including
-     * the ones that never implement dark mode (Pinduoduo's uiMode is NIGHT while it keeps
-     * painting white pages).
-     *
-     * This is a resource resolution, not a per-frame sample: scrolling changes nothing, so
-     * the bar keeps one tone for as long as the app keeps one mode.
-     */
-    private fun themePageDark(): Boolean? {
-        val now = SystemClock.uptimeMillis()
-        pageToneCache?.let { (at, value) -> if (now - at < 300L) return value }
-        val window = context.findActivity()?.window
-        val value = runCatching { windowBackgroundDark(window) }.getOrNull()
-            ?: runCatching { themeSurfaceDark(window) }.getOrNull()
-        pageToneCache = now to value
-        return value
-    }
-
-    private fun windowBackgroundDark(window: android.view.Window?): Boolean? {
-        val theme = window?.context?.theme ?: return null
-        val typed = android.util.TypedValue()
-        if (!theme.resolveAttribute(android.R.attr.windowBackground, typed, true)) return null
-        val drawable = theme.getDrawable(typed.resourceId) ?: return null
-        return colorOfDrawable(drawable)?.also { noteSurface("windowBackground", it) }
-    }
-
-    private fun themeSurfaceDark(window: android.view.Window?): Boolean? {
-        val color = themeSurfaceColor(window) ?: return null
-        return colorOfSurface(color)?.also { noteSurface("colorBackground", it) }
-    }
-
-    private fun themeSurfaceColor(window: android.view.Window?): Int? = runCatching {
-        val theme = window?.context?.theme ?: return@runCatching null
-        val attrs = theme.obtainStyledAttributes(intArrayOf(android.R.attr.colorBackground))
-        val color = attrs.getColor(0, 0)
-        attrs.recycle()
-        color
-    }.getOrNull()
-
-    private fun colorOfDrawable(drawable: android.graphics.drawable.Drawable?): Boolean? = when (drawable) {
-        is android.graphics.drawable.ColorDrawable -> colorOfSurface(drawable.color)
-        is android.graphics.drawable.GradientDrawable -> runCatching {
-            drawable.color?.defaultColor
-        }.getOrNull()?.let { colorOfSurface(it) }
-        else -> null
-    }
-
-    private fun colorOfSurface(color: Int?): Boolean? {
-        if (color == null || Color.alpha(color) < 200) return null
-        val luminance = 0.2126f * Color.red(color) +
-            0.7152f * Color.green(color) +
-            0.0722f * Color.blue(color)
-        return luminance < DARK_SURFACE_LUMINANCE
-    }
-
-    private fun noteSurface(level: String, dark: Boolean?) {
-        if (surfaceProbes >= 4) return
-        surfaceProbes++
-        XposedBridge.log("[OfflineGlass][Theme] " + context.packageName +
-            " level=" + level + " dark=" + dark)
-    }
 
     internal fun adapterContentOrSystemDark(): Boolean =
         systemNightMode() || config.systemDark || detectedContentDark == true
@@ -14631,9 +14556,6 @@ internal fun isDarkGlass(): Boolean {
         const val NAVIGATION_SNAPSHOT_STABLE_FRAMES = 3
 
         const val DARK_LABEL_LUMINANCE = 145f
-
-        /** An opaque surface darker than this reads as a dark-mode page. */
-        const val DARK_SURFACE_LUMINANCE = 96f
 
         // QQ's drawer/page layers animate independently while remaining
 

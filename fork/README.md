@@ -314,3 +314,22 @@ resolveAutoDarkMode(app) ?: themePageDark() ?: appThemeNight()
 `themePageDark()` = `windowBackground` → `colorBackground`（解析不到时）→ 300ms 缓存。
 这是**资源解析**，不是逐帧采样：滚动不改变它，所以基调稳定；应用换主题才会变一次。
 祖先背景扫描、文字明暗、像素探针全部退出裁决。
+
+### 定案（最终）：只看应用当前模式（custom.16 of 2.2.0）
+
+用户澄清了关键事实：拼多多当时**就是深色模式** —— 顶部、状态栏都是黑的，界面本身是深的，
+只是商品图/商品背景是白的，所以画面看起来白。也就是说「页面底色」根本不是应用状态，
+拿它裁决必然出错（custom.10/13 两次都是这么错的）。
+
+最终规则就一句：**应用现在是什么模式，底栏就是什么模式**。
+
+```kotlin
+resolveAutoDarkMode(app) ?: appThemeNight()
+```
+
+`appThemeNight()` 读本进程 `resources.configuration.uiMode`：它随应用真正应用的主题走
+（系统切换、应用自己的深色开关都会改它），只在模式变化时变一次，滚动不变 → 稳定。
+不读页面底色、不读文字明暗、不读像素、不读 `colorBackground`/`windowBackground`。
+
+这也解释了此前几次「修好又坏」：它们都在试图推断「应用画成什么样」，而正确答案是
+「应用处于哪个模式」。窗口背景/页面容器/像素在读图页面（拼多多商品流、高德地图）上必然失真。

@@ -23,6 +23,8 @@
 
 | `fix(theme): decide the tone from the window background` | 定案：`resolveAutoDarkMode ?: themePageDark() ?: appThemeNight()`，`themePageDark()` 解析 `windowBackground`（其次 `colorBackground`）并缓存 300ms。实机日志证明 windowBackground 与页面一致（拼多多白、微信深、高德浅、米家浅），而 colorBackground/uiMode 在深色系统下一律判深。祖先背景扫描等采样全部退出裁决。 |
 
+| `fix(theme): one rule - the app's own mode` | 最终定案：`resolveAutoDarkMode ?: appThemeNight()`。拼多多当时本就是深色模式（顶栏/状态栏黑，只是商品图白），页面底色不能代表应用状态；所有页面/窗口/像素推断退出裁决，底栏随应用模式稳定不变。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |
