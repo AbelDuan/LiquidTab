@@ -13896,6 +13896,8 @@ internal fun isDarkGlass(): Boolean {
         val metrics = resources.displayMetrics
         val minWidth = metrics.widthPixels * PAGE_SURFACE_MIN_WIDTH
         val minHeight = metrics.heightPixels * PAGE_SURFACE_MIN_HEIGHT
+        val window = context.findActivity()?.window
+        noteThemeSurfaces(window)
         var view: View? = navigationSource ?: (parent as? View)
         var depth = 0
         while (view != null && depth < 8) {
@@ -13908,7 +13910,6 @@ internal fun isDarkGlass(): Boolean {
             view = view.parent as? View
             depth++
         }
-        val window = context.findActivity()?.window
         colorOfDrawable(window?.decorView?.background)?.let {
             noteSurface("decor", it)
             return it
@@ -13942,6 +13943,20 @@ internal fun isDarkGlass(): Boolean {
         attrs.recycle()
         color
     }.getOrNull()
+
+    /** Diagnostic: what the app's own window background resolves to right now. */
+    private fun noteThemeSurfaces(window: android.view.Window?) {
+        if (surfaceProbes >= 8) return
+        runCatching {
+            val theme = window?.context?.theme ?: return@runCatching
+            val typed = android.util.TypedValue()
+            val hasWindow = theme.resolveAttribute(android.R.attr.windowBackground, typed, true)
+            val windowDrawable = if (!hasWindow) null else theme.getDrawable(typed.resourceId)
+            noteSurface("theme.windowBackground", colorOfDrawable(windowDrawable))
+            noteSurface("theme.colorBackground", themeSurfaceColor(window)?.let { colorOfSurface(it) })
+            noteSurface("theme.uiModeNight", appThemeNight())
+        }
+    }
 
     private fun colorOfDrawable(drawable: android.graphics.drawable.Drawable?): Boolean? = when (drawable) {
         is android.graphics.drawable.ColorDrawable -> colorOfSurface(drawable.color)
