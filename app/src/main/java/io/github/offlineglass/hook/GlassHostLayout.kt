@@ -13892,6 +13892,8 @@ internal fun isDarkGlass(): Boolean {
 
     private var barPixelReadAt = 0L
 
+    private var barPixelProbes = 0
+
     /**
      * The tone of the page as the app paints it right above the bar.
      *
@@ -13938,10 +13940,17 @@ internal fun isDarkGlass(): Boolean {
         val posted = runCatching {
             PixelCopy.request(window, source, bitmap, { result ->
                 barPixelReadInFlight = false
-                if (result == PixelCopy.SUCCESS) applyBarPixelRead(bitmap)
+                if (result == PixelCopy.SUCCESS) {
+                    applyBarPixelRead(bitmap)
+                } else {
+                    noteBarPixel("fail$result", null, source)
+                }
             }, Handler(Looper.getMainLooper()))
             true
-        }.getOrDefault(false)
+        }.getOrElse { error ->
+            noteBarPixel("throw:" + error.javaClass.simpleName, null, source)
+            false
+        }
         if (!posted) barPixelReadInFlight = false
     }
 
@@ -13965,11 +13974,23 @@ internal fun isDarkGlass(): Boolean {
             y += stepY
         }
         if (samples == 0) return
-        val dark = total / samples < DARK_SURFACE_LUMINANCE
+        val average = total / samples
+        val dark = average < DARK_SURFACE_LUMINANCE
+        noteBarPixel("avg=" + average.toInt(), dark, null)
         if (barPixelTone != dark) {
             barPixelTone = dark
             invalidate()
         }
+    }
+
+    /** Bounded diagnostics: five lines per process, same budget the surface probe uses. */
+    private fun noteBarPixel(detail: String, dark: Boolean?, source: Rect?) {
+        if (barPixelProbes >= 5) return
+        barPixelProbes++
+        XposedBridge.log("[OfflineGlass][Surface] " + context.packageName +
+            " level=pixel " + detail +
+            " dark=" + dark +
+            (source?.let { " rect=" + it.left + "," + it.top + "-" + it.right + "," + it.bottom } ?: ""))
     }
 
     /**
