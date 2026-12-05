@@ -13853,13 +13853,118 @@ internal fun isDarkGlass(): Boolean {
         // 主题（应用自己切深色也会改它），并且只在切换时变化 —— 用内容/像素逐帧采样会
         // 让底栏随滚动不断变色，那不是需求。应用自己的判定优先，其次才是这个模式。
         else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
-            else appNavigationState?.resolveAutoDarkMode(this) ?: appThemeNight()
+            else appNavigationState?.resolveAutoDarkMode(this)
+                ?: pagePaintedDark()
+                ?: appThemeNight()
 
     }
 
     }
 
 
+
+    private var surfaceProbes = 0
+
+    private var surfaceDarkCache: Pair<Long, Boolean?>? = null
+
+    private var paintedDarkCache: Pair<Long, Boolean?>? = null
+
+
+    private fun pageSurfaceDark(): Boolean? = sampledPageDark(trustTheme = true)
+
+    /**
+     * Light or dark as the page draws itself, with the theme left out of the verdict.
+     *
+     * A theme attribute states what an app declares, not what it paints: an app with a
+     * DayNight theme that never redraws for night keeps a white page, and under platform
+     * force-dark a light palette is repainted dark at draw time. Only an opaque surface
+     * the page really fills counts for the bar's tone; when nothing is opaque the night
+     * switch keeps deciding, which is what every other app did before.
+     */
+    private fun pagePaintedDark(): Boolean? = sampledPageDark(trustTheme = false)
+
+    private fun sampledPageDark(trustTheme: Boolean): Boolean? {
+        val now = SystemClock.uptimeMillis()
+        val cache = if (trustTheme) surfaceDarkCache else paintedDarkCache
+        cache?.let { (at, value) -> if (now - at < 300L) return value }
+        val value = runCatching { resolvePageSurfaceDark(trustTheme) }.getOrNull()
+        if (trustTheme) surfaceDarkCache = now to value else paintedDarkCache = now to value
+        return value
+    }
+
+    private fun resolvePageSurfaceDark(trustTheme: Boolean): Boolean? {
+        val metrics = resources.displayMetrics
+        val minWidth = metrics.widthPixels * PAGE_SURFACE_MIN_WIDTH
+        val minHeight = metrics.heightPixels * PAGE_SURFACE_MIN_HEIGHT
+        var view: View? = navigationSource ?: (parent as? View)
+        var depth = 0
+        while (view != null && depth < 8) {
+            if (view.width >= minWidth && view.height >= minHeight) {
+                colorOfDrawable(view.background)?.let {
+                    noteSurface("page", it)
+                    return it
+                }
+            }
+            view = view.parent as? View
+            depth++
+        }
+        val window = context.findActivity()?.window
+        colorOfDrawable(window?.decorView?.background)?.let {
+            noteSurface("decor", it)
+            return it
+        }
+        if (trustTheme) {
+            themeSurfaceColor(window)?.let { color ->
+                colorOfSurface(color)?.let {
+                    noteSurface("theme", it)
+                    return it
+                }
+            }
+        }
+        var probe: View? = navigationSource ?: (parent as? View)
+        var level = 0
+        while (probe != null && level < 6) {
+            colorOfDrawable(probe.background)?.let {
+                noteSurface("view" + level, it)
+                return it
+            }
+            probe = probe.parent as? View
+            level++
+        }
+        noteSurface("none", null)
+        return null
+    }
+
+    private fun themeSurfaceColor(window: android.view.Window?): Int? = runCatching {
+        val theme = window?.context?.theme ?: return@runCatching null
+        val attrs = theme.obtainStyledAttributes(intArrayOf(android.R.attr.colorBackground))
+        val color = attrs.getColor(0, 0)
+        attrs.recycle()
+        color
+    }.getOrNull()
+
+    private fun colorOfDrawable(drawable: android.graphics.drawable.Drawable?): Boolean? = when (drawable) {
+        is android.graphics.drawable.ColorDrawable -> colorOfSurface(drawable.color)
+        is android.graphics.drawable.GradientDrawable -> runCatching {
+            drawable.color?.defaultColor
+        }.getOrNull()?.let { colorOfSurface(it) }
+        else -> null
+    }
+
+    private fun colorOfSurface(color: Int?): Boolean? {
+        if (color == null || Color.alpha(color) < 200) return null
+        val luminance = 0.2126f * Color.red(color) +
+            0.7152f * Color.green(color) +
+            0.0722f * Color.blue(color)
+        return luminance < DARK_SURFACE_LUMINANCE
+    }
+
+    private fun noteSurface(level: String, dark: Boolean?) {
+        if (surfaceProbes >= 4) return
+        surfaceProbes++
+        XposedBridge.log("[OfflineGlass][Surface] " + context.packageName +
+            " level=" + level + " dark=" + dark)
+    }
 
     internal fun adapterContentOrSystemDark(): Boolean =
         systemNightMode() || config.systemDark || detectedContentDark == true
@@ -14556,6 +14661,13 @@ internal fun isDarkGlass(): Boolean {
         const val NAVIGATION_SNAPSHOT_STABLE_FRAMES = 3
 
         const val DARK_LABEL_LUMINANCE = 145f
+
+        /** An opaque surface darker than this reads as a dark-mode page. */
+        const val DARK_SURFACE_LUMINANCE = 96f
+
+        /** A page surface spans most of the screen; chrome containers do not. */
+        const val PAGE_SURFACE_MIN_WIDTH = 0.8f
+        const val PAGE_SURFACE_MIN_HEIGHT = 0.3f
 
         /** A page surface spans most of the screen; chrome containers do not. */
         const val PAGE_SURFACE_MIN_WIDTH = 0.8f

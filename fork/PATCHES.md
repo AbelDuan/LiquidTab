@@ -19,6 +19,8 @@
 
 | `fix(theme): keep one bar tone and follow the app's own mode` | AUTO 收敛为 `resolveAutoDarkMode ?: appThemeNight()`：只看本进程 uiMode，删掉 custom.10/11 的页面采样与 PixelCopy 探针；文字明暗扫描只对声明 `usesContentDarkMode` 的应用运行；米家去掉 `themeFollowsSystem`。修掉滚动时底栏反复变色。 |
 
+| `fix(theme): settle on the page surface with uiMode as fallback` | 定案：`resolveAutoDarkMode ?: pagePaintedDark() ?: appThemeNight()`。页面底色只读不透明背景、滚动不变；uiMode 只作兜底（Android 会把夜间配置下发给所有进程，包括不实现深色的应用）。像素探针与文字明暗退出裁决。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |

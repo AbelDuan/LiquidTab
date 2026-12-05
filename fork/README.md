@@ -262,3 +262,26 @@ else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
   `barPixelDark`、`noteBarPixel` 与相关常量），它们是这次变色的来源。`detectedContentDark`
   的文字扫描只留给适配器自己声明 `usesContentDarkMode` 的应用（小米健康），其余应用不再每 500ms 走一遍。
 - 米家去掉 `themeFollowsSystem`：它自己的模式（含系统切换带来的变化）已经是准的，不需要再旁路。
+
+### 定案：页面底色裁决、uiMode 兜底、其余采样全删（custom.13 of 2.2.0）
+
+custom.12 只看 `uiMode` 走过了头：Android 会把夜间配置**下发给所有进程**，包括不实现深色的应用。
+拼多多进程里 `uiMode` 就是 NIGHT，于是底栏又变黑了（横屏实机复现）。
+
+这次的规则，按「稳定」和「贴近应用实际画的东西」两条一起定：
+
+```kotlin
+else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
+    else appNavigationState?.resolveAutoDarkMode(this)
+        ?: pagePaintedDark()      // 页面真正填满的那块不透明底色，300ms 缓存
+        ?: appThemeNight()        // 取不到才看进程 uiMode
+```
+
+- `pagePaintedDark()` 走的是视图祖先的不透明背景色，**滚动不会改变它**（滚动改的是内容，
+  不是页面容器），所以底色稳定；拼多多的白页面因此稳定地给浅色底栏。
+- 它只看页面容器/装饰层的**背景色**，不看**主题属性**、不看文字明暗、不读像素。
+  主题属性和 uiMode 一样是「声明」，文字明暗与像素读数是**逐帧内容**——后两者正是
+  custom.11 让底栏随滚动变色的原因，现已全部删除（`barPixelDark`、`PixelCopy` 请求、
+  `detectedContentDark` 参与裁决）。
+- 文字明暗扫描只保留给声明 `usesContentDarkMode` 的适配器（小米健康）。
+- 米家继续不用 `themeFollowsSystem`：它的页面底色就是它自己的主题。
