@@ -14669,10 +14669,6 @@ internal fun isDarkGlass(): Boolean {
         const val PAGE_SURFACE_MIN_WIDTH = 0.8f
         const val PAGE_SURFACE_MIN_HEIGHT = 0.3f
 
-        /** A page surface spans most of the screen; chrome containers do not. */
-        const val PAGE_SURFACE_MIN_WIDTH = 0.8f
-        const val PAGE_SURFACE_MIN_HEIGHT = 0.3f
-
         // QQ's drawer/page layers animate independently while remaining
 
         // attached. Probe once per display frame so the home bar begins its
