@@ -212,3 +212,30 @@ pagePaintedDark() ?: detectedContentDark ?: systemNightMode()
 - 需要「只跟系统开关」的应用仍可用 `TargetAdapter.themeFollowsSystem`（米家）覆盖。
 
 改的是一个共享判定格，标志位、`usesContentDarkMode`、`disablePlatformForceDark` 三条既有分支没动。
+
+### 底栏深浅改由「页面自己画的像素」裁决（custom.11 of 2.2.0）
+
+实测（custom.10 装在机器上，系统深色，逐个应用截图）发现光靠页面背景色还不够：
+
+| 应用 | 系统深色时的页面 | custom.10 的底栏 | 问题 |
+| --- | --- | --- | --- |
+| 拼多多 | 白 | 浅 ✓ | 已修 |
+| 小红书 | 白 | **深 ✗** | 走 `usesContentDarkMode` 分支，采样压根没跑，`detectedContentDark` 为空就退回系统开关 |
+| B 站（搜索页） | 白 | **深 ✗** | 同上 |
+| 高德 | 浅色地图 | **深 ✗** | 它没有可读的页面背景（地图是 SurfaceView），采样返回 null 后退回系统开关 |
+
+结论：`systemNightMode()` 这一格不能留在默认链里，只要它还能被走到，就一定会出现「应用浅色、底栏深色」。
+改成按「离应用自己有多近」排序的单一链：
+
+```
+应用自己的判定(resolveAutoDarkMode/forceDarkMode/forceLightMode/themeFollowsSystem)
+  → 窗口像素（新增）→ 页面底色 → 主题底色 → 文字明暗 → 系统开关（最后的兜底）
+```
+
+新增 `barPixelDark()`：用 `PixelCopy.request(window, rect, bitmap, …)` 每 500ms 读一次**底栏正上方**
+那条 16dp 高的窗口像素，算平均亮度定深浅。为什么在底栏上方而不是底栏本身：
+自己画的玻璃就在窗口里，直接读会把输出喂回输入；上方那条是页面，正是玻璃要折射的内容。
+为什么用像素而不是主题/背景色：平台强制深色是在绘制时反色的，`colorBackground` 仍是浅的；
+地图、视频这类 GL/Surface 页面的背景色更是什么都不说明，而像素永远是画出来的样子。
+
+读失败（窗口不可见、受保护内容）就保持上一次结果并继续往下走，不吞异常、也不当成功。

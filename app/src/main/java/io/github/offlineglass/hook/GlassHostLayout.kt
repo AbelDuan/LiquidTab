@@ -94,6 +94,7 @@ import android.util.Log
 
 import android.util.TypedValue
 
+import android.view.PixelCopy
 import android.view.Choreographer
 
 import android.view.MotionEvent
@@ -13844,32 +13845,18 @@ internal fun isDarkGlass(): Boolean {
 
         GlassConfig.THEME_DARK -> true
 
+        // AUTO：谁画这个页面，谁说了算。顺序从“最贴近应用自己”到“最远离”：
+        // 应用自己的判定 → 页面实际画出的像素 → 页面底色 → 主题底色 → 文字明暗 → 系统开关。
+        // 不跟系统深色走的应用（拼多多、小红书、微博都是白页面）在这里拿回自己的色，
+        // 平台强制深色反色过的页面也会由像素那一格纠正。
         else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
-            else appNavigationState?.resolveAutoDarkMode(this) ?: if (
-
-            targetAdapter?.disablePlatformForceDark == true
-
-        ) {
-
-            pageSurfaceDark() ?: detectedContentDark ?: false
-
-        } else if (
-
-            targetAdapter?.usesContentDarkMode == true ||
-
-            targetAdapter?.hideRedrawnNavigationSource == true
-
-        ) {
-
-            detectedContentDark ?: systemNightMode()
-
-        } else {
-
-            // 不跟夜间开关走的应用（拼多多没有深色模式）始终画自己的浅色页面，
-            // 此时页面画的颜色才是真相：页面取不到再看文字明暗，最后才退回开关。
-            pagePaintedDark() ?: detectedContentDark ?: systemNightMode()
-
-        }
+            else appNavigationState?.resolveAutoDarkMode(this)
+                ?: barPixelDark()
+                ?: pagePaintedDark()
+                ?: pageSurfaceDark()
+                ?: detectedContentDark
+                ?: if (targetAdapter?.disablePlatformForceDark == true) false
+                    else systemNightMode()
 
     }
 
@@ -13895,6 +13882,95 @@ internal fun isDarkGlass(): Boolean {
     private var surfaceDarkCache: Pair<Long, Boolean?>? = null
 
     private var paintedDarkCache: Pair<Long, Boolean?>? = null
+
+    /** Tone read from the window's own pixels just above the bar; null until measured. */
+    private var barPixelTone: Boolean? = null
+
+    private var barPixelBitmap: Bitmap? = null
+
+    private var barPixelReadInFlight = false
+
+    private var barPixelReadAt = 0L
+
+    /**
+     * The tone of the page as the app paints it right above the bar.
+     *
+     * Every other signal describes what an app declares (theme attributes), what its
+     * views carry (backgrounds) or what its labels look like; only the window's own
+     * pixels show what it really draws, platform force-dark included. The strip sits
+     * above the host box so the bar's own drawing never feeds back into the reading.
+     * The read is asynchronous: this returns the last completed measurement and asks
+     * for a fresh one at most every [BAR_PIXEL_INTERVAL_MS].
+     */
+    private fun barPixelDark(): Boolean? {
+        val now = SystemClock.uptimeMillis()
+        if (!barPixelReadInFlight && now - barPixelReadAt >= BAR_PIXEL_INTERVAL_MS) {
+            barPixelReadAt = now
+            requestBarPixelRead()
+        }
+        return barPixelTone
+    }
+
+    private fun requestBarPixelRead() {
+        if (!isAttachedToWindow || width <= 0 || height <= 0) return
+        val window = context.findActivity()?.window ?: return
+        val density = resources.displayMetrics.density
+        val gap = (5f * density).toInt().coerceAtLeast(2)
+        val thickness = (16f * density).toInt().coerceAtLeast(4)
+        val location = IntArray(2)
+        getLocationInWindow(location)
+        val lower = location[1] - gap
+        if (lower <= thickness) return
+        val left = location[0] + (width * 0.25f).toInt()
+        val right = location[0] + (width * 0.75f).toInt()
+        if (right - left < 8) return
+        val source = Rect(left, lower - thickness, right, lower)
+        val cached = barPixelBitmap
+        val bitmap = if (cached != null && !cached.isRecycled &&
+            cached.width == source.width() && cached.height == source.height()) {
+            cached
+        } else {
+            cached?.recycle()
+            Bitmap.createBitmap(source.width(), source.height(), Bitmap.Config.ARGB_8888)
+                .also { barPixelBitmap = it }
+        }
+        barPixelReadInFlight = true
+        val posted = runCatching {
+            PixelCopy.request(window, source, bitmap, { result ->
+                barPixelReadInFlight = false
+                if (result == PixelCopy.SUCCESS) applyBarPixelRead(bitmap)
+            }, Handler(Looper.getMainLooper()))
+            true
+        }.getOrDefault(false)
+        if (!posted) barPixelReadInFlight = false
+    }
+
+    private fun applyBarPixelRead(bitmap: Bitmap) {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return
+        val stepX = (bitmap.width / 24).coerceAtLeast(1)
+        val stepY = (bitmap.height / 6).coerceAtLeast(1)
+        var total = 0.0
+        var samples = 0
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val color = bitmap.getPixel(x, y)
+                total += 0.2126 * Color.red(color) +
+                    0.7152 * Color.green(color) +
+                    0.0722 * Color.blue(color)
+                samples++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (samples == 0) return
+        val dark = total / samples < DARK_SURFACE_LUMINANCE
+        if (barPixelTone != dark) {
+            barPixelTone = dark
+            invalidate()
+        }
+    }
 
     /**
      * Light or dark as the page is actually painted.
@@ -14685,6 +14761,9 @@ internal fun isDarkGlass(): Boolean {
 
         /** An opaque surface darker than this reads as a dark-mode page. */
         const val DARK_SURFACE_LUMINANCE = 96f
+
+        /** A pixel read every half second is enough for a tone; cheaper than per frame. */
+        const val BAR_PIXEL_INTERVAL_MS = 500L
 
         /** A page surface spans most of the screen; chrome containers do not. */
         const val PAGE_SURFACE_MIN_WIDTH = 0.8f
