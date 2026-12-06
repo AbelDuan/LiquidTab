@@ -31,7 +31,7 @@ android {
         applicationId = "io.github.offlineglass"
         minSdk = 35
         targetSdk = 37
-        versionCode = 235
+        versionCode = 236
         versionName = "2.2.0"
         buildConfigField("Boolean", "BETA_BUILD", "false")
 

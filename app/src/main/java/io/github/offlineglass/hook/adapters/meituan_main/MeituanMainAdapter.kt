@@ -4,7 +4,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.content.Context
 import io.github.offlineglass.hook.GlassHostLayout
-import io.github.offlineglass.hook.findActivity
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.AppNativeChromeController
 import io.github.offlineglass.hook.adapters.TargetAdapter
@@ -86,7 +85,15 @@ internal object MeituanMainAdapter : TargetAdapter {
     private var probeWrites = 0
     private fun probeTakeoutRow(view: ViewGroup, idName: String?, score: Int) {
         if (probeWrites >= 14) return
-        val activity = view.context.findActivity()?.javaClass?.name.orEmpty()
+        var context: android.content.Context? = view.context
+        var activity = ""
+        while (context is android.content.ContextWrapper) {
+            if (context is android.app.Activity) {
+                activity = context.javaClass.name
+                break
+            }
+            context = context.baseContext
+        }
         if (!activity.contains("TakeoutActivity")) return
         probeWrites++
         val texts = ArrayList<String>()
