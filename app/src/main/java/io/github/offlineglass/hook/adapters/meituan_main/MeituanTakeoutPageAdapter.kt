@@ -17,7 +17,7 @@ import io.github.offlineglass.targets.TargetSpec
  * 不套主 App 的「藏掉视频格」，也不套它那套五格布局。行本身按结构识别，不看类名，
  * 因为这一行的 id 与类名每次发版都在变。
  */
-internal object MeituanTakeoutPageAdapter : TargetAdapter by MeituanMainAdapter {
+internal object MeituanTakeoutPageAdapter : TargetAdapter {
     override val key = "meituan"
 
     /** 白底页面：强制浅色，否则系统深色会给它画一块黑玻璃。 */
@@ -27,11 +27,14 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter by MeituanMainAdapter 
     override fun normalizeConfig(config: io.github.offlineglass.config.GlassConfig,
         activity: android.app.Activity?): io.github.offlineglass.config.GlassConfig = normalizeConfig(config)
 
-    /** 主 App 的页面状态绑定的是它自己的五格结构，这一页不要用它。 */
-    override fun createNavigationState(context: android.content.Context): AppNavigationState? = null
-    override fun createNavigationState(
-        context: android.content.Context, host: io.github.offlineglass.hook.GlassHostLayout,
-    ): AppNavigationState? = null
+    /**
+     * 图标与文字都由应用自己画，模块只在它们后面铺玻璃 —— 这样图标就是原生尺寸，
+     * 不会出现「投影放大/缩小」那类失真。原生栏自己的底色容器单独隐藏掉，
+     * 否会看到两条栏叠在一起。
+     */
+    override val nativeSelectionReliable = false
+    override val drawsNavigationInOptics = true
+    override val keepNavigationSourceVisible = true
 
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
         takeoutPageSlots(group)
@@ -40,6 +43,26 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter by MeituanMainAdapter 
 
     override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int =
         if (isTakeoutPageRow(view)) score + 60 else 0
+
+    override fun suppressNativeBottomChrome(navigation: ViewGroup) = hideBarBackdrop(navigation)
+
+    override fun suppressNativeBottomChromeOnRebind(navigation: ViewGroup) = hideBarBackdrop(navigation)
+}
+
+/**
+ * 把这一行所在的容器里、除这一行之外的「栏底色」藏掉。
+ *
+ * 实机结构：`bottom_view` 下有两个子 View —— `indicator_bg_container`（栏底色）和 `pq_`（真正
+ * 的行）。只认「兄弟里那个不是行的」，不点名 id 或类名。
+ */
+private fun hideBarBackdrop(navigation: ViewGroup) {
+    val container = navigation.parent as? ViewGroup ?: return
+    for (index in 0 until container.childCount) {
+        val sibling = container.getChildAt(index)
+        if (sibling === navigation) continue
+        if (sibling.visibility != View.GONE) sibling.visibility = View.INVISIBLE
+        sibling.background = null
+    }
 }
 
 /**
