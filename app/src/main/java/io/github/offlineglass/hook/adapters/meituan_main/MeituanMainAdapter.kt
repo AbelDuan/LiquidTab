@@ -4,6 +4,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.content.Context
 import io.github.offlineglass.hook.GlassHostLayout
+import io.github.offlineglass.hook.findActivity
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.AppNativeChromeController
 import io.github.offlineglass.hook.adapters.TargetAdapter
@@ -75,8 +76,36 @@ internal object MeituanMainAdapter : TargetAdapter {
         MeituanMainNativeTabs.isNavigationRow(navigation)
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
         SLOT_COUNT.takeIf { MeituanMainNativeTabs.isNavigationRow(group) }
-    override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int =
-        if (idName == "bottom_tab_block" || MeituanMainNativeTabs.isNavigationRow(view)) score else 0
+    override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int {
+        if (idName == "bottom_tab_block" || MeituanMainNativeTabs.isNavigationRow(view)) return score
+        probeTakeoutRow(view, idName, score)
+        return 0
+    }
+
+    /** Diagnostic: what the embedded 外卖 page offers as a candidate row. */
+    private var probeWrites = 0
+    private fun probeTakeoutRow(view: ViewGroup, idName: String?, score: Int) {
+        if (probeWrites >= 14) return
+        val activity = view.context.findActivity()?.javaClass?.name.orEmpty()
+        if (!activity.contains("TakeoutActivity")) return
+        probeWrites++
+        val texts = ArrayList<String>()
+        val stack = ArrayDeque<android.view.View>()
+        for (i in 0 until view.childCount) stack += view.getChildAt(i)
+        var visited = 0
+        while (stack.isNotEmpty() && visited++ < 40) {
+            val child = stack.removeLast()
+            if (child is android.widget.TextView) {
+                val text = child.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty()) texts += text
+            }
+            if (child is ViewGroup) for (i in 0 until child.childCount) stack += child.getChildAt(i)
+        }
+        android.util.Log.e("[OfflineGlass][MtRow]",
+            "cls=" + view.javaClass.name + " id=" + idName + " score=" + score +
+                " size=" + view.width + "x" + view.height + " kids=" + view.childCount +
+                " texts=" + texts.take(8).joinToString("|"))
+    }
     override fun resolveNestedNavigation(navigation: ViewGroup): Pair<ViewGroup, Int>? {
         val row = MeituanMainNativeTabs.row(navigation) ?: return null
         return row to SLOT_COUNT
