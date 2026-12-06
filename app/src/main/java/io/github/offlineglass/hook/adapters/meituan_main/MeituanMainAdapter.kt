@@ -93,7 +93,7 @@ internal object MeituanMainAdapter : TargetAdapter {
         MeituanMainNativeTabs.isNavigationRow(navigation) || isTakeoutPageRow(navigation)
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? = when {
         MeituanMainNativeTabs.isNavigationRow(group) -> SLOT_COUNT
-        isTakeoutPageRow(group) -> 4
+        isTakeoutPageRow(group) -> takeoutPageSlots(group)
         else -> null
     }
     override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int {

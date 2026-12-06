@@ -25,7 +25,7 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter {
     override val keepNavigationSourceVisible = true
 
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
-        TAKEOT_PAGE_SLOTS.takeIf { isTakeoutPageRow(group) }
+        takeoutPageSlots(group)
 
     override fun acceptsNavigationSource(navigation: ViewGroup): Boolean = isTakeoutPageRow(navigation)
 
@@ -33,33 +33,46 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter {
         if (isTakeoutPageRow(view)) score + 60 else 0
 }
 
-private const val TAKEOT_PAGE_SLOTS = 4
+/**
+ * 这一行的格数：数「有文字」的格子，而不是子 View 数。
+ *
+ * 实机结构（美团 12 月版）：`bottom_view` 里放 `indicator_bg_container`（栏底色）和
+ * `pq_`（行本身），`pq_` 有五个子格 —— 外卖 / 神券 / 一个 0×0 的占位 / 订单 / 我的，
+ * 真正显示的是四个。所以按文字数格，空占位不占位次。
+ */
+internal fun takeoutPageSlots(view: ViewGroup): Int? {
+    if (!isTakeoutPageRow(view)) return null
+    var labelled = 0
+    for (index in 0 until view.childCount) {
+        val cell = view.getChildAt(index) as? ViewGroup ?: continue
+        if (firstText(cell) != null) labelled++
+    }
+    return labelled.takeIf { it in 2..6 }
+}
 
 /**
- * 四格、贴底、横向铺满、每格都带文字的容器。
+ * 四格左右、贴底、横向铺满、每格都带文字的容器。
  *
- * 只描述结构：美团外卖这一行的类名和 id 随版本变过，标签文字是唯一稳定的东西，
- * 但这里连文字都不作硬条件（只要求四格都有文字），以免下一版换文案就失效。
+ * 只描述结构：美团外卖这一行的类名和 id 每个版本都在变，标签文字是唯一稳定的东西，
+ * 所以这里不锁死文案，只要求「多数格子有文字」，换文案/换图不会失效。
  */
 internal fun isTakeoutPageRow(view: ViewGroup): Boolean {
-    if (view.childCount != TAKEOT_PAGE_SLOTS) return false
+    if (view.childCount !in 3..6) return false
     if (view.width <= 0 || view.height <= 0) return false
     val density = view.resources.displayMetrics.density
-    val heightDp = view.height / density
-    if (heightDp !in 42f..140f) return false
+    if (view.height / density !in 42f..140f) return false
     val root = view.rootView ?: return false
     if (root.width <= 0 || root.height <= 0) return false
     if (view.width.toFloat() / root.width < 0.9f) return false
     val location = IntArray(2)
     view.getLocationInWindow(location)
-    val bottomRatio = (location[1] + view.height).toFloat() / root.height
-    if (bottomRatio < 0.86f) return false
+    if ((location[1] + view.height).toFloat() / root.height < 0.86f) return false
     var labelled = 0
     for (index in 0 until view.childCount) {
-        val cell = view.getChildAt(index) as? ViewGroup ?: return false
+        val cell = view.getChildAt(index) as? ViewGroup ?: continue
         if (firstText(cell) != null) labelled++
     }
-    return labelled >= TAKEOT_PAGE_SLOTS - 1
+    return labelled >= view.childCount - 1 && labelled >= 3
 }
 
 private fun firstText(view: View): String? {
