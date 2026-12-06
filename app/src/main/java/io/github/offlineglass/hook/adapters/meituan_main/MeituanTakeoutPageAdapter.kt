@@ -1,0 +1,76 @@
+package io.github.offlineglass.hook.adapters.meituan_main
+
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import io.github.offlineglass.hook.adapters.TargetAdapter
+import io.github.offlineglass.targets.TargetSpec
+
+/**
+ * 美团主 App 里的「外卖」页。
+ *
+ * 点「外卖」进的是 `com.sankuai.waimai.business.page.homepage.TakeoutActivity` —— 它就是美团外卖
+ * 那套页面被嵌进了美团里，底部是它自己的四格栏（外卖 / 神券 / 订单 / 我的）。这一页不能套主 App
+ * 的适配器：主 App 那套是「自己画五格、强制浅色、藏掉视频格」，放到这里是错的。
+ *
+ * 因此这里只做一件事：让共享渲染器把玻璃面板画到这一行**后面**，原生四个图标与文字原样保留。
+ * 行本身按结构识别，不看类名（见 [isTakeoutPageRow]），版本改名不影响。
+ */
+internal object MeituanTakeoutPageAdapter : TargetAdapter {
+    override val key = "meituan"
+
+    /** 原生栏保持可见：图标、文字都由应用自己画，模块只负责玻璃与折射。 */
+    override val nativeSelectionReliable = false
+    override val drawsNavigationInOptics = true
+    override val keepNavigationSourceVisible = true
+
+    override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
+        TAKEOT_PAGE_SLOTS.takeIf { isTakeoutPageRow(group) }
+
+    override fun acceptsNavigationSource(navigation: ViewGroup): Boolean = isTakeoutPageRow(navigation)
+
+    override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int =
+        if (isTakeoutPageRow(view)) score + 60 else 0
+}
+
+private const val TAKEOT_PAGE_SLOTS = 4
+
+/**
+ * 四格、贴底、横向铺满、每格都带文字的容器。
+ *
+ * 只描述结构：美团外卖这一行的类名和 id 随版本变过，标签文字是唯一稳定的东西，
+ * 但这里连文字都不作硬条件（只要求四格都有文字），以免下一版换文案就失效。
+ */
+internal fun isTakeoutPageRow(view: ViewGroup): Boolean {
+    if (view.childCount != TAKEOT_PAGE_SLOTS) return false
+    if (view.width <= 0 || view.height <= 0) return false
+    val density = view.resources.displayMetrics.density
+    val heightDp = view.height / density
+    if (heightDp !in 42f..140f) return false
+    val root = view.rootView ?: return false
+    if (root.width <= 0 || root.height <= 0) return false
+    if (view.width.toFloat() / root.width < 0.9f) return false
+    val location = IntArray(2)
+    view.getLocationInWindow(location)
+    val bottomRatio = (location[1] + view.height).toFloat() / root.height
+    if (bottomRatio < 0.86f) return false
+    var labelled = 0
+    for (index in 0 until view.childCount) {
+        val cell = view.getChildAt(index) as? ViewGroup ?: return false
+        if (firstText(cell) != null) labelled++
+    }
+    return labelled >= TAKEOT_PAGE_SLOTS - 1
+}
+
+private fun firstText(view: View): String? {
+    if (view is TextView) {
+        val text = view.text?.toString()?.trim().orEmpty()
+        if (text.isNotEmpty()) return text
+    }
+    if (view is ViewGroup) {
+        for (index in 0 until view.childCount) {
+            firstText(view.getChildAt(index))?.let { return it }
+        }
+    }
+    return null
+}

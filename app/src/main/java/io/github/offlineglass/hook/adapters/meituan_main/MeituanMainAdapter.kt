@@ -45,12 +45,15 @@ internal object MeituanMainAdapter : TargetAdapter {
         config.copy(themeMode = io.github.offlineglass.config.GlassConfig.THEME_LIGHT, hiddenMask = config.hiddenMask or (1 shl VIDEO), detachedPublish = config.meituanDetachedXiaotuan)
 
     /**
-     * 美团主 App 里的「外卖」是另一个 Activity（TakeoutActivity），页面结构和独立的美团外卖完全一致：
-     * 底部是 `pagerindicator` 行，五个 tab 用 `tab_title` / `ll_normal` / `icon_normal` 绑定。
-     * 那一页不要套用主 App 的规则（强制浅色、隐藏「视频」那一格），否则会把「分类」藏掉。
+     * 美团主 App 里的「外卖」是另一个 Activity（TakeoutActivity），页面是独立的四格栏，
+     * 结构和主 App 的五格完全不同 —— 交给它自己的页面适配器，别套主 App 的规则
+     * （强制浅色、藏掉「视频」格在这里会把「神券」藏掉）。
      */
     private fun onTakeoutActivity(activity: android.app.Activity?): Boolean =
         activity?.javaClass?.name?.contains("TakeoutActivity") == true
+
+    override fun adapterForActivity(activity: android.app.Activity): TargetAdapter? =
+        if (onTakeoutActivity(activity)) MeituanTakeoutPageAdapter else null
 
     override fun normalizeConfig(config: io.github.offlineglass.config.GlassConfig,
         activity: android.app.Activity?): io.github.offlineglass.config.GlassConfig {
@@ -58,19 +61,6 @@ internal object MeituanMainAdapter : TargetAdapter {
         return normalizeConfig(config)
     }
 
-    /** 外卖页交给已验证的外卖结构绑定去发现那一行。 */
-    override fun findNavigation(root: View, spec: TargetSpec): io.github.offlineglass.hook.NavigationCandidate? {
-        var context: android.content.Context? = root.context
-        var activity: android.app.Activity? = null
-        while (context is android.content.ContextWrapper) {
-            if (context is android.app.Activity) { activity = context; break }
-            context = context.baseContext
-        }
-        if (!onTakeoutActivity(activity)) return null
-        val binding = io.github.offlineglass.hook.adapters.meituan.MeituanTakeoutBinding.discover(root)
-            ?: return null
-        return io.github.offlineglass.hook.NavigationCandidate(binding.row, binding.slots.size, 1000)
-    }
     override fun barLayout(config: io.github.offlineglass.config.GlassConfig, width: Int,
         height: Int, density: Float, slots: Int): io.github.offlineglass.hook.adapters.AdapterBarLayout? {
         if (!config.detachedPublish || slots != SLOT_COUNT || config.hiddenMask and 4 != 0 ||
@@ -100,11 +90,15 @@ internal object MeituanMainAdapter : TargetAdapter {
     }
     override fun createNativeChromeController(): AppNativeChromeController = MeituanMainNativeChrome()
     override fun acceptsNavigationSource(navigation: ViewGroup): Boolean =
-        MeituanMainNativeTabs.isNavigationRow(navigation)
-    override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
-        SLOT_COUNT.takeIf { MeituanMainNativeTabs.isNavigationRow(group) }
+        MeituanMainNativeTabs.isNavigationRow(navigation) || isTakeoutPageRow(navigation)
+    override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? = when {
+        MeituanMainNativeTabs.isNavigationRow(group) -> SLOT_COUNT
+        isTakeoutPageRow(group) -> 4
+        else -> null
+    }
     override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int {
         if (idName == "bottom_tab_block" || MeituanMainNativeTabs.isNavigationRow(view)) return score
+        if (isTakeoutPageRow(view)) return score + 60
         probeTakeoutRow(view, idName, score)
         return 0
     }

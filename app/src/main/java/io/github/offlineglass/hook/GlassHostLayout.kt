@@ -718,7 +718,8 @@ class GlassHostLayout internal constructor(
 
 ) : FrameLayout(context) {
     private val targetAdapter by lazy(LazyThreadSafetyMode.NONE) {
-        adapterOverride ?: TargetAdapterRegistry.forPackage(context.packageName)
+        adapterOverride
+            ?: TargetAdapterRegistry.forActivity(context.packageName, context.findActivity())
     }
     private val followsBottomBarMaterial = adapterOverride == null
     @Volatile private var topBarTabs: io.github.offlineglass.hook.topbar.TopBarTabLayout? = null
