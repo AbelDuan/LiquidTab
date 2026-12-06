@@ -93,12 +93,16 @@ internal object MeituanMainAdapter : TargetAdapter {
     // 否则同一个 row 会被装两次（5 格 + 4 格），叠成两条栏。
     override fun acceptsNavigationSource(navigation: ViewGroup): Boolean =
         !isTakeoutPageArea(navigation) && MeituanMainNativeTabs.isNavigationRow(navigation)
+    // 候选的格数仍由这里给出（发现器只问 spec 适配器），外卖页要按「有文字的格子」数，
+    // 否则 5 个子的容器会被当成五格栏。
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? = when {
+        isTakeoutPageRow(group) -> takeoutPageSlots(group)
         isTakeoutPageArea(group) -> null
         MeituanMainNativeTabs.isNavigationRow(group) -> SLOT_COUNT
         else -> null
     }
     override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int {
+        if (isTakeoutPageRow(view)) return score + 60
         if (isTakeoutPageArea(view)) return 0
         if (idName == "bottom_tab_block" || MeituanMainNativeTabs.isNavigationRow(view)) return score
         probeTakeoutRow(view, idName, score)
