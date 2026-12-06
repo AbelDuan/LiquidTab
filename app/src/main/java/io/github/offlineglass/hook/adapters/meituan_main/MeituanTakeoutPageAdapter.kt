@@ -39,6 +39,25 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter {
     override val keepNavigationSourceVisible = true
     override val sourceIconScale = 1.5f
 
+    /**
+     * 这一页的图标不是 ImageView（是自绘的容器），`sourceIconScale` 对它无效，
+     * 所以在安装时直接把每格的图标放大：格子放开裁剪，图标以中心为轴放大。
+     */
+    override fun prepareNavigationSource(navigation: ViewGroup, density: Float) {
+        for (index in 0 until navigation.childCount) {
+            val cell = navigation.getChildAt(index) as? ViewGroup ?: continue
+            cell.clipChildren = false
+            cell.clipToPadding = false
+            for (child in 0 until cell.childCount) {
+                val icon = cell.getChildAt(child)
+                if (icon is android.widget.TextView) continue
+                if (icon.width <= 0 || icon.height <= 0) continue
+                icon.scaleX = ICON_SCALE
+                icon.scaleY = ICON_SCALE
+            }
+        }
+    }
+
     override fun configureSourceText(view: android.widget.TextView,
         config: io.github.offlineglass.config.GlassConfig, density: Float): Boolean {
         view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, config.textSize * 1.4f)
@@ -57,6 +76,8 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter {
 
     override fun suppressNativeBottomChromeOnRebind(navigation: ViewGroup) = hideBarBackdrop(navigation)
 }
+
+private const val ICON_SCALE = 1.5f
 
 /** 这一页要不要按「外卖页的行」处理：主 App 的匹配逻辑必须让开，否则会装两条栏。 */
 internal fun isTakeoutPageArea(view: ViewGroup): Boolean {
