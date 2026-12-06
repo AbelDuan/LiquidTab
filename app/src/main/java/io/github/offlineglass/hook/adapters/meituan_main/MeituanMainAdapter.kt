@@ -89,16 +89,18 @@ internal object MeituanMainAdapter : TargetAdapter {
         else -> 1_000L
     }
     override fun createNativeChromeController(): AppNativeChromeController = MeituanMainNativeChrome()
+    // 外卖页（TakeoutActivity）的行归页面适配器，主 App 这一套必须让开，
+    // 否则同一个 row 会被装两次（5 格 + 4 格），叠成两条栏。
     override fun acceptsNavigationSource(navigation: ViewGroup): Boolean =
-        MeituanMainNativeTabs.isNavigationRow(navigation) || isTakeoutPageRow(navigation)
+        !isTakeoutPageArea(navigation) && MeituanMainNativeTabs.isNavigationRow(navigation)
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? = when {
+        isTakeoutPageArea(group) -> null
         MeituanMainNativeTabs.isNavigationRow(group) -> SLOT_COUNT
-        isTakeoutPageRow(group) -> takeoutPageSlots(group)
         else -> null
     }
     override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int {
+        if (isTakeoutPageArea(view)) return 0
         if (idName == "bottom_tab_block" || MeituanMainNativeTabs.isNavigationRow(view)) return score
-        if (isTakeoutPageRow(view)) return score + 60
         probeTakeoutRow(view, idName, score)
         return 0
     }

@@ -28,24 +28,22 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter {
         activity: android.app.Activity?): io.github.offlineglass.config.GlassConfig = normalizeConfig(config)
 
     /**
-     * 画法与独立的美团外卖 App 一致：模块自己画这一条，把原生行按快照投影进玻璃，
-     * 图标与文字由投影尺寸决定（因此和别的悬浮栏一样大），而不是把原生行按原位留在那里。
-     * 这一组的取值照抄 `MeituanTakeoutAdapter`：投影/点击/选中提交都靠它。
+     * 图标与文字由应用自己画，模块只在它们后面铺一层玻璃 —— 这样点击仍然打在原生按钮上，
+     * 也不会出现「快照投影取不到内容、栏是空的」。
+     *
+     * 内嵌这一页的原生行比独立的美团外卖小一号（同一份代码在这里是紧凑布局），
+     * 所以把原生图标与文字按比例放大，和独立 App 的观感对齐。
      */
-    override val ownsNavigationDrawing = true
-    override val hideRedrawnNavigationSource = true
-    override val ownsNavigationTap = true
-    override val commitSelectionAfterTap = true
-    override val nativeSelectionReliable = true
-    override val trackSourceDrawableIdentity = true
-    override val stagedNavigationSnapshot = true
-    override val preserveNativeParentBackground = true
+    override val nativeSelectionReliable = false
     override val drawsNavigationInOptics = true
-    override val foregroundNavigationOverSelection = true
-    override val usesNavigationOpticalMix = true
-    override val persistentNavigationOpticalMix = true
-    override val suppressPlatformElevation = true
-    override val projectedNavigationScale = 1.10f
+    override val keepNavigationSourceVisible = true
+    override val sourceIconScale = 1.5f
+
+    override fun configureSourceText(view: android.widget.TextView,
+        config: io.github.offlineglass.config.GlassConfig, density: Float): Boolean {
+        view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, config.textSize * 1.4f)
+        return true
+    }
 
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
         takeoutPageSlots(group)
@@ -54,6 +52,36 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter {
 
     override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int =
         if (isTakeoutPageRow(view)) score + 60 else 0
+
+    override fun suppressNativeBottomChrome(navigation: ViewGroup) = hideBarBackdrop(navigation)
+
+    override fun suppressNativeBottomChromeOnRebind(navigation: ViewGroup) = hideBarBackdrop(navigation)
+}
+
+/** 这一页要不要按「外卖页的行」处理：主 App 的匹配逻辑必须让开，否则会装两条栏。 */
+internal fun isTakeoutPageArea(view: ViewGroup): Boolean {
+    if (isTakeoutPageRow(view)) return true
+    for (index in 0 until view.childCount) {
+        val child = view.getChildAt(index)
+        if (child is ViewGroup && isTakeoutPageRow(child)) return true
+    }
+    return false
+}
+
+/**
+ * 把这一行所在的容器里、除这一行之外的「栏底色」藏掉。
+ *
+ * 实机结构：`bottom_view` 下有两个子 View —— `indicator_bg_container`（栏底色）和 `pq_`（真正
+ * 的行）。只认「兄弟里那个不是行的」，不点名 id 或类名。
+ */
+private fun hideBarBackdrop(navigation: ViewGroup) {
+    val container = navigation.parent as? ViewGroup ?: return
+    for (index in 0 until container.childCount) {
+        val sibling = container.getChildAt(index)
+        if (sibling === navigation) continue
+        if (sibling.visibility != View.GONE) sibling.visibility = View.INVISIBLE
+        sibling.background = null
+    }
 }
 
 /**
