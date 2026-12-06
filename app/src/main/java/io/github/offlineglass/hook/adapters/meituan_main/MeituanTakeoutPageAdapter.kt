@@ -3,30 +3,35 @@ package io.github.offlineglass.hook.adapters.meituan_main
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
 import io.github.offlineglass.targets.TargetSpec
 
 /**
  * 美团主 App 里的「外卖」页。
  *
- * 点「外卖」进的是 `com.sankuai.waimai.business.page.homepage.TakeoutActivity` —— 它就是美团外卖
- * 那套页面被嵌进了美团里，底部是它自己的四格栏（外卖 / 神券 / 订单 / 我的）。这一页不能套主 App
- * 的适配器：主 App 那套是「自己画五格、强制浅色、藏掉视频格」，放到这里是错的。
+ * 点「外卖」进的是 `com.sankuai.waimai.business.page.homepage.TakeoutActivity` —— 美团外卖那套
+ * 页面被嵌进美团里，底部是它自己的四格栏（外卖 / 神券 / 订单 / 我的）。
  *
- * 因此这里只做一件事：让共享渲染器把玻璃面板画到这一行**后面**，原生四个图标与文字原样保留。
- * 行本身按结构识别，不看类名（见 [isTakeoutPageRow]），版本改名不影响。
+ * 画法与主 App 一致（同一套液态玻璃 + 原生图标投影），但配置按这一页来：
+ * 不套主 App 的「藏掉视频格」，也不套它那套五格布局。行本身按结构识别，不看类名，
+ * 因为这一行的 id 与类名每次发版都在变。
  */
-internal object MeituanTakeoutPageAdapter : TargetAdapter {
+internal object MeituanTakeoutPageAdapter : TargetAdapter by MeituanMainAdapter {
     override val key = "meituan"
 
-    /** 原生栏保持可见：图标、文字都由应用自己画，模块只负责玻璃与折射。 */
-    override val nativeSelectionReliable = false
-    override val drawsNavigationInOptics = true
-    override val keepNavigationSourceVisible = true
-
-    /** 外卖页和主 App 一样是白底界面：强制浅色，别让系统的深色把它画成黑玻璃。 */
+    /** 白底页面：强制浅色，否则系统深色会给它画一块黑玻璃。 */
     override fun normalizeConfig(config: io.github.offlineglass.config.GlassConfig) =
         config.copy(themeMode = io.github.offlineglass.config.GlassConfig.THEME_LIGHT)
+
+    override fun normalizeConfig(config: io.github.offlineglass.config.GlassConfig,
+        activity: android.app.Activity?): io.github.offlineglass.config.GlassConfig = normalizeConfig(config)
+
+    /** 主 App 的页面状态绑定的是它自己的五格结构，这一页不要用它。 */
+    override fun createNavigationState(context: android.content.Context): AppNavigationState? = null
+    override fun createNavigationState(
+        context: android.content.Context, host: io.github.offlineglass.hook.GlassHostLayout,
+    ): AppNavigationState? = null
 
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
         takeoutPageSlots(group)
