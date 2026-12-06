@@ -25,6 +25,8 @@
 
 | `fix(theme): one rule - the app's own mode` | 最终定案：`resolveAutoDarkMode ?: appThemeNight()`。拼多多当时本就是深色模式（顶栏/状态栏黑，只是商品图白），页面底色不能代表应用状态；所有页面/窗口/像素推断退出裁决，底栏随应用模式稳定不变。 |
 
+| `revert(meituan): keep the app's own bar on the embedded 外卖 page` | 撤回对内嵌外卖页的适配：四种方案均不达标（绑定失败 / 空栏 / 图标偏小 / 内容重复），适配器与共享层回到 custom.16 状态。美团主页仍是悬浮栏，「外卖」页用应用自己的底栏。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |

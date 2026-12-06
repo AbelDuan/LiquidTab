@@ -43,24 +43,6 @@ internal object MeituanMainAdapter : TargetAdapter {
     override val continuousIndicatorMask = true
     override fun normalizeConfig(config: io.github.offlineglass.config.GlassConfig) =
         config.copy(themeMode = io.github.offlineglass.config.GlassConfig.THEME_LIGHT, hiddenMask = config.hiddenMask or (1 shl VIDEO), detachedPublish = config.meituanDetachedXiaotuan)
-
-    /**
-     * 美团主 App 里的「外卖」是另一个 Activity（TakeoutActivity），页面是独立的四格栏，
-     * 结构和主 App 的五格完全不同 —— 交给它自己的页面适配器，别套主 App 的规则
-     * （强制浅色、藏掉「视频」格在这里会把「神券」藏掉）。
-     */
-    private fun onTakeoutActivity(activity: android.app.Activity?): Boolean =
-        activity?.javaClass?.name?.contains("TakeoutActivity") == true
-
-    override fun adapterForActivity(activity: android.app.Activity): TargetAdapter? =
-        if (onTakeoutActivity(activity)) MeituanTakeoutPageAdapter else null
-
-    override fun normalizeConfig(config: io.github.offlineglass.config.GlassConfig,
-        activity: android.app.Activity?): io.github.offlineglass.config.GlassConfig {
-        if (onTakeoutActivity(activity)) return config
-        return normalizeConfig(config)
-    }
-
     override fun barLayout(config: io.github.offlineglass.config.GlassConfig, width: Int,
         height: Int, density: Float, slots: Int): io.github.offlineglass.hook.adapters.AdapterBarLayout? {
         if (!config.detachedPublish || slots != SLOT_COUNT || config.hiddenMask and 4 != 0 ||
@@ -89,79 +71,12 @@ internal object MeituanMainAdapter : TargetAdapter {
         else -> 1_000L
     }
     override fun createNativeChromeController(): AppNativeChromeController = MeituanMainNativeChrome()
-    // 外卖页（TakeoutActivity）的行归页面适配器，主 App 这一套必须让开，
-    // 否则同一个 row 会被装两次（5 格 + 4 格），叠成两条栏。
     override fun acceptsNavigationSource(navigation: ViewGroup): Boolean =
-        !isTakeoutPageArea(navigation) && MeituanMainNativeTabs.isNavigationRow(navigation)
-    // 候选的格数仍由这里给出（发现器只问 spec 适配器），外卖页要按「有文字的格子」数，
-    // 否则 5 个子的容器会被当成五格栏。
-    override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? = when {
-        isTakeoutPageRow(group) -> takeoutPageSlots(group)
-        isTakeoutPageArea(group) -> null
-        MeituanMainNativeTabs.isNavigationRow(group) -> SLOT_COUNT
-        else -> null
-    }
-    override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int {
-        if (isTakeoutPageRow(view)) return score + 60
-        if (isTakeoutPageArea(view)) return 0
-        if (idName == "bottom_tab_block" || MeituanMainNativeTabs.isNavigationRow(view)) return score
-        probeTakeoutRow(view, idName, score)
-        return 0
-    }
-
-    /** Diagnostic: what the embedded 外卖 page offers as a candidate row. */
-    private var probeWrites = 0
-    private fun probeTakeoutRow(view: ViewGroup, idName: String?, score: Int) {
-        if (probeWrites >= 8) return
-        var context: android.content.Context? = view.context
-        var activity = ""
-        while (context is android.content.ContextWrapper) {
-            if (context is android.app.Activity) {
-                activity = context.javaClass.name
-                break
-            }
-            context = context.baseContext
-        }
-        if (!activity.contains("TakeoutActivity")) return
-        probeWrites++
-        val texts = ArrayList<String>()
-        val stack = ArrayDeque<android.view.View>()
-        for (i in 0 until view.childCount) stack += view.getChildAt(i)
-        var visited = 0
-        while (stack.isNotEmpty() && visited++ < 40) {
-            val child = stack.removeLast()
-            if (child is android.widget.TextView) {
-                val text = child.text?.toString()?.trim().orEmpty()
-                if (text.isNotEmpty()) texts += text
-            }
-            if (child is ViewGroup) for (i in 0 until child.childCount) stack += child.getChildAt(i)
-        }
-        val children = (0 until view.childCount).joinToString("; ") { index ->
-            val cell = view.getChildAt(index)
-            val label = (cell as? ViewGroup)?.let { group ->
-                val found = ArrayList<String>()
-                val stack2 = ArrayDeque<android.view.View>()
-                for (i in 0 until group.childCount) stack2 += group.getChildAt(i)
-                var looked = 0
-                while (stack2.isNotEmpty() && looked++ < 20) {
-                    val node = stack2.removeLast()
-                    if (node is android.widget.TextView) {
-                        val t = node.text?.toString()?.trim().orEmpty()
-                        if (t.isNotEmpty()) found += t
-                    }
-                    if (node is ViewGroup) for (i in 0 until node.childCount) stack2 += node.getChildAt(i)
-                }
-                found.take(3).joinToString("/")
-            } ?: ""
-            index.toString() + ":" + cell.javaClass.simpleName + "#" +
-                (runCatching { cell.resources.getResourceEntryName(cell.id) }.getOrNull() ?: "-") +
-                "(" + cell.width + "x" + cell.height + ")[" + label + "]"
-        }
-        android.util.Log.e("[OfflineGlass][MtRow]",
-            "cls=" + view.javaClass.name + " id=" + idName + " score=" + score +
-                " size=" + view.width + "x" + view.height + " kids=" + view.childCount +
-                " texts=" + texts.take(6).joinToString("|") + " children=" + children)
-    }
+        MeituanMainNativeTabs.isNavigationRow(navigation)
+    override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
+        SLOT_COUNT.takeIf { MeituanMainNativeTabs.isNavigationRow(group) }
+    override fun adjustNavigationScore(view: ViewGroup, idName: String?, score: Int): Int =
+        if (idName == "bottom_tab_block" || MeituanMainNativeTabs.isNavigationRow(view)) score else 0
     override fun resolveNestedNavigation(navigation: ViewGroup): Pair<ViewGroup, Int>? {
         val row = MeituanMainNativeTabs.row(navigation) ?: return null
         return row to SLOT_COUNT

@@ -718,8 +718,7 @@ class GlassHostLayout internal constructor(
 
 ) : FrameLayout(context) {
     private val targetAdapter by lazy(LazyThreadSafetyMode.NONE) {
-        adapterOverride
-            ?: TargetAdapterRegistry.forActivity(context.packageName, context.findActivity())
+        adapterOverride ?: TargetAdapterRegistry.forPackage(context.packageName)
     }
     private val followsBottomBarMaterial = adapterOverride == null
     @Volatile private var topBarTabs: io.github.offlineglass.hook.topbar.TopBarTabLayout? = null
@@ -807,7 +806,7 @@ class GlassHostLayout internal constructor(
             nativeBlur = false,
         )
 
-        val adapted = targetAdapter?.normalizeConfig(normalized, context.findActivity()) ?: normalized
+        val adapted = targetAdapter?.normalizeConfig(normalized) ?: normalized
         // Rendering switches are enforced after app-specific normalization so
         // no adapter can accidentally re-enable a retired or disabled path.
         return io.github.offlineglass.config.GlassMaterialMode.forHost(normalized, adapted, context.packageName)

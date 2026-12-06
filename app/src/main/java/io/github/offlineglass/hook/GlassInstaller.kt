@@ -422,34 +422,31 @@ object GlassInstaller {
         rawConfig: GlassConfig,
         spec: TargetSpec,
     ): Boolean {
-        // 页面级适配器：同一包里的第二个 App（美团里的外卖页）走自己的适配器。
-        val adapter = TargetAdapterRegistry.forActivity(spec.packageName, activity)
-            ?: TargetAdapterRegistry.forSpec(spec)
-        adapter?.resolveNestedNavigation(navigation)?.let { (row, visibleSlots) ->
+        TargetAdapterRegistry.forSpec(spec)?.resolveNestedNavigation(navigation)?.let { (row, visibleSlots) ->
             if (row !== navigation) return install(activity, row, visibleSlots, rawConfig, spec)
         }
-        if (adapter?.acceptsNavigationSource(navigation) == false) return false
+        if (TargetAdapterRegistry.forSpec(spec)?.acceptsNavigationSource(navigation) == false) return false
         if (navigation in installed &&
-            adapter?.recheckNavigationBindingOnLayout == true &&
+            TargetAdapterRegistry.forSpec(spec)?.recheckNavigationBindingOnLayout == true &&
             !hasActiveNavigationBinding(activity, navigation)) installed.remove(navigation)
         if (navigation in installed || navigation.parent is GlassHostLayout) {
-            adapter?.suppressNativeBottomChromeOnRebind(navigation)
+            TargetAdapterRegistry.forSpec(spec)?.suppressNativeBottomChromeOnRebind(navigation)
             return true
         }
         val parent = navigation.parent as? ViewGroup ?: return false
-        adapter?.suppressNativeBottomChrome(navigation)
+        TargetAdapterRegistry.forSpec(spec)?.suppressNativeBottomChrome(navigation)
         val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return false
-        val hostContainer = adapter?.navigationHostContainer(content) ?: content
+        val hostContainer = TargetAdapterRegistry.forSpec(spec)?.navigationHostContainer(content) ?: content
         if (navigation === content || navigation === activity.window.decorView) return false
         if (spec.key == "qq" && !isActiveQqNavigation(activity, navigation)) return false
 
-        val config = adapter?.normalizeConfig(rawConfig.normalized(), activity)
+        val config = TargetAdapterRegistry.forSpec(spec)?.normalizeConfig(rawConfig.normalized())
             ?: rawConfig.normalized()
         val qqBottomChrome = if (spec.key == "qq") findQqBottomChrome(navigation) else emptyList()
         val originalParentBackground = parent.background
         val originalNavigationAlpha = navigation.alpha
         val originalNavigationBackground = navigation.background
-        val managesSourceAppearance = adapter?.managesNavigationSourceAppearance == true
+        val managesSourceAppearance = TargetAdapterRegistry.forSpec(spec)?.managesNavigationSourceAppearance == true
         val originalPadding = intArrayOf(
             navigation.paddingLeft,
             navigation.paddingTop,
@@ -476,7 +473,7 @@ object GlassInstaller {
                 resourceEntryName(navigation) == FILE_MANAGER_BOTTOM_NAV_ID
             val pillRect = when {
                 spec.key in floatingPillKeys ||
-                    adapter?.floatingPillUsesSharedInsets == true ||
+                    TargetAdapterRegistry.forSpec(spec)?.floatingPillUsesSharedInsets == true ||
                     isFileManagerActionBar -> {
                     val rect = floatingPillRect(navigation, content)
                     if (rect != null && isPillSettled(navigation, rect, slots)) {
@@ -510,7 +507,7 @@ object GlassInstaller {
             // the artwork at ~native size inside the host.
             val pillSource = if (pillRect != null &&
                 (spec.key in floatingPillKeys ||
-                    adapter?.floatingPillUsesSharedInsets == true ||
+                    TargetAdapterRegistry.forSpec(spec)?.floatingPillUsesSharedInsets == true ||
                     isFileManagerActionBar)) {
                 floatingPillSource(navigation, content, pillRect)
             } else null
@@ -522,7 +519,7 @@ object GlassInstaller {
                 pillRect?.height()
                     ?: configuredHostHeight
             } else configuredHostHeight
-            if (spec.key == "qq" || adapter?.logNavigationHierarchy == true) {
+            if (spec.key == "qq" || TargetAdapterRegistry.forSpec(spec)?.logNavigationHierarchy == true) {
                 logBottomHierarchy(navigation, content, spec.key.uppercase())
             }
 
@@ -539,7 +536,7 @@ object GlassInstaller {
             // WeChat: preserve the original parent background so Xiaomi's
             // navigation indicator ("小白条") can read the correct backdrop
             // color and avoid visible tinting artifacts.
-            if (adapter?.preserveNativeParentBackground == true) {
+            if (TargetAdapterRegistry.forSpec(spec)?.preserveNativeParentBackground == true) {
                 parent.background = originalParentBackground
             }
             val nonSelectable = when {
@@ -558,7 +555,7 @@ object GlassInstaller {
             }
             // Bilibili International's ComposeView bar exposes no View-level
             // selection state either, so its selection is self-driven.
-            val nativeSelectionReliable = adapter?.nativeSelectionReliable ?:
+            val nativeSelectionReliable = TargetAdapterRegistry.forSpec(spec)?.nativeSelectionReliable ?:
                 (spec.key != "qq" && spec.key != "jd" && spec.key != "meituan")
             // The pressed indicator grows beyond the panel, and the liquid
             // lighting / refraction edges overflow the bar bounds on all sides.
@@ -566,12 +563,12 @@ object GlassInstaller {
             // adapter gets uncropped composition out of the box.
             content.clipChildren = false
             content.clipToPadding = false
-            adapter?.prepareContentForInstall(content)
+            TargetAdapterRegistry.forSpec(spec)?.prepareContentForInstall(content)
             if (!managesSourceAppearance) {
                 navigation.background = ColorDrawable(Color.TRANSPARENT)
                 clearNavigationSurfaces(navigation)
-                adapter?.suppressNativeBottomChrome(navigation)
-                if (spec.key == "qq" || adapter?.clearSourceSelectionSurfaces == true) {
+                TargetAdapterRegistry.forSpec(spec)?.suppressNativeBottomChrome(navigation)
+                if (spec.key == "qq" || TargetAdapterRegistry.forSpec(spec)?.clearSourceSelectionSurfaces == true) {
                     clearTabSelectionSurfaces(navigation, slots)
                 }
                 navigation.setPadding(originalPadding[0], originalPadding[1], originalPadding[2], 0)
@@ -586,9 +583,9 @@ object GlassInstaller {
                 // layout pass in case the pill rebuilds its chrome.
                 pillSource?.let { suppressThemeStorePillChrome(it) }
             }
-            adapter?.prepareNavigationSource(navigation, density)
-            navigation.post { adapter?.prepareNavigationSource(navigation, density) }
-            navigation.post { adapter?.suppressNativeBottomChrome(navigation) }
+            TargetAdapterRegistry.forSpec(spec)?.prepareNavigationSource(navigation, density)
+            navigation.post { TargetAdapterRegistry.forSpec(spec)?.prepareNavigationSource(navigation, density) }
+            navigation.post { TargetAdapterRegistry.forSpec(spec)?.suppressNativeBottomChrome(navigation) }
             if (spec.key == "qq") {
                 // Hide the replacement native chrome while its custom icon/text
                 // sizing performs the final QQ layout pass. The retained glass
@@ -609,7 +606,7 @@ object GlassInstaller {
                 existingHost.rebindNavigationSource(navigation, qqBottomChrome, config)
                 qqBottomChrome.forEach { it.visibility = View.INVISIBLE }
                 if (!managesSourceAppearance) navigation.alpha = 0f
-                if (adapter?.navigationImmersionOverride != null) {
+                if (TargetAdapterRegistry.forSpec(spec)?.navigationImmersionOverride != null) {
                     updateAdapterNavigationBarForPage(activity)
                 } else {
                     ensureNavigationBarImmersion(activity)
@@ -641,7 +638,7 @@ object GlassInstaller {
                 // WeChat uses the same explicit tight shadow drawn by the
                 // manager bar. Do not stack Android's strongly downward-biased
                 // elevation shadow underneath it.
-                if (adapter?.suppressPlatformElevation == true) {
+                if (TargetAdapterRegistry.forSpec(spec)?.suppressPlatformElevation == true) {
                     elevation = 0f
                     translationZ = 0f
                     stateListAnimator = null
@@ -659,8 +656,8 @@ object GlassInstaller {
             // App-specific lift is supplied by its adapter.
             val symmetricFloatingLayout = visibleSlots <= 4
             val desiredBottomMargin = glassHostBottomMarginPx(content, config) +
-                if (symmetricFloatingLayout && adapter?.hostLiftDp != null) {
-                    ((adapter?.hostLiftDp ?: 0f) * density).toInt()
+                if (symmetricFloatingLayout && TargetAdapterRegistry.forSpec(spec)?.hostLiftDp != null) {
+                    ((TargetAdapterRegistry.forSpec(spec)?.hostLiftDp ?: 0f) * density).toInt()
                 } else {
                     0
                 }
@@ -676,7 +673,7 @@ object GlassInstaller {
                 // same width, same horizontal position, same bottom gap. The
                 // rect is content-local already; margins are relative to the
                 // content parent the host is attached to.
-                if (adapter?.floatingPillUsesSharedInsets == true) {
+                if (TargetAdapterRegistry.forSpec(spec)?.floatingPillUsesSharedInsets == true) {
                     // Amap stays on the proven pill-pinning path, but its native
                     // insets (14dp sides / 16dp bottom) do not match the design
                     // spec, whose three shared edges all equal the global gap.
@@ -712,13 +709,13 @@ object GlassInstaller {
                 // slider overlay) is replaced by one without it.
                 createdHost.post { createdHost.invalidateProjectionCache() }
             }
-            if (adapter?.navigationImmersionOverride != null) {
+            if (TargetAdapterRegistry.forSpec(spec)?.navigationImmersionOverride != null) {
                 updateAdapterNavigationBarForPage(activity)
             } else {
                 ensureNavigationBarImmersion(activity)
             }
             qqBottomChrome.forEach { it.visibility = View.INVISIBLE }
-            if (!managesSourceAppearance && adapter?.keepNavigationSourceVisible != true) {
+            if (!managesSourceAppearance && TargetAdapterRegistry.forSpec(spec)?.keepNavigationSourceVisible != true) {
                 navigation.alpha = 0f
             }
             installed += navigation

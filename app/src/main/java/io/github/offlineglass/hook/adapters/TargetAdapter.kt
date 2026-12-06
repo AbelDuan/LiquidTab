@@ -288,17 +288,6 @@ internal interface TargetAdapter {
     val managesNativeTabVisibility: Boolean get() = false
     val honorsBackdropCaptureSetting: Boolean get() = false
     fun normalizeConfig(config: GlassConfig): GlassConfig = config
-
-    /**
-     * Some apps host a whole second app inside one package (Meituan's 外卖 page is the
-     * standalone delivery app's activity, with its own four-tab bar). Those pages get
-     * their own adapter instead of inheriting the host app's policies.
-     */
-    fun adapterForActivity(activity: android.app.Activity): TargetAdapter? = null
-
-    /** Page-aware variant; adapters that own several activities in one package use it. */
-    fun normalizeConfig(config: GlassConfig, activity: android.app.Activity?): GlassConfig =
-        normalizeConfig(config)
     fun hostBottomMarginPx(view: View, defaultGap: Int): Int = defaultGap
     fun opticalCaptureGeometry(
         rootWidth: Int, rootHeight: Int, left: Int, top: Int, width: Int, height: Int, padding: Int,
@@ -793,13 +782,6 @@ internal object TargetAdapterRegistry {
     fun forKey(key: String): TargetAdapter? = byKey[key]
 
     fun forPackage(packageName: String): TargetAdapter? = byPackage[packageName]
-
-    /** The adapter that owns this activity, falling back to the package's adapter. */
-    fun forActivity(packageName: String, activity: android.app.Activity?): TargetAdapter? {
-        val base = forPackage(packageName)
-        if (activity == null) return base
-        return base?.adapterForActivity(activity) ?: base
-    }
 
     private class MetadataOnlyAdapter(override val key: String) : TargetAdapter
 }
