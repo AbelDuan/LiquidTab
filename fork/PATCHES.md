@@ -27,6 +27,8 @@
 
 | `revert(meituan): keep the app's own bar on the embedded 外卖 page` | 撤回对内嵌外卖页的适配：四种方案均不达标（绑定失败 / 空栏 / 图标偏小 / 内容重复），适配器与共享层回到 custom.16 状态。美团主页仍是悬浮栏，「外卖」页用应用自己的底栏。 |
 
+| `perf(config): drop the provider's duplicate cold-start work` | `SettingsProvider.onCreate` 重复执行 `LiquidTabApplication.onCreate` 已做过的初始化（Application 必先于 provider 创建），删除；后台进程本身是 provider 按需拉起的空缓存进程（PSS 21MB、CPU 0），拆分进程未采用（跨进程 prefs 缓存会读到旧配置）。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |

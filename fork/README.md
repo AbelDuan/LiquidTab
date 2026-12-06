@@ -351,3 +351,25 @@ resolveAutoDarkMode(app) ?: appThemeNight()
 `com.sankuai.meituan` 生效的宽松解析路径，改的是外卖适配器的核心绑定，收益不抵风险。
 
 现在：美团主页仍是悬浮栏（原适配器），点进「外卖」用应用自己的底栏。
+
+### 后台进程：为什么在、要不要优化（custom.29 of 2.2.0）
+
+用户注意到「模块会在后台」，实机查到的结论：
+
+| 项 | 值 |
+| --- | --- |
+| 进程状态 | `curProcState=19`（CACHED_EMPTY）、`empty=true`、无 Service |
+| Alarm / Job | 0 个 / 无自有作业 |
+| 今日激活 | 46 次，时间点与「安装模块」「打开已适配应用」一一对应 |
+| 内存 | PSS **21MB**、CPU 时间 0（RSS 154MB 主要是 APK 映射等共享页） |
+
+拉起它的是 ContentProvider：`config.SettingsProvider`（目标 App 跨进程读自己的底栏配置）、
+`libxposed.service.XposedProvider`（LSPosed 入口）、`androidx.startup.InitializationProvider`。
+这是设计所需的通道 —— 目标 App 与模块是两个 UID，只能通过 provider 交换配置。
+
+试过的「拆到 `:config` 独立进程」没有采用：跨进程的 `SharedPreferences` 缓存会让目标 App 读到
+改设置前的旧值，要一并处理 DE 迁移与 `ModernSettingsBridge` 镜像，换来的只是 10MB 左右内存。
+
+本版只做了一处确定安全的优化：`SettingsProvider.onCreate` 里原本又跑了一次
+`applyFormalDefaultsOnce` 与 `HomeRootController.ensureStarted`，而 `LiquidTabApplication.onCreate`
+在同一进程里更早就跑过（Application 一定先于 provider 创建），属于每次冷启动都重复的活，已删除。

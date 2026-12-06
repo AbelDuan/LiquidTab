@@ -9,12 +9,10 @@ import android.os.Bundle
 
 class SettingsProvider : ContentProvider() {
     override fun onCreate(): Boolean {
-        // Also covers upgrades where the manager UI is not opened before a
-        // hooked application requests its configuration.
-        context?.let {
-            LocalSettings.applyFormalDefaultsOnce(it)
-            io.github.offlineglass.hook.adapters.mi_home.HomeRootController.ensureStarted(it)
-        }
+        // LiquidTabApplication.onCreate already applies the formal defaults and starts
+        // the home controller in this very process, and Application runs before any
+        // provider is created. Repeating both here only doubled the cold-start work
+        // every time a hooked app asked for its configuration.
         return true
     }
 
