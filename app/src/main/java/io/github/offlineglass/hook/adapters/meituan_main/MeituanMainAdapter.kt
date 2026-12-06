@@ -106,7 +106,7 @@ internal object MeituanMainAdapter : TargetAdapter {
     /** Diagnostic: what the embedded 外卖 page offers as a candidate row. */
     private var probeWrites = 0
     private fun probeTakeoutRow(view: ViewGroup, idName: String?, score: Int) {
-        if (probeWrites >= 14) return
+        if (probeWrites >= 8) return
         var context: android.content.Context? = view.context
         var activity = ""
         while (context is android.content.ContextWrapper) {
@@ -130,10 +130,31 @@ internal object MeituanMainAdapter : TargetAdapter {
             }
             if (child is ViewGroup) for (i in 0 until child.childCount) stack += child.getChildAt(i)
         }
+        val children = (0 until view.childCount).joinToString("; ") { index ->
+            val cell = view.getChildAt(index)
+            val label = (cell as? ViewGroup)?.let { group ->
+                val found = ArrayList<String>()
+                val stack2 = ArrayDeque<android.view.View>()
+                for (i in 0 until group.childCount) stack2 += group.getChildAt(i)
+                var looked = 0
+                while (stack2.isNotEmpty() && looked++ < 20) {
+                    val node = stack2.removeLast()
+                    if (node is android.widget.TextView) {
+                        val t = node.text?.toString()?.trim().orEmpty()
+                        if (t.isNotEmpty()) found += t
+                    }
+                    if (node is ViewGroup) for (i in 0 until node.childCount) stack2 += node.getChildAt(i)
+                }
+                found.take(3).joinToString("/")
+            } ?: ""
+            index.toString() + ":" + cell.javaClass.simpleName + "#" +
+                (runCatching { cell.resources.getResourceEntryName(cell.id) }.getOrNull() ?: "-") +
+                "(" + cell.width + "x" + cell.height + ")[" + label + "]"
+        }
         android.util.Log.e("[OfflineGlass][MtRow]",
             "cls=" + view.javaClass.name + " id=" + idName + " score=" + score +
                 " size=" + view.width + "x" + view.height + " kids=" + view.childCount +
-                " texts=" + texts.take(8).joinToString("|"))
+                " texts=" + texts.take(6).joinToString("|") + " children=" + children)
     }
     override fun resolveNestedNavigation(navigation: ViewGroup): Pair<ViewGroup, Int>? {
         val row = MeituanMainNativeTabs.row(navigation) ?: return null
