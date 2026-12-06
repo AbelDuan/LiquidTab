@@ -288,6 +288,10 @@ internal interface TargetAdapter {
     val managesNativeTabVisibility: Boolean get() = false
     val honorsBackdropCaptureSetting: Boolean get() = false
     fun normalizeConfig(config: GlassConfig): GlassConfig = config
+
+    /** Page-aware variant; adapters that own several activities in one package use it. */
+    fun normalizeConfig(config: GlassConfig, activity: android.app.Activity?): GlassConfig =
+        normalizeConfig(config)
     fun hostBottomMarginPx(view: View, defaultGap: Int): Int = defaultGap
     fun opticalCaptureGeometry(
         rootWidth: Int, rootHeight: Int, left: Int, top: Int, width: Int, height: Int, padding: Int,

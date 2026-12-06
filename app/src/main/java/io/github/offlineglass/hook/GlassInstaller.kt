@@ -440,7 +440,7 @@ object GlassInstaller {
         if (navigation === content || navigation === activity.window.decorView) return false
         if (spec.key == "qq" && !isActiveQqNavigation(activity, navigation)) return false
 
-        val config = TargetAdapterRegistry.forSpec(spec)?.normalizeConfig(rawConfig.normalized())
+        val config = TargetAdapterRegistry.forSpec(spec)?.normalizeConfig(rawConfig.normalized(), activity)
             ?: rawConfig.normalized()
         val qqBottomChrome = if (spec.key == "qq") findQqBottomChrome(navigation) else emptyList()
         val originalParentBackground = parent.background

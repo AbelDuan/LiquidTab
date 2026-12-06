@@ -806,7 +806,7 @@ class GlassHostLayout internal constructor(
             nativeBlur = false,
         )
 
-        val adapted = targetAdapter?.normalizeConfig(normalized) ?: normalized
+        val adapted = targetAdapter?.normalizeConfig(normalized, context.findActivity()) ?: normalized
         // Rendering switches are enforced after app-specific normalization so
         // no adapter can accidentally re-enable a retired or disabled path.
         return io.github.offlineglass.config.GlassMaterialMode.forHost(normalized, adapted, context.packageName)
