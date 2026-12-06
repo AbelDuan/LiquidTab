@@ -24,6 +24,10 @@ internal object MeituanTakeoutPageAdapter : TargetAdapter {
     override val drawsNavigationInOptics = true
     override val keepNavigationSourceVisible = true
 
+    /** 外卖页和主 App 一样是白底界面：强制浅色，别让系统的深色把它画成黑玻璃。 */
+    override fun normalizeConfig(config: io.github.offlineglass.config.GlassConfig) =
+        config.copy(themeMode = io.github.offlineglass.config.GlassConfig.THEME_LIGHT)
+
     override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
         takeoutPageSlots(group)
 
