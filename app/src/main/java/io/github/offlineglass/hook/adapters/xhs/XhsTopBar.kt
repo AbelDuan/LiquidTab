@@ -217,7 +217,10 @@ internal object XhsTopBar {
         private var scanDirty = true
         val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { scanDirty = true }
         val left = Action(activity, 0) { openSidebar() }
-        val right = Action(activity, 1) { click(searchSource) }
+        // 顶栏的放大镜是模块自己画的键，点击应直接走应用自己的路由入口；
+        // 原生那个搜索视图只是布局细节（还可能被 XhsSearchChrome 隐藏），
+        // 拿它当唯一入口正是「点了没反应」的原因。
+        val right = Action(activity, 1) { if (!XhsSearch.open(activity)) click(searchSource) }
         val channel = ChannelAction(activity).apply {
             contentDescription = "展开频道选择"; setOnClickListener { toggleChannel() }
         }
