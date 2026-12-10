@@ -59,9 +59,6 @@ internal class XhsSearchChrome(
             hints.clear()
             discoverHints(hints)
         }
-        // 新版把整条搜索胶囊做成带圆角底的可点击容器，底画在更外层，上面两个判据都够不着；
-        // 这里直接按「标签带里的搜索文案」找，并把文案本身连同它的胶囊外壳一起淡出。
-        if (hints.isEmpty()) discoverSearchCaptions(hints)
         var hidden = 0
         for (text in hints) {
             if (!text.isAttachedToWindow) continue
@@ -100,10 +97,14 @@ internal class XhsSearchChrome(
             if (view === tabs || view === menu || view === icon) continue
             if (view is AdapterOwnedOverlay || view is GlassHostLayout) continue
             if (view is TextView) {
-                if (!view.isShown || view.text.isNullOrBlank() || view.width <= 0) continue
+                // 只认搜索入口的文案。新版把整条胶囊做成带圆角底的可点击容器，
+                // 底画在更外层，所以不再用「有没有底色」当判据 —— 那个判据会把
+                // 版式相近的卡片标题也当成搜索栏淡掉。
+                val label = view.text?.toString()?.trim().orEmpty()
+                if (!label.startsWith("搜索")) continue
+                if (!view.isShown || view.width <= 0) continue
                 if (view.width > root.width * .75f) continue
                 if (contains(view, tabs)) continue
-                if (view.background == null && (view.parent as? View)?.background == null) continue
                 view.getLocationInWindow(location)
                 val left = location[0]
                 val top = location[1]
@@ -111,46 +112,6 @@ internal class XhsSearchChrome(
                 if (left < tabRight - (8f * d).toInt()) continue
                 if (bottom < tabTop - band || top > tabBottom + band) continue
                 if (view.text.toString().trim().length < 1) continue
-                out.add(view)
-                continue
-            }
-            if (view is ViewGroup) {
-                if (isRecycler(view)) continue
-                for (i in 0 until view.childCount) pending.add(view.getChildAt(i))
-            }
-        }
-    }
-
-    /**
-     * 版式兜底：标签带内、文字以「搜索」开头的胶囊。
-     *
-     * 只淡出（不改可见性/可点击性），并且只沿「宽度小于根 0.8、高度不超过文案三倍」的祖先链走，
-     * 避免把整条头部行或页面容器一起淡掉。
-     */
-    private fun discoverSearchCaptions(out: MutableList<TextView>) {
-        if (tabs.width <= 0) return
-        val d = icon.resources.displayMetrics.density
-        tabs.getLocationInWindow(location)
-        val tabTop = location[1]
-        val tabBottom = tabTop + tabs.height
-        val band = maxOf(tabs.height * 2, (40f * d).toInt())
-        val pending = ArrayDeque<View>()
-        pending.add(root)
-        var budget = 800
-        while (pending.isNotEmpty() && budget-- > 0) {
-            val view = pending.removeFirst()
-            if (view === tabs || view === menu) continue
-            if (view is AdapterOwnedOverlay || view is GlassHostLayout) continue
-            if (view is TextView) {
-                val text = view.text?.toString()?.trim().orEmpty()
-                if (!text.startsWith("搜索")) continue
-                if (!view.isShown || view.width <= 0) continue
-                if (view.width > root.width * .8f) continue
-                if (contains(view, tabs)) continue
-                view.getLocationInWindow(location)
-                val top = location[1]
-                val bottom = top + view.height
-                if (bottom < tabTop - band || top > tabBottom + band) continue
                 out.add(view)
                 continue
             }
