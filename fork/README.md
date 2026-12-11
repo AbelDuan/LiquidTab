@@ -373,3 +373,25 @@ resolveAutoDarkMode(app) ?: appThemeNight()
 本版只做了一处确定安全的优化：`SettingsProvider.onCreate` 里原本又跑了一次
 `applyFormalDefaultsOnce` 与 `HomeRootController.ensureStarted`，而 `LiquidTabApplication.onCreate`
 在同一进程里更早就跑过（Application 一定先于 provider 创建），属于每次冷启动都重复的活，已删除。
+
+### 后台唤醒的真实来源（custom.34 of 2.2.0）
+
+「墓碑统计」里 LiquidTab 后台唤醒偏高，实测链条：
+
+| 观察 | 值 |
+| --- | --- |
+| `am_proc_start` 原因 | `content provider, {io.github.offlineglass/.config.SettingsProvider}` |
+| `am_kill` 原因 | `umms_selfcheck`（HyperOS 内存自检），进程存活仅 700~900ms |
+| 调用方（临时加了 caller 日志） | `com.miui.home`（桌面），method=`home_native_endpoint` |
+| 起步频率 | 75 秒内 `startSeq` 832→848，约 13 次/分钟 |
+
+即：桌面通过 provider 取一次模块的 Binder 端点（`HomeNativeSettings.acquire`）→ 模块进程被拉起 →
+进程里没有 Service/Activity，AMS 视为 empty → HyperOS 在端点返回后立刻回收 → 桌面的 Binder 死亡 →
+再次 acquire → 循环。
+
+**处置**：把模块加入 Doze 白名单并放开后台运行
+（`dumpsys deviceidle whitelist +io.github.offlineglass`、`appops set … RUN_IN_BACKGROUND/RUN_ANY_IN_BACKGROUND allow`）。
+实测白名单后 2 分钟 PID 不变、`startSeq` 停在 933、无新的 `umms_selfcheck` 记录。
+
+结构上更彻底的做法是把端点改成真正的 bound Service（进程有绑定客户端就不会被判 empty），
+但那要同时改模块侧与桌面侧的取端点方式，风险落在桌面这一层，暂不采用。

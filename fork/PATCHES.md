@@ -29,6 +29,8 @@
 
 | `perf(config): drop the provider's duplicate cold-start work` | `SettingsProvider.onCreate` 重复执行 `LiquidTabApplication.onCreate` 已做过的初始化（Application 必先于 provider 创建），删除；后台进程本身是 provider 按需拉起的空缓存进程（PSS 21MB、CPU 0），拆分进程未采用（跨进程 prefs 缓存会读到旧配置）。 |
 
+| `chore(config): drop the provider-call diagnostic` | 定位「后台唤醒偏高」用的临时 caller 日志（`LiquidTabCfgCall`）已移除。根因：桌面 `com.miui.home` 反复 acquire `home_native_endpoint`，模块进程每次都被 HyperOS `umms_selfcheck` 回收后重启；已用 Doze 白名单 + 后台运行权限解决。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |

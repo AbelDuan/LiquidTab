@@ -17,15 +17,6 @@ class SettingsProvider : ContentProvider() {
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
-        // 临时诊断：谁在频繁唤醒模块进程（每次调用都会拉起本进程）。
-        run {
-            val uid = android.os.Binder.getCallingUid()
-            val caller = runCatching {
-                context?.packageManager?.getPackagesForUid(uid)?.joinToString(",")
-            }.getOrNull() ?: "?"
-            android.util.Log.w("LiquidTabCfgCall",
-                "method=" + method + " arg=" + arg + " uid=" + uid + " caller=" + caller)
-        }
         if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
             method == "debug_verify_collapse_perf") {
             return io.github.offlineglass.rendering.FeedCollapsePerfProbe.run()
