@@ -62,6 +62,9 @@ internal class XhsSearchChrome(
         var hidden = 0
         for (text in hints) {
             if (!text.isAttachedToWindow) continue
+            // 小红书会复用这些 TextView：一屏滚动后，之前记下的「搜索…」胶囊可能已经
+            // 被贴上了笔记标题。落笔前按当前文案复核一次，否则会淡掉一条卡片标题。
+            if (!text.text?.toString()?.trim().orEmpty().startsWith("搜索")) continue
             hide(text, false)
             hideCaptionCapsule(text, hide)
             val box = (text.parent as? ViewGroup)?.takeIf { parent ->
