@@ -213,6 +213,8 @@ internal class MiHomeNavigationState : AppNavigationState {
 
     private companion object {
         const val HOME_SHADOW_OPACITY = 0.15f
+        /** Matches the grey the native bar draws its icons with in light mode. */
+        const val LIGHT_GLASS_ICON_TINT = 0xFF8A8A8A.toInt()
         val LABELS_FOUR = arrayOf("米家", "智能", "产品", "我的")
         val LABELS_FIVE = arrayOf("米家", "智能", "产品", "商城", "我的")
     }
