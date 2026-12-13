@@ -702,14 +702,16 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
             android.util.Log.i("LiquidTabMarketChrome", "openSearch via native search=$native -> true")
             return true
         }
-        // Verified in 4.129 MainSearchView: retain Market's search intent/routing
-        // factory when the profile page has no native search widget to click.
+        // 5.24.3 里 MarketUtils 只有 getSearchActivityIntent()（返回指向 SearchActivityPhone 的 Intent），
+        // 没有旧版那个 startSearchActivity(...)，所以直接用它给的 Intent 起页面。
         return runCatching {
             val utils = Class.forName("com.xiaomi.market.util.MarketUtils", false, context.classLoader)
             val intent = utils.getMethod("getSearchActivityIntent").invoke(null) as android.content.Intent
-            utils.getMethod("startSearchActivity", Context::class.java, android.content.Intent::class.java,
-                Boolean::class.javaPrimitiveType).invoke(null, context, intent, false)
-            android.util.Log.i("LiquidTabMarketChrome", "openSearch via MarketUtils search=$native -> true")
+            if (context !is android.app.Activity) {
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            android.util.Log.i("LiquidTabMarketChrome", "openSearch via SearchActivityPhone search=$native -> true")
             true
         }.onFailure {
             android.util.Log.w("LiquidTabMarketChrome", "openSearch failed search=$native", it)
