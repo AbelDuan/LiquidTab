@@ -67,6 +67,9 @@ jobs:
           set -euo pipefail
           git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           "$RUNNER_TEMP/flutter/bin/flutter" --version >/dev/null
+          # impellerc 属于引擎产物，`flutter --version` 只会拉 Dart SDK，必须显式 precache。
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --universal --no-ios --no-android >/dev/null 2>&1 || true
+          find "$RUNNER_TEMP/flutter/bin/cache/artifacts/engine" -maxdepth 2 -name 'impellerc*' -o -maxdepth 2 -type d -name shader_lib | head -10
           IMP=$(find "$RUNNER_TEMP/flutter/bin/cache" -name impellerc -type f | head -1)
           test -n "$IMP"
           LIB=$(find "$RUNNER_TEMP/flutter/bin/cache" -type d -name shader_lib | head -1)
