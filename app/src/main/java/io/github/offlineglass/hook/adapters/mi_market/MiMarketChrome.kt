@@ -335,6 +335,8 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
         hiddenRoots.clear()
     }
 
+    private var chromeDiagAt = 0L
+
     fun update(host: GlassHostLayout, nativePage: Any?, index: Int) {
         main = host
         val parent = host.parent as? FrameLayout ?: return
@@ -349,6 +351,14 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
             android.content.res.Configuration.UI_MODE_NIGHT_YES,status+dp(if(index in 0..2)110f else 24f),
             (host.top-dp(28f)).coerceAtLeast(0))
         val active = index in 0..2 && host.config.enabled
+        if (SystemClock.uptimeMillis() - chromeDiagAt > 1000L) {
+            chromeDiagAt = SystemClock.uptimeMillis()
+            android.util.Log.i("LiquidTabMarketChrome",
+                "update active=" + active + " index=" + index +
+                    " page=" + (nativePage?.javaClass?.name ?: "null") +
+                    " overlay=" + (overlay?.let { it.visibility.toString() + "/" + it.width + "x" + it.height } ?: "null") +
+                    " search=" + (search?.let { it.javaClass.simpleName + (if (it.isAttachedToWindow) "@attached" else "@detached") } ?: "null"))
+        }
         if (!active) {
             if (!host.config.enabled) {
                 ++chromeAnimationGeneration; chromeAnimator?.cancel(); chromeAnimator=null
@@ -679,7 +689,11 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
         return true
     }
     fun openSearch(): Boolean {
-        if (search?.isAttachedToWindow == true && search?.performClick() == true) return true
+        val native = search?.let { if (it.isAttachedToWindow) it.javaClass.simpleName + "@attached" else it.javaClass.simpleName + "@detached" } ?: "null"
+        if (search?.isAttachedToWindow == true && search?.performClick() == true) {
+            android.util.Log.i("LiquidTabMarketChrome", "openSearch via native search=$native -> true")
+            return true
+        }
         // Verified in 4.129 MainSearchView: retain Market's search intent/routing
         // factory when the profile page has no native search widget to click.
         return runCatching {
@@ -687,7 +701,10 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
             val intent = utils.getMethod("getSearchActivityIntent").invoke(null) as android.content.Intent
             utils.getMethod("startSearchActivity", Context::class.java, android.content.Intent::class.java,
                 Boolean::class.javaPrimitiveType).invoke(null, context, intent, false)
+            android.util.Log.i("LiquidTabMarketChrome", "openSearch via MarketUtils search=$native -> true")
             true
+        }.onFailure {
+            android.util.Log.w("LiquidTabMarketChrome", "openSearch failed search=$native", it)
         }.getOrDefault(false)
     }
     private fun tap(role: Int, index: Int): Boolean {
