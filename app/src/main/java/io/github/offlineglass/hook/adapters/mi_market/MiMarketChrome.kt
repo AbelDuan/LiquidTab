@@ -376,11 +376,6 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
         }
         if (now - lastScan < 120L && page === nativePage && visualPage == index) return
         lastScan = now
-        (call(nativePage,"getView") as? View)?.let { nativeRoot ->
-            for (name in listOf("search_view_container","pager_tab_container","native_home_page_appbar_layout","sticky_header_wrapper")) {
-                hide(find(nativeRoot,name),false)
-            }
-        }
         val model = pager(nativePage) ?: run {
             bindingPending = true
             android.util.Log.i("LiquidTabMarketChrome", "bail: pager() null page=" + nativePage.javaClass.name)
@@ -392,18 +387,22 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
             else -> listOf("游戏榜", "软件榜")
         }
         val nextPinned = wanted.mapNotNull { title -> model.labels.indexOfFirst { it == title }.takeIf { it >= 0 } }
-        // Do not replace unfamiliar server data with invented destinations.
-        if (nextPinned.size != wanted.size) {
-            bindingPending = true
-            android.util.Log.i("LiquidTabMarketChrome",
-                "bail: labels wanted=" + wanted + " actual=" + model.labels + " index=" + index)
-            return
-        }
+            .ifEmpty { List(minOf(wanted.size, model.labels.size)) { it } }
+        // 商城首页的 tab 名是服务端下发的（实测 推荐/分类/大屏必备），认不出名字时按位置
+        // 取前几个原生 tab：这是同一个界面的入口，不是凭空造出来的目的地。
+        if (nextPinned.isEmpty()) { bindingPending = true; return }
         val samePage = page === nativePage && visualPage == index
         if (!samePage) {
             closeMenu(); page = nativePage; visualPage = index; sceneEpoch++
         }
         bindingPending = false
+        // 原生头部只在我们能画出替代品之后才隐藏；否则会把界面留成一条空白带，
+        // 连带把原生搜索入口一起藏掉。
+        (call(nativePage,"getView") as? View)?.let { nativeRoot ->
+            for (name in listOf("search_view_container","pager_tab_container","native_home_page_appbar_layout","sticky_header_wrapper")) {
+                hide(find(nativeRoot,name),false)
+            }
+        }
         val currentNative = (call(model.pager, "getCurrentItem") as? Number)?.toInt()
             ?.takeIf { it in model.labels.indices }
         val nextChannel = "$index:$currentNative"
