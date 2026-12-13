@@ -90,6 +90,15 @@ jobs:
           ./gradlew :app:assembleRelease --no-daemon --stacktrace -x lintVitalRelease \
             -PforkPatch=${{ steps.version.outputs.patch }}
 
+      - name: Match upstream symbol assets
+        if: env.KEYSTORE_B64 != ''
+        run: |
+          # 依赖自带的 75 个 JSON 分片约 72MB；上游正式包只用 4 个预渲染分片（1.2MB）。
+          SRC=$(find app/build/outputs/apk/release -name '*-unsigned.apk' | head -1)
+          test -n "$SRC"
+          python3 tools/pack_symbols.py "$SRC" app/build/outputs/apk/release/liquidtab-symbols.apk
+          cp app/build/outputs/apk/release/liquidtab-symbols.apk "$SRC"
+
       - name: Sign APK
         if: env.KEYSTORE_B64 != ''
         env:
