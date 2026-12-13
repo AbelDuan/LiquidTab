@@ -232,7 +232,11 @@ androidComponents.onVariants { variant ->
         val verify = tasks.register<Exec>("verify${suffix}AssistantWidgetApk") {
             inputs.dir(apk)
             inputs.file(verifier)
-            commandLine("py", "-3", verifier.absolutePath, apk.get().asFile.absolutePath)
+            // "py" 是 Windows 启动器；Linux runner 上用 python3（与上面 buildHomeLspNative 一致）。
+            val verifierLauncher =
+                if (org.gradle.internal.os.OperatingSystem.current().isWindows) listOf("py", "-3")
+                else listOf("python3")
+            commandLine(verifierLauncher + listOf(verifier.absolutePath, apk.get().asFile.absolutePath))
         }
         tasks.matching { it.name == "assemble$suffix" }.configureEach { dependsOn(verify) }
     }
