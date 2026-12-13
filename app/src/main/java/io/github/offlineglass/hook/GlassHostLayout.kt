@@ -6024,9 +6024,13 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
     private var feedNavigationCollapse: io.github.offlineglass.hook.navigation.FeedNavigationCollapse? = null
+    private val feedCollapseAllowedOrientation: Boolean
+        get() = resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE ||
+            targetAdapter?.feedCollapseAllowsLandscape == true
+
     private val feedCollapseProgress: Float
         get() = if (feedCollapseEnabled() && sliderEnabled && slotCount > 1 &&
-            resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE)
+            feedCollapseAllowedOrientation)
             feedNavigationCollapse?.progress ?: 0f else 0f
 
     private fun feedCollapseEnabled(): Boolean =
@@ -6038,7 +6042,7 @@ internal fun syncOpticalVisibilityCompanions() {
         sliderEnabled && (selectedIndex == 0 || targetAdapter?.feedCollapseUsesDwell == true ||
             targetAdapter?.pageFeedCollapseEnabled(config) != null) &&
             slotCount > 1 && alpha > 0.01f && !isNavigationEntryDisabled(selectedIndex) &&
-            resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE &&
+            feedCollapseAllowedOrientation &&
             appNavigationState?.feedCircleArtworkReady() != false &&
             appNavigationState?.allowsHostTouch() != false
 
@@ -6107,6 +6111,8 @@ internal fun syncOpticalVisibilityCompanions() {
             else layout
     }
 
+    /** The collapse gesture follows the adapter's orientation policy. */
+    internal fun feedCollapseLandscapeAllowed(): Boolean = feedCollapseAllowedOrientation
     internal fun refreshAnimatedBarGeometry(xhsProgress: Float? = null) {
         if (xhsProgress != null) {
             glasmio?.let {
@@ -12211,36 +12217,6 @@ internal fun drawOuterGlass(canvas: Canvas) {
                 }
             }
 
-            context.sendBroadcast(
-
-                android.content.Intent(
-
-                    io.github.offlineglass.config.ConfigContract.ACTION_CONFIG_REQUEST,
-
-                )
-
-                    .setComponent(
-
-                        android.content.ComponentName(
-
-                            MODULE_PACKAGE,
-
-                            "$MODULE_PACKAGE.config.ConfigRequestReceiver",
-
-                        ),
-
-                    )
-
-                    .putExtra(
-
-                        io.github.offlineglass.config.ConfigContract.EXTRA_REQUEST_PACKAGE,
-
-                        context.packageName,
-
-                    ),
-
-            )
-
         }.onFailure {
 
             XposedBridge.log("[OfflineGlass][ConfigSync] register/request failed: $it")
@@ -14597,6 +14573,11 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
         if (config.themeMode != GlassConfig.THEME_SYSTEM) return
 
+        // Only apps that opt into content-based theming read this scan; for everyone
+        // else it is a per-500ms walk of the visible labels that nothing consumes.
+        if (targetAdapter?.usesContentDarkMode != true &&
+            targetAdapter?.hideRedrawnNavigationSource != true) return
+
         val now = SystemClock.uptimeMillis()
 
         val probeInterval = targetAdapter?.themeProbeIntervalMs ?: THEME_PROBE_INTERVAL_MS
@@ -14678,21 +14659,11 @@ internal fun isDarkGlass(): Boolean {
 
         GlassConfig.THEME_DARK -> true
 
-        else -> appNavigationState?.resolveAutoDarkMode(this) ?: if (
-
-            targetAdapter?.usesContentDarkMode == true ||
-
-            targetAdapter?.hideRedrawnNavigationSource == true
-
-        ) {
-
-            detectedContentDark ?: systemNightMode()
-
-        } else {
-
-            systemNightMode()
-
-        }
+        // AUTO：只看应用自己现在是什么模式。进程的 uiMode 就是应用当前真正应用的
+        // 主题（应用自己切深色也会改它），并且只在切换时变化 —— 用内容/像素逐帧采样会
+        // 让底栏随滚动不断变色，那不是需求。应用自己的判定优先，其次才是这个模式。
+        else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
+            else appNavigationState?.resolveAutoDarkMode(this) ?: appThemeNight()
 
     }
 
@@ -14700,21 +14671,22 @@ internal fun isDarkGlass(): Boolean {
 
 
 
-    /**
-
-     * One dark switch drives Weibo's glass fill, icon set and label colors �?
-
-     * the same chain bilibili uses. In-process uiMode signals cover the normal
-
-     * day/night flips; under HyperOS force-dark Weibo's process stays on the
-
-     * day configuration, and the module-side provider's live device state
-
-     * ([GlassConfig.systemDark]) is the signal that still reports dark.
-
-     */
     internal fun adapterContentOrSystemDark(): Boolean =
         systemNightMode() || config.systemDark || detectedContentDark == true
+
+    /**
+     * The mode the app itself is in right now.
+     *
+     * A process's configuration is the theme the app actually applied: the system may
+     * have switched it, or the app's own night switch may have. It changes on a mode
+     * change only, so the bar keeps one tone while the user scrolls. System-wide sources
+     * (system resources, UiModeManager, Settings.Global) are deliberately not consulted:
+     * they say what the *device* wants, not what this app draws, and that mismatch is
+     * what painted a black bar over Pinduoduo's white pages.
+     */
+    private fun appThemeNight(): Boolean =
+        resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
 
     private fun systemNightMode(): Boolean {
 

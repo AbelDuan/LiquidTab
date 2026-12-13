@@ -38,20 +38,27 @@ internal object XhsTopBar {
                 reference.get()?.takeIf { !it.stopped && it.ready && it.config.enabled && it.root === view.rootView }?.channelMotion
             }
         }
-        runCatching {
-            val type = Class.forName("com.xingin.xhs.homepage.tabbar.view.HomeTabLayout", false, loader)
-            XposedBridge.hookAllConstructors(type, object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val row = param.thisObject as? ViewGroup ?: return
-                    if (observed.put(row, true) == true) return
-                    row.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-                        override fun onViewAttachedToWindow(v: View) { row.post { attach(row) } }
-                        override fun onViewDetachedFromWindow(v: View) { sessions.remove(row)?.get()?.stop() }
-                    })
-                    row.post { attach(row) }
-                }
-            })
-        }.onFailure { android.util.Log.w("LiquidTabXhsTop", "native header retained", it) }
+        // 手机布局是 HomeTabLayout，内屏/平板布局是 PadHomeTabLayout；两者是兄弟类，
+        // 没有继承关系，必须分别 hook，否则内屏会完全退回原生头部。
+        listOf(
+            "com.xingin.xhs.homepage.tabbar.view.HomeTabLayout",
+            "com.xingin.xhs.homepage.tabbar.view.PadHomeTabLayout",
+        ).forEach { name ->
+            runCatching {
+                val type = Class.forName(name, false, loader)
+                XposedBridge.hookAllConstructors(type, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val row = param.thisObject as? ViewGroup ?: return
+                        if (observed.put(row, true) == true) return
+                        row.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                            override fun onViewAttachedToWindow(v: View) { row.post { attach(row) } }
+                            override fun onViewDetachedFromWindow(v: View) { sessions.remove(row)?.get()?.stop() }
+                        })
+                        row.post { attach(row) }
+                    }
+                })
+            }.onFailure { android.util.Log.w("LiquidTabXhsTop", "$name unavailable", it) }
+        }
     }
     private fun attach(row: ViewGroup) {
         if (!row.isAttachedToWindow || sessions[row]?.get() != null) return
@@ -196,6 +203,7 @@ internal object XhsTopBar {
         var nativeOrder = emptyList<View>()
         var menuSource: View? = null
         var searchSource: View? = null
+        private var searchChrome: XhsSearchChrome? = null
         var channelSource: View? = null
         var channelRow: View? = null
         private val channelSelection = XhsTopChannel()
@@ -209,7 +217,10 @@ internal object XhsTopBar {
         private var scanDirty = true
         val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { scanDirty = true }
         val left = Action(activity, 0) { openSidebar() }
-        val right = Action(activity, 1) { click(searchSource) }
+        // 顶栏的放大镜是模块自己画的键，点击应直接走应用自己的路由入口；
+        // 原生那个搜索视图只是布局细节（还可能被 XhsSearchChrome 隐藏），
+        // 拿它当唯一入口正是「点了没反应」的原因。
+        val right = Action(activity, 1) { if (!XhsSearch.open(activity)) click(searchSource) }
         val channel = ChannelAction(activity).apply {
             contentDescription = "展开频道选择"; setOnClickListener { toggleChannel() }
         }
@@ -325,7 +336,11 @@ internal object XhsTopBar {
                 listOf(following, explore) + nativeOrder.filter { it !== following && it !== explore }
                 else nativeOrder
             menuSource = XhsTopBinding.headerAction(nativeTabs, false)
-            searchSource = XhsTopBinding.headerAction(nativeTabs, true)
+            val foundSearch = XhsTopBinding.headerAction(nativeTabs, true)
+            if (foundSearch !== searchSource) {
+                searchSource = foundSearch
+                searchChrome = foundSearch?.let { XhsSearchChrome(root, nativeTabs, menuSource, it) }
+            }
             channelRow = XhsTopBinding.channelRow(root)
             channelSelection.bind(channelRow)
             val nativeBar = XhsTopBinding.find(root) {
@@ -458,6 +473,7 @@ internal object XhsTopBar {
             topHosts[1].updateAdapterSlotCount(3, selection)
             hide(nativeTabs); hide(menuSource); hide(searchSource)
             headerChrome.suppress { view, decorative -> hide(view, decorative) }
+            searchChrome?.suppress { view, decorative -> hide(view, decorative) }
             clear(clearedChrome)
             viewport.update(headerBottom)
             refreshIndicator.update(root, headerBottom)

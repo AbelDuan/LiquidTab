@@ -20,7 +20,14 @@ import kotlin.math.roundToInt
  * obfuscated holder accessors that QQMusic renames between builds.
  */
 internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNavigationState {
-    private val isPlayer get() = QqMusicBinding.isPlayerRoot(host.adapterNavigationSource ?: host)
+    /**
+     * A host that already owns the native navigation row is the bar, never the
+     * player panel. Falling back to the host's own subtree before the row is
+     * bound matched the minibar nested in the shell, so prepare() returned
+     * early for the real bar and its artwork stayed empty.
+     */
+    private val isPlayer get() = host.adapterNavigationSource == null &&
+        QqMusicBinding.isPlayerRoot(host)
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val labelBounds = Rect()
     private val holders = HashMap<View, QqMusicBinding.Artwork>()
@@ -33,11 +40,6 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     private var recordedScene: java.lang.ref.WeakReference<View>? = null
     private var recordedGeometry = Long.MIN_VALUE
     private var recordedPage = -1
-    private var samplingScene: View? = null
-    private var samplingSources: QqMusicBackdropSources.Sources? = null
-    private val hostVisibleBounds = Rect()
-    private val independentBounds = Rect()
-    private var independentCoversHost = false
     private var videoScrollHideActive = false
 
     private fun sceneGeometry(scene: View): Long {
@@ -55,51 +57,11 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
 
     // Retain the GPU scene reference, never a bitmap. Android updates its child
     // display lists normally; scrolling pixels stay live without a second sweep.
-    override fun canReuseLiveBackdrop(selectedIndex: Int): Boolean {
-        val scene = samplingScene ?: return false
-        if (samplingSources?.descendants != null) return false
+    override fun retainHomeBackdrop(selectedIndex: Int): Boolean {
+        val scene = resolveBackdropScene(host) ?: return false
         return recordedPage == selectedIndex && recordedScene?.get() === scene &&
             recordedGeometry == sceneGeometry(scene)
     }
-
-    override fun skipLiveBackdrop(selectedIndex: Int): Boolean {
-        val scene = resolveBackdropScene(host)
-        val sources = scene?.let(QqMusicBackdropSources::forScene)
-        val covered = sources?.independent?.let { independent ->
-            independent.isNotEmpty() && host.getGlobalVisibleRect(hostVisibleBounds) && independent.any {
-                it.isShown && it.alpha > 0.001f && it.getGlobalVisibleRect(independentBounds) &&
-                    independentBounds.contains(hostVisibleBounds)
-            }
-        } == true
-        if (scene !== samplingScene || sources !== samplingSources || covered != independentCoversHost) {
-            samplingScene = scene
-            samplingSources = sources
-            independentCoversHost = covered
-            host.invalidateOpticalSceneForAdapter()
-        }
-        // Under a full-coverage compositor view, native siblings behind that
-        // view are not the visible backdrop. Let the real page show through.
-        return covered || scene == null || sources?.descendants?.isEmpty() == true
-    }
-
-    override val backdropSceneViewsAreDescendants = true
-
-    override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View>? =
-        samplingSources?.descendants?.filter { candidate ->
-            if (candidate.width <= 0 || candidate.height <= 0) return@filter false
-            var current: View? = candidate
-            while (current != null && current !== content) {
-                if (current.visibility != View.VISIBLE || current.alpha <= 0.001f) return@filter false
-                current = current.parent as? View
-            }
-            current === content
-        }
-
-    override fun backdropSceneBaseColor(scene: View, fallback: Int): Int =
-        // Excluded compositor content is still drawn beneath us by QQMusic. A
-        // backing colour here would cover it with an opaque white/black strip.
-        if (samplingSources?.descendants != null) android.graphics.Color.TRANSPARENT
-        else (scene.background as? android.graphics.drawable.ColorDrawable)?.color ?: fallback
 
     override fun onLiveBackdropRecorded(selectedIndex: Int) {
         val scene = resolveBackdropScene(host) ?: return
@@ -122,7 +84,10 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         selectionPath: android.graphics.Path, drawSource: () -> Unit): Boolean {
         if (isPlayer) return false
         val save = canvas.save()
-        canvas.clipOutPath(selectionPath)
+        // This bar draws its own icons for every slot, including the active one
+        // the selection pill sits under. Clipping the pill out painted the row
+        // and then erased the active slot, which is what "no icon on the
+        // selected tab" looked like; the artwork is sized to sit inside it.
         foregroundIdle = true
         try { draw(canvas, frame) } finally {
             foregroundIdle = false
@@ -142,8 +107,16 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         }.getOrNull()
     }
 
-    override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
-        if (isPlayer || source == null) return
+    /**
+     * Fills the per-cell artwork the bar draws from.
+     *
+     * draw() runs from two places: the shared bar renderer, which calls
+     * prepare() first, and the adapter's own foreground pass, which does not.
+     * QQMusic takes the second path, so this ran only from prepare and the bar
+     * stayed empty with five cells and no icons. Both entry points now share
+     * one fill, and draw() can rely on it.
+     */
+    private fun ensureArtwork(source: ViewGroup) {
         val current = cells(source)
         val stamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
@@ -153,12 +126,32 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         lastCells = current
         nativeIcons.clear()
         for (cell in current) {
-            holders[cell] = QqMusicBinding.extractArtwork(cell)
-            QqMusicBinding.nativeIconPair(source, cell)?.let { nativeIcons[cell] = it }
+            holders[cell] = runCatching { QqMusicBinding.extractArtwork(cell) }
+                .onFailure {
+                    io.github.offlineglass.hook.compat.XposedBridge.log(
+                        "[OfflineGlass][QqMusic] artwork failed for " +
+                            cell.javaClass.simpleName + ": " + it)
+                }
+                .getOrNull() ?: QqMusicBinding.Artwork(emptyList(), null, emptyList())
+            runCatching { QqMusicBinding.nativeIconPair(source, cell) }
+                .getOrNull()?.let { nativeIcons[cell] = it }
         }
         artworkStamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
         }
+        if (barDiag < 3) {
+            barDiag++
+            io.github.offlineglass.hook.compat.XposedBridge.log(
+                "[OfflineGlass][QqMusic] artwork cells=" + current.size +
+                    " icons=" + current.map { holders[it]?.icons?.count { icon -> icon.drawable != null } })
+        }
+    }
+
+    private var barDiag = 0
+
+    override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
+        if (source == null) return
+        ensureArtwork(source)
     }
 
     override fun onHostPreDraw(
@@ -180,17 +173,17 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         source.isClickable = false
         cells(source).forEach { it.isClickable = false }
         val count = cells(source).size
-        val nativeSelection = resolveSelectedIndex(source, count)
-        val videoPage = enabled && nativeSelection == 1 && QqMusicNativeChrome.navigationPageVisible(source)
+        val selected = resolveSelectedIndex(source, count)
+        val videoPage = enabled && selected == 1 && QqMusicNativeChrome.navigationPageVisible(source)
         if (videoPage != videoScrollHideActive) {
             videoScrollHideActive = videoPage
             if (videoPage) this.host.adapterOnScrollStopHidePageEntered(1_500L)
             else this.host.adapterCancelScrollStopHide()
         }
-        contentInsets.update(source, (nativeSelection ?: selected()).takeIf {
+        contentInsets.update(source, selected.takeIf {
             enabled && QqMusicNativeChrome.navigationPageVisible(source) && it in 0..4
         })
-        if (count in 2..7) this.host.updateAdapterSlotCount(count, nativeSelection ?: 0)
+        if (count in 2..7) this.host.updateAdapterSlotCount(count, resolveSelectedIndex(source, count) ?: 0)
     }
 
     override fun onHostFrame(host: View) {
@@ -248,6 +241,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
         if (isPlayer) return
         val source = host.adapterNavigationSource ?: return
+        ensureArtwork(source)
         val current = cells(source)
         val iconSize = if (frame.glasmio) frame.glasmioIconPx else min(28f * frame.density * frame.iconScale, frame.height * 0.52f) * 1.32f
         val textSize = frame.textSize * frame.scaledDensity
@@ -259,22 +253,40 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             val cell = current.getOrNull(index) ?: continue
             val art = holders[cell] ?: continue
             val center = 4f * frame.density + (visual + 0.5f) * frame.slotWidth
-            val save = canvas.save()
+            // The shared helper moves the active slot into the collapsed circle
+            // and fades the others out; drawing every slot here kept the whole
+            // row inside the compact shape.
+            val save = frame.beginFeedArtwork(canvas, visual, index, center)
+            if (save < 0) continue
             canvas.scale(frame.extraScale, frame.extraScale, center, frame.height / 2f)
             val image = art.icons.singleOrNull {
                 io.github.offlineglass.hook.adapters.AdapterNavigationSearch.resourceEntryName(it) ==
                     "main_desk_bottom_navigate_item_img"
+            } ?: art.icons.firstOrNull {
+                it.visibility == View.VISIBLE && it.imageAlpha > 0 && it.drawable != null
             } ?: art.icons.firstOrNull { it.visibility == View.VISIBLE && it.drawable != null }
                 ?: art.icons.firstOrNull { it.drawable != null }
             val pair = nativeIcons[cell]
-            (pair?.let { if (foregroundIdle) it.normal else it.selected } ?: image?.drawable)?.let { drawable ->
+            // The selected drawable can be empty on this app (measured 0x0), and
+            // drawing it left the active slot blank; use the normal artwork then.
+            fun sized(d: android.graphics.drawable.Drawable?) =
+                d?.takeIf { it.intrinsicWidth > 0 && it.intrinsicHeight > 0 }
+            val paired = pair?.let { binding ->
+                val preferred = if (foregroundIdle) binding.normal else binding.selected
+                sized(preferred) ?: sized(binding.normal)
+            }
+            (paired ?: sized(image?.drawable))?.let { drawable ->
                 val oldState = drawable.state.clone()
                 val oldFilter = drawable.colorFilter
                 val oldAlpha = drawable.alpha
                 // QQMusic applies night/skin colours on the ImageView, after
                 // loading the resource. Reuse that native presentation as well.
                 drawable.colorFilter = image?.colorFilter
-                drawable.alpha = image?.imageAlpha ?: 255
+                // The active cell's native view is often faded out (alpha 0)
+                // because QQMusic highlights it elsewhere; copying that alpha
+                // drew the icon fully transparent. Keep the artwork visible and
+                // let the colour filter carry the selected tint.
+                drawable.alpha = image?.imageAlpha?.takeIf { it > 0 } ?: 255
                 image?.drawableState?.let { drawable.state = it }
                 val oldBounds = Rect(drawable.bounds)
                 val ratio = if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0)
@@ -318,8 +330,6 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     }
 
     override fun dispose() {
-        samplingScene = null
-        samplingSources = null
         host.adapterCancelScrollStopHide()
         videoScrollHideActive = false
         recordedScene = null
