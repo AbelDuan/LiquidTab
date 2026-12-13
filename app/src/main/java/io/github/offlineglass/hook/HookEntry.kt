@@ -55,7 +55,10 @@ class HookEntry {
                 startupReceiverContext = null
             }
             android.util.Log.i("LiquidTabStartup", "READY pkg=${spec.packageName} enabled=${config.enabled} " +
-                "detached=${config.detachedPublish} blur=${config.blurRadius}")
+                "detached=${config.detachedPublish} blur=${config.blurRadius} " +
+                "base=${io.github.offlineglass.BuildConfig.FORK_BASE} " +
+                "vc=${io.github.offlineglass.BuildConfig.VERSION_CODE} " +
+                "fork=${io.github.offlineglass.BuildConfig.FORK_PATCH}")
             runCatching {
                 if (!config.enabled) {
                     if (spec.processHooksAlwaysEnabled) spec.processHookInstaller?.invoke(context, lpparam.classLoader)

@@ -395,3 +395,29 @@ resolveAutoDarkMode(app) ?: appThemeNight()
 
 结构上更彻底的做法是把端点改成真正的 bound Service（进程有绑定客户端就不会被判 empty），
 但那要同时改模块侧与桌面侧的取端点方式，风险落在桌面这一层，暂不采用。
+
+### 版本标识与上游对齐（custom.35）
+
+目的：上游发新版时，靠版本号就能一眼看出要不要合入，不必先翻代码。
+
+| 字段 | 值 | 说明 |
+| --- | --- | --- |
+| `applicationId` / `namespace` | `io.github.offlineglass` | 与上游完全相同 |
+| `versionCode` | `226` | = 上游 `v2.2.0` 的值 |
+| `versionName` | `2.2.0` | = 上游 `v2.2.0` 的值 |
+| 本 fork 补丁级 | `fork/patch.properties` 的 `patch=N` | **只**用于产物命名与 `BuildConfig.FORK_PATCH`，不参与包名/版本号 |
+
+因此：
+- 每次构建的 APK 都是 `LiquidTab-2.2.0-226-custom.<N>.apk`，装到设备上 `versionCode` 恒为 226；
+- 判断设备上装的是哪一版看日志 `LiquidTabStartup: READY … base=2.2.0 vc=226 fork=<N>`；
+- 上游一升级（比如 `2.3.0` → `versionCode 3xx`），`python3 tools/check-upstream.py` 会直接报出差异字段。
+
+检查命令：
+
+```bash
+python3 tools/check-upstream.py            # 版本标识是否漂移
+python3 tools/check-upstream.py --verbose  # 附带上游最近提交
+```
+
+合入流程：`git fetch upstream --tags` → 把 `versionCode/versionName` 改成新 tag 的值、`patch` 归零或继续累计 →
+按 `fork/PATCHES.md` 逐条重放补丁 → 构建验证。

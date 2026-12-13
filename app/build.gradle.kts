@@ -31,9 +31,14 @@ android {
         applicationId = "io.github.offlineglass"
         minSdk = 35
         targetSdk = 37
-        versionCode = 254
+        // 与上游 big-dictator/LiquidTab 的 v2.2.0 完全一致：同一 applicationId、同一
+        // versionCode/versionName。上游发新版时这两个数字会变，一眼就能看出要不要合入；
+        // 本 fork 自己的补丁级只写进 FORK_PATCH，不参与包名与版本号。
+        versionCode = 226
         versionName = "2.2.0"
         buildConfigField("Boolean", "BETA_BUILD", "false")
+        buildConfigField("int", "FORK_PATCH", (findProperty("forkPatch") as String? ?: "0"))
+        buildConfigField("String", "FORK_BASE", "\"2.2.0\"")
 
         vectorDrawables.useSupportLibrary = true
     }

@@ -31,6 +31,8 @@
 
 | `chore(config): drop the provider-call diagnostic` | 定位「后台唤醒偏高」用的临时 caller 日志（`LiquidTabCfgCall`）已移除。根因：桌面 `com.miui.home` 反复 acquire `home_native_endpoint`，模块进程每次都被 HyperOS `umms_selfcheck` 回收后重启；已用 Doze 白名单 + 后台运行权限解决。 |
 
+| `build: match upstream version identifiers` | `applicationId`/`namespace`/`versionCode`/`versionName` 与上游 `v2.2.0` 完全一致（226 / 2.2.0）；本 fork 的补丁级移入 `fork/patch.properties`，只用于产物命名与 `BuildConfig.FORK_PATCH`，并新增 `tools/check-upstream.py` 自动比对漂移。 |
+
 ## CI / 仓库
 
 | 提交 | 说明 |

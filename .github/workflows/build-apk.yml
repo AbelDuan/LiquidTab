@@ -54,8 +54,11 @@ jobs:
         run: |
           NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -1)
           CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -1)
+          # 版本号与上游一致，补丁级单独计数，只用于产物命名。
+          PATCH=$(grep -oP '^patch=\K[0-9]+' fork/patch.properties | head -1)
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "patch=$PATCH" >> "$GITHUB_OUTPUT"
 
       - name: Assemble release
         run: |
@@ -64,13 +67,15 @@ jobs:
           chmod +x gradlew
           # 上游本身用反射访问非 SDK API；lintVital 在 targetSdk 37 下会直接判死，
           # 但这是 LSPosed 模块的既有实现，不是本次补丁引入的。
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace -x lintVitalRelease
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace -x lintVitalRelease \
+            -PforkPatch=${{ steps.version.outputs.patch }}
 
       - name: Sign APK
         if: env.KEYSTORE_B64 != ''
         env:
           VERSION_NAME: ${{ steps.version.outputs.name }}
           VERSION_CODE: ${{ steps.version.outputs.code }}
+          FORK_PATCH: ${{ steps.version.outputs.patch }}
         run: |
           set -euo pipefail
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/liquidtab.keystore"
@@ -78,7 +83,7 @@ jobs:
           APKSIGNER="$ANDROID_HOME/build-tools/$BT/apksigner"
           SRC=$(find app/build/outputs/apk/release -name '*-unsigned.apk' | head -1)
           test -n "$SRC"
-          OUT="LiquidTab-${VERSION_NAME}-${VERSION_CODE}-custom.apk"
+          OUT="LiquidTab-${VERSION_NAME}-${VERSION_CODE}-custom.${FORK_PATCH}.apk"
           "$APKSIGNER" sign \
             --ks "$RUNNER_TEMP/liquidtab.keystore" \
             --ks-key-alias "$KEY_ALIAS" \
@@ -95,14 +100,14 @@ jobs:
           set -euo pipefail
           SRC=$(find app/build/outputs/apk/release -name '*-unsigned.apk' | head -1)
           test -n "$SRC"
-          cp "$SRC" "LiquidTab-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}-unsigned.apk"
+          cp "$SRC" "LiquidTab-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}-custom.${{ steps.version.outputs.patch }}-unsigned.apk"
           sha256sum LiquidTab-*.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LiquidTab-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
+          name: LiquidTab-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}-custom.${{ steps.version.outputs.patch }}
           path: |
             LiquidTab-*.apk
             LiquidTab-*.apk.sha256
