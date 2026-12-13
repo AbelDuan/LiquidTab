@@ -381,7 +381,11 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
                 hide(find(nativeRoot,name),false)
             }
         }
-        val model = pager(nativePage) ?: run { bindingPending = true; return }
+        val model = pager(nativePage) ?: run {
+            bindingPending = true
+            android.util.Log.i("LiquidTabMarketChrome", "bail: pager() null page=" + nativePage.javaClass.name)
+            return
+        }
         val wanted = when (index) {
             0 -> listOf("推荐", "金米奖")
             1 -> listOf("推荐", "榜单", "上新", "分类")
@@ -389,7 +393,12 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
         }
         val nextPinned = wanted.mapNotNull { title -> model.labels.indexOfFirst { it == title }.takeIf { it >= 0 } }
         // Do not replace unfamiliar server data with invented destinations.
-        if (nextPinned.size != wanted.size) { bindingPending = true; return }
+        if (nextPinned.size != wanted.size) {
+            bindingPending = true
+            android.util.Log.i("LiquidTabMarketChrome",
+                "bail: labels wanted=" + wanted + " actual=" + model.labels + " index=" + index)
+            return
+        }
         val samePage = page === nativePage && visualPage == index
         if (!samePage) {
             closeMenu(); page = nativePage; visualPage = index; sceneEpoch++
