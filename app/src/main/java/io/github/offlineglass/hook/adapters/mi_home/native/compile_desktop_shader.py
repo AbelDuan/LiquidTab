@@ -7,7 +7,7 @@ from pathlib import Path
 
 native = Path(__file__).resolve().parent
 import os
-tools = Path(os.environ['FLUTTER_SHADER_TOOLS'])
+import sys
 output = Path.cwd() / 'app/build/home-native'
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--output", type=Path, default=output)
@@ -20,8 +20,22 @@ destination = args.header or source.with_name("kyant_shader_folder_scene.generat
 text = source.read_text(encoding="utf-8")
 stage = output / "kyant-folder-scene.iplr"
 prefix = "home_" + hashlib.sha256(text.encode()).hexdigest()[:16] + "_"
+
+# 已经生成过的头文件，只要里面的入口前缀与本份 .frag 的哈希对得上，就是这次要产出的那份，
+# 直接复用；对不上（改了着色器）才需要 impellerc 重新编译。CI 没有 Flutter 工具链，
+# 这一步让它按证据跳过，而不是硬失败或盲目跳过。
+tools_value = os.environ.get('FLUTTER_SHADER_TOOLS')
+if not tools_value:
+    if destination.is_file() and prefix in destination.read_text(encoding="utf-8"):
+        print(f"reuse {destination.name}: prefix {prefix} matches {source.name}")
+        sys.exit(0)
+    sys.exit("FLUTTER_SHADER_TOOLS is required: " + destination.name + " does not match " + source.name)
+tools = Path(tools_value)
+impellerc = tools / "impellerc.exe"
+if not impellerc.is_file():
+    impellerc = tools / "impellerc"
 subprocess.run(
-    [str(tools / "impellerc.exe"), "--runtime-stage-vulkan", "--runtime-stage-gles", "--iplr",
+    [str(impellerc), "--runtime-stage-vulkan", "--runtime-stage-gles", "--iplr",
      "--entry-point-prefix=" + prefix, "--input=" + str(source), "--sl=" + str(stage),
      "--spirv=" + str(output / "kyant-folder-scene.spv"), "--include=" + str(tools / "shader_lib")],
     check=True,

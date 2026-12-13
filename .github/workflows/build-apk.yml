@@ -60,6 +60,23 @@ jobs:
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
           echo "patch=$PATCH" >> "$GITHUB_OUTPUT"
 
+      - name: Install Flutter shader tools
+        run: |
+          # 上游 3.0.1 的玻璃材质把 GLSL 编成 IPLR，构建期会调用 impellerc；
+          # 它只随 Flutter 引擎缓存分发，所以这里取一份并指给 FLUTTER_SHADER_TOOLS。
+          set -euo pipefail
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version >/dev/null
+          IMP=$(find "$RUNNER_TEMP/flutter/bin/cache" -name impellerc -type f | head -1)
+          test -n "$IMP"
+          LIB=$(find "$RUNNER_TEMP/flutter/bin/cache" -type d -name shader_lib | head -1)
+          test -n "$LIB"
+          mkdir -p "$RUNNER_TEMP/shader-tools"
+          cp "$IMP" "$RUNNER_TEMP/shader-tools/impellerc"
+          cp -r "$LIB" "$RUNNER_TEMP/shader-tools/shader_lib"
+          echo "FLUTTER_SHADER_TOOLS=$RUNNER_TEMP/shader-tools" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/shader-tools/impellerc" --version || true
+
       - name: Assemble release
         run: |
           # 上游发布的 gradlew 是 CRLF，Linux 上 shebang 会带 \r。
