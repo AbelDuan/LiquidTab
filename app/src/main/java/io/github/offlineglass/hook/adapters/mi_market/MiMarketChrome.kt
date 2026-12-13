@@ -707,6 +707,9 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
         return runCatching {
             val utils = Class.forName("com.xiaomi.market.util.MarketUtils", false, context.classLoader)
             val intent = utils.getMethod("getSearchActivityIntent").invoke(null) as android.content.Intent
+            // 商城自己的搜索 FAB 走的是这条：带上 startFrom=search_fab，
+            // SearchActivityPhone 才会进入「按 FAB 唤起」的分支（自动聚焦输入框）。
+            intent.putExtra("startFrom", "search_fab")
             if (context !is android.app.Activity) {
                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
