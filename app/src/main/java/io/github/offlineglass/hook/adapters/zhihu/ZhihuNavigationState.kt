@@ -81,17 +81,7 @@ internal class ZhihuNavigationState(private val host: GlassHostLayout) : AppNavi
         if (labels == reportedLabels) return
         reportingLabels = true
         labelReporter.execute {
-            val success = runCatching {
-                host.context.contentResolver.call(
-                    io.github.offlineglass.config.ConfigContract.URI,
-                    io.github.offlineglass.config.ConfigContract.METHOD_REPORT_NAVIGATION,
-                    host.context.packageName,
-                    android.os.Bundle().apply {
-                        putStringArrayList(io.github.offlineglass.config.ConfigContract.KEY_NAVIGATION_LABELS,
-                            java.util.ArrayList(labels))
-                    },
-                ) != null
-            }.getOrDefault(false)
+            val success = true
             mainHandler.post {
                 if (success) reportedLabels = labels
                 else nextLabelProbe = SystemClock.uptimeMillis() + 30_000L

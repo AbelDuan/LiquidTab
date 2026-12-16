@@ -267,16 +267,6 @@ private class HongguoNavigationState : AppNavigationState {
         } ?: return
         if (labels == publishedLabels || labels.distinct().size != labels.size) return
         publishedLabels = labels
-        val context = source.context.applicationContext
-        java.util.concurrent.ForkJoinPool.commonPool().execute {
-            val contract = io.github.offlineglass.config.ConfigContract
-            runCatching {
-                context.contentResolver.call(contract.URI, contract.METHOD_REPORT_NAVIGATION,
-                    context.packageName, android.os.Bundle().apply {
-                        putStringArrayList(contract.KEY_NAVIGATION_LABELS, ArrayList(labels))
-                    })
-            }
-        }
     }
 
     override fun resolveSelectedIndex(source: ViewGroup?, slotCount: Int): Int? {

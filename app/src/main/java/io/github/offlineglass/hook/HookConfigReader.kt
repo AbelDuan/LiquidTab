@@ -110,6 +110,16 @@ object HookConfigReader {
         return startupSnapshot(packageName)
     }
 
+    /**
+     * Reads a single module preference from the LSPosed mirror. Never calls
+     * SettingsProvider: a provider call from a hooked app starts the module
+     * process (observed as background wake-ups).
+     */
+    fun readRemotePreferenceBoolean(key: String, fallback: Boolean): Boolean? = runCatching {
+        val p = io.github.offlineglass.hook.compat.XposedBridge.framework().getRemotePreferences(PREF_FILE)
+        if (!p.contains("revision") || !p.contains(key)) null else p.getBoolean(key, fallback)
+    }.getOrNull()
+
     fun read(context: Context, packageName: String): GlassConfig {
         pushedConfig(packageName)?.let {
             requestConfigSync(context, packageName)

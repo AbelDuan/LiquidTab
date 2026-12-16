@@ -136,12 +136,6 @@ internal object SystemUiBlur {
                     reported = original[0]
                     SystemUiGlass.nativeBlurMaximumChanged()
                     SystemUiGlass.diagnostic("MIUI native blur maximum=${original[0]} px; glass=${original[1]},${original[2]}; fraction=$fraction")
-                    val context = view.context.applicationContext
-                    reporter.execute {
-                        runCatching { context.contentResolver.call(ConfigContract.URI, REPORT, null,
-                            Bundle().apply { putInt("maximum", original[0]) }) }
-                            .onFailure { SystemUiGlass.diagnostic("MIUI blur status: ${it.javaClass.simpleName}") }
-                    }
                 }
             }
         })

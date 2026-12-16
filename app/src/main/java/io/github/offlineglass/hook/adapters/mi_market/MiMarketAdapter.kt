@@ -411,14 +411,11 @@ internal object MiMarketAdapter : TargetAdapter {
         readMiMarketTabEnabledFromModule(miMarketContext ?: return null, key)
 
     private fun readMiMarketTabEnabledFromModule(context: android.content.Context, key: String): Boolean? {
-        return runCatching {
-            context.contentResolver.call(
-                ConfigContract.URI,
-                ConfigContract.METHOD_MI_MARKET_TAB_GET,
-                key,
-                null,
-            )?.getBoolean(ConfigContract.KEY_MI_MARKET_TAB_ENABLED)
-        }.getOrNull()
+        // Read the module's mirrored preferences instead of calling its
+        // provider: this runs on every Activity onCreate/onResume and a
+        // provider call would start the module process each time.
+        return io.github.offlineglass.hook.HookConfigReader
+            .readRemotePreferenceBoolean("mi_market_tab_" + key, true)
     }
 
     private fun writeMiMarketTabEnabledToModule(key: String, enabled: Boolean) {

@@ -61,15 +61,6 @@ internal class TelegramNavigationState(private val host: GlassHostLayout) : AppN
         val labels = binding.tabs.map { it.label.text.toString().trim() }
         if (labels == lastLabels) return
         lastLabels = labels
-        val context = host.context.applicationContext
-        ForkJoinPool.commonPool().execute {
-            runCatching {
-                context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_REPORT_NAVIGATION,
-                    context.packageName, Bundle().apply {
-                        putStringArrayList(ConfigContract.KEY_NAVIGATION_LABELS, ArrayList(labels))
-                    })
-            }
-        }
     }
 
     override fun suppressNativeChrome(source: ViewGroup?) {

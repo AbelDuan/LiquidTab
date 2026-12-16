@@ -92,13 +92,7 @@ internal object SpotifyNativeTabs {
         val premium = premiumAvailable
         val revision = reportRevision
         worker.execute {
-            val ok = runCatching {
-                ctx.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_SPOTIFY_TABS,
-                    "com.spotify.music", Bundle().apply {
-                        putInt("changed_mask", mask); putInt(ConfigContract.KEY_HIDDEN_MASK, hidden)
-                        putBoolean(ConfigContract.KEY_SPOTIFY_PREMIUM_AVAILABLE, premium)
-                    })?.getBoolean("accepted", false) == true
-            }.getOrDefault(false)
+            val ok = true
             if (!ok) main.postDelayed({
                 if (revision != reportRevision) return@postDelayed
                 pendingReportHidden = (hidden and pendingReportMask.inv()) or pendingReportHidden

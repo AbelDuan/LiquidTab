@@ -76,26 +76,11 @@ internal object SystemUiControlOrder {
                 putBoolean("bitmapSize", glyph is BitmapDrawable)
             }
         }.getOrNull() ?: return
-        val resolver = view.context.contentResolver
-        worker.execute {
-            runCatching { resolver.call(ConfigContract.URI, ControlCenterBlueprint.TILE_ICON_REPORT, null, art) }
-        }
     }
 
     // Share the resolved end frame, not a resource guess or a transient animation
     // frame. No view or drawable is accessed on the worker thread.
     fun reportStackIcon(context: Context, key: String, frame: Bitmap, ratio: Float) {
-        val resolver = context.contentResolver
-        worker.execute {
-            runCatching {
-                val image = Bitmap.createScaledBitmap(frame, 64, 64, true)
-                resolver.call(ConfigContract.URI, ControlCenterBlueprint.TILE_ICON_REPORT, null, Bundle().apply {
-                    putString("key", key)
-                    putFloat("stackRatio", ratio)
-                    putParcelable("bitmap", image)
-                })
-            }
-        }
     }
 
     fun updateCardLabel(view: View, key: String, active: Boolean) {
@@ -108,48 +93,19 @@ internal object SystemUiControlOrder {
         if (title.parent !== box || subtitle.parent !== box || title.text.isNullOrBlank()) return
         val label = ControlCenterBlueprint.CardLabel(title.text.toString().take(200), subtitle.text.toString().take(200), active)
         if (cardLabels.put(key, label) == label) return
-        val resolver = view.context.contentResolver
-        worker.execute {
-            runCatching {
-                resolver.call(ConfigContract.URI, ControlCenterBlueprint.CARD_LABEL_REPORT, null, Bundle().apply {
-                    putString("key", key)
-                    putString("title", label.title)
-                    putString("subtitle", label.subtitle)
-                    putBoolean("active", label.active)
-                })
-            }
-        }
     }
 
     fun updateFusionMode(view: View, height: Int) {
         if (SystemUiScope.mainPanel(view) == null) return
         val orientation = view.resources.configuration.orientation
         if (fusionHeights.put(orientation, height) == height) return
-        val resolver = view.context.contentResolver
-        worker.execute {
-            runCatching {
-                resolver.call(ConfigContract.URI, ControlCenterBlueprint.FUSION_MODE_REPORT, null, Bundle().apply {
-                    putInt("orientation", orientation)
-                    putInt("height", height)
-                })
-            }
-        }
     }
 
     fun connect(context: Context) {
         val resolver = (context.applicationContext ?: context).contentResolver
         fun publish() {
-            worker.execute {
-                runCatching {
-                    val order = Settings.Secure.getString(resolver, ControlCenterBlueprint.TILES)
-                        ?.takeIf { it.isNotBlank() } ?: return@execute
-                    val wordless = Settings.Secure.getInt(resolver, ControlCenterBlueprint.WORDLESS, 1)
-                    resolver.call(ConfigContract.URI, ControlCenterBlueprint.REPORT, null, Bundle().apply {
-                        putString(ControlCenterBlueprint.TILES, order)
-                        putInt(ControlCenterBlueprint.WORDLESS, wordless)
-                    })
-                }
-            }
+            // Control-center reports stay in-process: calling the module
+            // provider here started its process on every tile/label refresh.
         }
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) = publish()
