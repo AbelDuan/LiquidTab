@@ -14700,7 +14700,16 @@ internal fun isDarkGlass(): Boolean {
         // 主题（应用自己切深色也会改它），并且只在切换时变化 —— 用内容/像素逐帧采样会
         // 让底栏随滚动不断变色，那不是需求。应用自己的判定优先，其次才是这个模式。
         else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
-            else appNavigationState?.resolveAutoDarkMode(this) ?: appThemeNight()
+            else appNavigationState?.resolveAutoDarkMode(this) ?: when {
+                // Apps that paint their own light/dark UI without honouring the
+                // system night flag (e.g. Weibo stays light while the system is
+                // dark) make appThemeNight() lie. When the adapter opted into
+                // content theming and a probe exists, follow what the app's own
+                // bar labels actually look like.
+                targetAdapter?.usesContentDarkMode == true && detectedContentDark != null ->
+                    detectedContentDark == true
+                else -> appThemeNight()
+            }
 
     }
 
