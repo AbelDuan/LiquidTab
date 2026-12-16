@@ -204,9 +204,10 @@ internal object WeiboDetailGlass {
 
         /**
          * The footer keeps its native controls but takes the shared bottom-bar
-         * geometry: 50dp bar height (compact 48dp), the 74.4dp slot pitch and
-         * the 12dp gap of the detached action key. Only sizes change; the
-         * native footer still owns the placement and touch targets.
+         * geometry: 48dp bar height, the 74.4dp slot pitch, a 12dp gap before
+         * the detached action key, and the compound centred in the page like
+         * the home bar. The app lays its footer controls out at fixed sizes,
+         * so measure/layout them directly after each of its passes.
          */
         private fun applyUnifiedBarGeometry(active: Binding) {
             val cfg = config ?: return
@@ -214,16 +215,31 @@ internal object WeiboDetailGlass {
             val barHeight = glassHostHeightPx(density, cfg, activity.packageName, 3)
             val pitch = unifiedBarPitchPx(density, cfg)
             val pillWidth = (8f * density + pitch * 3f).toInt().coerceAtLeast(barHeight)
-            resize(active.actionRow, pillWidth, barHeight)
-            resize(active.assistant, barHeight, barHeight)
+            val gap = (12f * density).toInt()
+            val page = bounds(active.page)
+            val footer = bounds(active.footer)
+            val row = active.actionRow
+            val left = active.assistant
+            val shell = row.parent as? ViewGroup ?: return
+            if (shell !== left.parent) return
+            val total = barHeight + gap + pillWidth
+            val startX = page.left + (page.width() - total) / 2
+            val top = footer.centerY() - barHeight / 2
+            place(left, startX, top, barHeight, barHeight, shell)
+            place(row, startX + barHeight + gap, top, pillWidth, barHeight, shell)
         }
 
-        private fun resize(view: View, width: Int, height: Int) {
-            val lp = view.layoutParams ?: return
-            if (lp.width == width && lp.height == height) return
-            lp.width = width
-            lp.height = height
-            view.layoutParams = lp
+        private fun place(view: View, x: Int, y: Int, width: Int, height: Int, parent: ViewGroup) {
+            val parentRect = bounds(parent)
+            val wantLeft = x - parentRect.left
+            val wantTop = y - parentRect.top
+            if (view.width == width && view.height == height &&
+                view.left == wantLeft && view.top == wantTop) return
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+            )
+            view.layout(wantLeft, wantTop, wantLeft + width, wantTop + height)
         }
 
         private fun attach(found: Binding, config: GlassConfig) {
