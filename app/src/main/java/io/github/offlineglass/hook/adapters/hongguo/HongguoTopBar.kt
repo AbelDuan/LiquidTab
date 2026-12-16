@@ -362,12 +362,12 @@ internal class HongguoTopBar(private val content: FrameLayout) {
     private fun positionPanels() {
         val native = binding ?: return
         val row = native.row
-        val height = (io.github.offlineglass.hook.topbar.TopBarGeometry.HEIGHT_DP * resources.displayMetrics.density).roundToInt()
+        val height = (io.github.offlineglass.hook.topbar.TopBarGeometry.HEIGHT_DP * density).roundToInt()
         if (channelWidth <= 0 || content.width <= 0 || height <= 0) return
         row.getLocationInWindow(position)
         content.getLocationInWindow(origin)
         val y = position[1] - origin[1] + (row.height - height) / 2
-        val gap = (io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP * resources.displayMetrics.density).roundToInt()
+        val gap = (io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP * density).roundToInt()
         val showSearch = !detachedSearch
         val total = channelWidth + height + gap + if (showSearch) height + gap else 0
         val left = ((content.width - total) / 2).coerceAtLeast(0)
