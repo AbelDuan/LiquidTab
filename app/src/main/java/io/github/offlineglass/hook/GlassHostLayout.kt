@@ -14701,11 +14701,11 @@ internal fun isDarkGlass(): Boolean {
         // 让底栏随滚动不断变色，那不是需求。应用自己的判定优先，其次才是这个模式。
         else -> if (targetAdapter?.themeFollowsSystem == true) systemNightMode()
             else appNavigationState?.resolveAutoDarkMode(this) ?: when {
-                // Apps that paint their own light/dark UI without honouring the
-                // system night flag (e.g. Weibo stays light while the system is
-                // dark) make appThemeNight() lie. When the adapter opted into
-                // content theming and a probe exists, follow what the app's own
-                // bar labels actually look like.
+                // A window that asks for dark system-bar icons declares a light
+                // surface; trust that over uiMode, which only carries the system
+                // flag for apps that do not run their own night theme (Weibo
+                // paints light while the process configuration still says night).
+                appDeclaredLightSurface() -> false
                 targetAdapter?.usesContentDarkMode == true && detectedContentDark != null ->
                     detectedContentDark == true
                 else -> appThemeNight()
@@ -14730,6 +14730,15 @@ internal fun isDarkGlass(): Boolean {
      * they say what the *device* wants, not what this app draws, and that mismatch is
      * what painted a black bar over Pinduoduo's white pages.
      */
+    /** True when the current window asks for dark status/navigation icons, i.e. the app itself is drawing a light surface. */
+    private fun appDeclaredLightSurface(): Boolean {
+        val controller = context.findActivity()?.window?.insetsController ?: return false
+        val appearance = controller.systemBarsAppearance
+        val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+            android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        return appearance and mask != 0
+    }
+
     private fun appThemeNight(): Boolean =
         resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
             Configuration.UI_MODE_NIGHT_YES
