@@ -26,6 +26,7 @@ import io.github.offlineglass.hook.adapters.TargetAdapter
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 import java.util.WeakHashMap
+import kotlin.math.roundToInt
 
 /** The detail footer draws native controls above two material-only panels. */
 internal object WeiboDetailGlass {
