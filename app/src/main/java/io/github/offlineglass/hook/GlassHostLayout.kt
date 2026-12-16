@@ -7766,26 +7766,39 @@ internal fun syncOpticalVisibilityCompanions() {
         val desiredBottom = baseBottom + bottomBarMarginIncrease(content)
         val panelWidth = appNavigationState?.hostPanelWidth(baseWidth) ?: baseWidth
         val desiredWidth = fitBottomBarWidth(content, panelWidth, layoutSlots, sizingLayout)
-        android.util.Log.i("LiquidTabBarGeo", "pkg=" + context.packageName + " host=" + desiredWidth +
+        // A narrower window (parallel-window divider drag) must scale the whole
+        // bar like an image, not just clip its width: otherwise slots keep
+        // their own pixel pitch while the capsule narrows, so icons fall out of
+        // proportion and the capsule looks edge-tight. Keep the natural layout
+        // size and scale the whole host down around its bottom centre so width,
+        // height, icons and gaps stay proportional.
+        val naturalWidth = if (sizingLayout != null && sizingLayout.actionIndex >= 0 && sizingLayout.actionSize > 0f) {
+            unifiedCompoundWidthPx(density, config, sizingLayout.navigationIndices.size, sizingLayout.actionSize)
+        } else {
+            val referenceSlots = targetAdapter?.hostWidthSlotCount(layoutSlots, config) ?: layoutSlots
+            (8f * density + unifiedBarPitchPx(density, config) * referenceSlots).toInt()
+        }
+        val scaled = naturalWidth > desiredWidth && desiredWidth > 0
+        val finalWidth = if (scaled) naturalWidth else desiredWidth
+        val scale = if (scaled) desiredWidth.toFloat() / naturalWidth else 1f
+        if (scaleX != scale || scaleY != scale) {
+            scaleX = scale
+            scaleY = scale
+            pivotX = finalWidth / 2f
+            pivotY = desiredHeight.toFloat()
+        }
+        android.util.Log.i("LiquidTabBarGeo", "pkg=" + context.packageName + " host=" + finalWidth +
             "x" + desiredHeight + " slots=" + layoutSlots + " density=" + density +
             " contentW=" + content.width + " main=" + (sizingLayout?.mainWidth ?: -1f) +
-            " action=" + (sizingLayout?.actionSize ?: -1f) + " source=" + (if (targetAdapter?.barLayout(config, width, glassHostHeightPx(density, config), density, slotCount) != null) "compound" else "plain"))
-        if (params.width != desiredWidth || params.height != desiredHeight ||
-
+            " action=" + (sizingLayout?.actionSize ?: -1f) + " scale=" + scale)
+        if (params.width != finalWidth || params.height != desiredHeight ||
             params.bottomMargin != desiredBottom
-
         ) {
-
-            params.width = desiredWidth
-
+            params.width = finalWidth
             params.height = desiredHeight
-
             params.bottomMargin = desiredBottom
-
             layoutParams = params
-
             requestLayout()
-
         }
 
     }
