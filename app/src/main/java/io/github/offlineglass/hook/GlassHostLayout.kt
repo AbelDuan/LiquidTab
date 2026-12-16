@@ -7766,6 +7766,10 @@ internal fun syncOpticalVisibilityCompanions() {
         val desiredBottom = baseBottom + bottomBarMarginIncrease(content)
         val panelWidth = appNavigationState?.hostPanelWidth(baseWidth) ?: baseWidth
         val desiredWidth = fitBottomBarWidth(content, panelWidth, layoutSlots, sizingLayout)
+        android.util.Log.i("LiquidTabBarGeo", "pkg=" + context.packageName + " host=" + desiredWidth +
+            "x" + desiredHeight + " slots=" + layoutSlots + " density=" + density +
+            " contentW=" + content.width + " main=" + (sizingLayout?.mainWidth ?: -1f) +
+            " action=" + (sizingLayout?.actionSize ?: -1f) + " source=" + (if (targetAdapter?.barLayout(config, width, glassHostHeightPx(density, config), density, slotCount) != null) "compound" else "plain"))
         if (params.width != desiredWidth || params.height != desiredHeight ||
 
             params.bottomMargin != desiredBottom
