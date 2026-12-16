@@ -233,9 +233,17 @@ internal object WeiboDetailGlass {
             // The three actions carry icon + count, so give the capsule 8dp more
             // breathing room on each side than the icon-only slot reference.
             val sideInset = (8f * density).roundToInt()
-            val pillWidth = (8f * density + pitch * 3f).roundToInt().coerceAtLeast(barHeight) +
-                sideInset * 2
             val gap = (12f * density).toInt()
+            // The capsule follows the pane edge: never wider than the pane
+            // leaves after the home bar's side margins. Its cells are divided
+            // inside that width, so buttons sit in the container instead of
+            // keeping a fixed pitch of their own.
+            val sideGap = io.github.offlineglass.hook.globalGlassBottomGapPx(root)
+            val naturalPill = (8f * density + pitch * 3f).roundToInt().coerceAtLeast(barHeight) +
+                sideInset * 2
+            val available = (bounds(active.page).width() - sideGap * 2 - barHeight - gap)
+                .coerceAtLeast(barHeight)
+            val pillWidth = minOf(naturalPill, available)
             val page = bounds(active.page)
             val footer = active.footer
             val row = active.actionRow as? ViewGroup ?: return
@@ -256,10 +264,11 @@ internal object WeiboDetailGlass {
                 row.layout(row.left, row.top, row.left + pillWidth, row.top + barHeight)
             }
             // The app lays the three actions out at their old, wider sizes and
-            // lets the last one fall outside the pill; re-slot them at the
-            // shared pitch so every action stays inside the capsule.
-            val slot = pitch.roundToInt()
-            val sidePad = ((pillWidth - slot * row.childCount) / 2).coerceAtLeast(0)
+            // lets the last one fall outside the pill; divide the capsule's
+            // inner width between them so they stay inside its edges.
+            val count = row.childCount.coerceAtLeast(1)
+            val sidePad = minOf(sideInset, pillWidth / 4)
+            val slot = ((pillWidth - sidePad * 2) / count).coerceAtLeast(1)
             for (i in 0 until row.childCount) {
                 val child = row.getChildAt(i)
                 if (child.width == slot && child.height == barHeight &&
