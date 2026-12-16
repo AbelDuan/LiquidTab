@@ -386,8 +386,10 @@ internal object WeiboDetailGlass {
         }
 
         private fun bounds(view: View): Rect {
-            root.getLocationInWindow(origin)
-            view.getLocationInWindow(location)
+            // Screen coordinates: inside a parallel window getLocationInWindow
+            // can disagree between the activity root and nested footer views.
+            root.getLocationOnScreen(origin)
+            view.getLocationOnScreen(location)
             val x = location[0] - origin[0]
             val y = location[1] - origin[1]
             return Rect(x, y, x + view.width, y + view.height)
