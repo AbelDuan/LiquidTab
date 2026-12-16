@@ -762,6 +762,9 @@ object GlassInstaller {
                 }
             }
             hostContainer.addView(createdHost, hostParams)
+            android.util.Log.i("LiquidTabBarGeo", "install pkg=" + spec.packageName + " host=" +
+                hostParams.width + "x" + hostParams.height + " slots=" + visibleSlots +
+                " density=" + density + " contentW=" + content.width)
             activeHosts[activity] = WeakReference(createdHost)
             if (spec.key == "mi_theme") {
                 // The install-time hide already ran; force the projection to
