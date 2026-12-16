@@ -63,7 +63,7 @@ data class GlassConfig(
     /** Corner radius as a percentage of the current bar/indicator height. */
     val cornerRadiusPercent: Float = 50f,
     val cornerSmoothing: Float = -1f,
-    val barHeight: Float = 56f,
+    val barHeight: Float = 50f,
     val glasmioBarHeight: Float = DEFAULT_GLASMIO_BAR_HEIGHT,
     val glasmioTransparency: Float = DEFAULT_GLASMIO_TRANSPARENCY,
     val lightAlpha: Float = 0.80f,
@@ -491,7 +491,7 @@ data class GlassConfig(
                 homeGlassRefractionPercent = bundle.getFloat(ConfigContract.KEY_HOME_GLASS_REFRACTION_PERCENT, bundle.getFloat(ConfigContract.KEY_HOME_FOLDER_REFRACTION_PERCENT, 100f)),
                 cornerRadiusPercent = bundle.getFloat(ConfigContract.KEY_CORNER_RADIUS_PERCENT, 50f),
                 cornerSmoothing = bundle.getFloat(ConfigContract.KEY_CORNER_SMOOTHING, -1f),
-                barHeight = bundle.getFloat(ConfigContract.KEY_BAR_HEIGHT, 56f),
+                barHeight = bundle.getFloat(ConfigContract.KEY_BAR_HEIGHT, 50f),
                 glasmioBarHeight = bundle.getFloat(ConfigContract.KEY_GLASMIO_BAR_HEIGHT, DEFAULT_GLASMIO_BAR_HEIGHT),
                 glasmioTransparency = bundle.getFloat(ConfigContract.KEY_GLASMIO_TRANSPARENCY, DEFAULT_GLASMIO_TRANSPARENCY),
                 lightAlpha = bundle.getFloat(ConfigContract.KEY_LIGHT_ALPHA, 0.40f),

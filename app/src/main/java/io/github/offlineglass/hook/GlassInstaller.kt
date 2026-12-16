@@ -82,6 +82,19 @@ internal fun fullBottomBarAdjustedWidthPx(
     return baseline - (animated / 2) * 2
 }
 
+/**
+ * 统一槽距：以小红书的 5 槽胶囊为基准（5 * tabWidth 宽，内含 8dp 内边距）。
+ * 所有应用的底栏都按这一槽距排布，因此各应用的功能图标间距一致。
+ */
+internal fun unifiedBarPitchPx(density: Float, config: GlassConfig): Float =
+    (5f * config.tabWidth * density - 8f * density) / 5f
+
+/** 带独立动作键的底栏：主胶囊（n 个槽）+ 12dp 间隙 + 动作键。 */
+internal fun unifiedCompoundWidthPx(
+    density: Float, config: GlassConfig, navigationCount: Int, actionSize: Float,
+): Int = (8f * density + unifiedBarPitchPx(density, config) * navigationCount +
+    12f * density + actionSize).toInt()
+
 internal fun glassHostWidthPx(view: View, slots: Int, config: GlassConfig, density: Float): Int {
     val widthSlots = TargetAdapterRegistry.forPackage(view.context.packageName)
         ?.hostWidthSlotCount(slots, config) ?: slots
@@ -100,7 +113,22 @@ internal fun glassHostWidthPx(view: View, slots: Int, config: GlassConfig, densi
     val symmetricAvailableWidth = (screenWidth - sideGap * 2)
         .coerceAtLeast((128f * density).toInt())
     val availableWidth = min(legacyAvailableWidth, symmetricAvailableWidth)
-    return min(availableWidth, (widthSlots * config.tabWidth * density).toInt())
+    val genericWidth = min(availableWidth, (widthSlots * config.tabWidth * density).toInt())
+    // A detached action key costs a slot's worth of right-hand space. Keep the
+    // navigation pitch equal to the shared reference instead of assuming the
+    // action occupies exactly one tabWidth.
+    val adapter = TargetAdapterRegistry.forPackage(view.context.packageName)
+    if (adapter != null) {
+        val heightPx = glassHostHeightPx(density, config, view.context.packageName, slots)
+        val compound = adapter.barLayout(config, genericWidth, heightPx, density, slots)
+        if (compound != null && compound.actionIndex >= 0 && compound.actionSize > 0f) {
+            val natural = unifiedCompoundWidthPx(
+                density, config, compound.navigationIndices.size, compound.actionSize
+            )
+            return min(availableWidth, natural)
+        }
+    }
+    return genericWidth
 }
 
 internal fun glassHostHeightPx(density: Float, config: GlassConfig, packageName: String = "", slots: Int = 5): Int {
@@ -158,9 +186,19 @@ internal fun symmetricGlassHostWidthPx(
     slots: Int,
     compound: AdapterBarLayout? = null,
 ): Int {
-    if (compound != null && compound.actionIndex >= 0 && compound.actionSize > 0f &&
-        compound.navigationIndices.size in 3..4) {
-        return glassHostWidthPx(view, 5, config, density)
+    // The window's own width is authoritative: in a parallel window the
+    // activity is one pane, so display metrics must not widen the bar back to
+    // the whole display. Fall back only while the view has not been laid out.
+    val screenWidth = view.width.takeIf { it > 0 }
+        ?: view.rootView.width.takeIf { it > 0 }
+        ?: view.resources.displayMetrics.widthPixels
+    val fullWidth = (screenWidth - 2 * symmetricGlassSideMarginPx(view, density))
+        .coerceAtLeast((128f * density).toInt())
+    if (compound != null && compound.actionIndex >= 0 && compound.actionSize > 0f) {
+        return min(
+            fullWidth,
+            unifiedCompoundWidthPx(density, config, compound.navigationIndices.size, compound.actionSize),
+        )
     }
     val adapter = TargetAdapterRegistry.forPackage(view.context.packageName)
     val referenceSlots = adapter?.hostWidthSlotCount(slots, config) ?: slots
@@ -170,21 +208,13 @@ internal fun symmetricGlassHostWidthPx(
         // generic compact-width calculation can overwrite it.
         return glassHostWidthPx(view, referenceSlots, config, density)
     }
-    // The window's own width is authoritative: in a parallel window the
-    // activity is one pane, so display metrics must not widen the bar back to
-    // the whole display. Fall back only while the view has not been laid out.
-    val screenWidth = view.width.takeIf { it > 0 }
-        ?: view.rootView.width.takeIf { it > 0 }
-        ?: view.resources.displayMetrics.widthPixels
-    val fullWidth = (screenWidth - 2 * symmetricGlassSideMarginPx(view, density))
-        .coerceAtLeast((4 * config.tabWidth * density).toInt())
-    fun tabRowWidth(count: Int): Int {
-        if (count >= 4) return fullWidth
-        val slotWidth = (fullWidth - 8f * density) / 4f
-        return (8f * density + slotWidth * count)
-            .toInt()
-            .coerceAtLeast((count * config.tabWidth * density).toInt())
-    }
+    // Shared slot pitch (the 5-tab capsule reference); the bar narrows with
+    // fewer tabs instead of stretching its slots across the whole screen.
+    val pitch = unifiedBarPitchPx(density, config)
+    fun tabRowWidth(count: Int): Int = min(
+        fullWidth,
+        (8f * density + pitch * count).toInt(),
+    )
     return adapter?.compactHostWidth(config, density, glassHostHeightPx(density, config), ::tabRowWidth)
         ?: tabRowWidth(slots)
 }

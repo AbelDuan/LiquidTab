@@ -339,7 +339,7 @@ object LocalSettings {
                     p.getFloat(GLOBAL + ConfigContract.KEY_BLUR_RADIUS, 0f))
                 .putFloat(GLOBAL + ConfigContract.KEY_CORNER_RADIUS_PERCENT, 50f)
                 .putFloat(GLOBAL + ConfigContract.KEY_CORNER_SMOOTHING, -1f)
-                .putFloat(GLOBAL + ConfigContract.KEY_BAR_HEIGHT, 56f)
+                .putFloat(GLOBAL + ConfigContract.KEY_BAR_HEIGHT, 50f)
             changed = true
         }
         if (!p.getBoolean("manager_defaults_20261002", false)) {
