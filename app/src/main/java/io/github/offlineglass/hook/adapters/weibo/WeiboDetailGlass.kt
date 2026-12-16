@@ -230,7 +230,11 @@ internal object WeiboDetailGlass {
             val density = activity.resources.displayMetrics.density
             val barHeight = glassHostHeightPx(density, cfg, activity.packageName, 3)
             val pitch = unifiedBarPitchPx(density, cfg)
-            val pillWidth = (8f * density + pitch * 3f).toInt().coerceAtLeast(barHeight)
+            // The three actions carry icon + count, so give the capsule 8dp more
+            // breathing room on each side than the icon-only slot reference.
+            val sideInset = (8f * density).roundToInt()
+            val pillWidth = (8f * density + pitch * 3f).roundToInt().coerceAtLeast(barHeight) +
+                sideInset * 2
             val gap = (12f * density).toInt()
             val page = bounds(active.page)
             val footer = active.footer
