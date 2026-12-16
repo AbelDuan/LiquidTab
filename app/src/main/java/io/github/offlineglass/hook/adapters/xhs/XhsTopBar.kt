@@ -263,7 +263,7 @@ internal object XhsTopBar {
 
             root.viewTreeObserver.addOnPreDrawListener(this)
             root.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
-            overlay.addView(controls, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)))
+            overlay.addView(controls, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (io.github.offlineglass.hook.topbar.TopBarGeometry.HEIGHT_DP * d).roundToInt()))
         }
         fun click(view: View?) {
             if (view?.isAttachedToWindow == true && view.isEnabled) view.performClick()

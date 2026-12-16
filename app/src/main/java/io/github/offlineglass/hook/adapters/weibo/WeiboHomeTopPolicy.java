@@ -17,7 +17,7 @@ public final class WeiboHomeTopPolicy {
         return layout(width, density, statusInset, contentTop, 144 * density);
     }
     public static Layout layout(float width, float density, float statusInset, float contentTop, float preferredTabs) {
-        float size = 40 * density, margin = 12 * density, gap = 8 * density;
+        float size = 40 * density, margin = 12 * density, gap = 7 * density;
         float available = width - 2 * margin - 48 * density - 2 * size - 3 * gap;
         float tabs = Math.max(1, Math.min(preferredTabs, available));
         float groupWidth = 48 * density + tabs + 2 * size + 3 * gap;

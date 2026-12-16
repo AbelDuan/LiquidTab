@@ -189,7 +189,7 @@ internal class QuoraTopBar(private val backdrop: QuoraPageBackdrop) {
         host.getLocationInWindow(bottomPosition)
         val left = bottomPosition[0] - origin[0] + host.bottomBarReferenceLeftOffset
         val right = parent.width - (left + host.bottomBarReferenceWidth)
-        val size = (44*d).toInt()
+        val size = (io.github.offlineglass.hook.topbar.TopBarGeometry.BUTTON_DP*d).toInt()
         val y = sourcePosition[1]-origin[1]+(b.bar.height-size)/2
         safetyBottom=sourcePosition[1]+(b.bar.height-size)/2+size+(12*d).toInt()
         val nativeRow=(nativeTabs as? ViewGroup)?.let(QuoraAdapter::row)
@@ -197,7 +197,7 @@ internal class QuoraTopBar(private val backdrop: QuoraPageBackdrop) {
         // Verified QTabBar order: FEED, FOLLOWING, ANSWER, SPACES, NOTIFS.
         // The final two native pages expose search only, never the ask action.
         addVisible = b.add.visibility == View.VISIBLE && nativeRow?.childCount==5 && selected in 0..2
-        val searchX = parent.width-right-size-(if(addVisible) size+(10*d).toInt() else 0)
+        val searchX = parent.width-right-size-(if(addVisible) size+(io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP*d).toInt() else 0)
         place(buttons[1], searchX, y, size, size)
         place(buttons[2], parent.width-right-size, y, size, size)
         // Do not rewrite visibility here: the scene animator owns both the
@@ -205,7 +205,7 @@ internal class QuoraTopBar(private val backdrop: QuoraPageBackdrop) {
         ink.textSize = 19*host.resources.displayMetrics.scaledDensity
         val text = b.title.text?.toString().orEmpty()
         val width = ((28+36)*d+ink.measureText(text)).toInt().coerceAtLeast(size)
-            .coerceAtMost((searchX-left-12*d).toInt().coerceAtLeast(size))
+            .coerceAtMost((searchX-left-io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP*d).toInt().coerceAtLeast(size))
         if (text != title || width != desiredWidth) {
             previousTitle = title; title = text; desiredWidth = width
             animator?.cancel()

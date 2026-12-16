@@ -114,7 +114,7 @@ internal class XhsTopBarRow(
     private fun layoutControls() {
         if (width <= 0 || height <= 0) return
         val density = resources.displayMetrics.density
-        val gap = (7f * density).roundToInt()
+        val gap = (io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP * density).roundToInt()
         val button = minOf(height, (width - 2 * gap - 1).coerceAtLeast(0) / 2)
         val showSearch = controls[3].visibility == VISIBLE
         val trailingWidth = if (showSearch) button + gap else 0

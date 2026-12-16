@@ -300,9 +300,9 @@ internal object TikTokTopBar {
             // TikTok's native 58dp row must not enlarge or lower our glass panels.
             // Keep its native top anchor and input targets, with adapter-owned geometry.
             val titleHeight = (44*d).roundToInt()
-            val h = (titleHeight * .9f).roundToInt().coerceIn((32*d).roundToInt(), (48*d).roundToInt())
-            val size = (h * .92f).roundToInt()
-            val gap = (12*d).roundToInt()
+            val h = (io.github.offlineglass.hook.topbar.TopBarGeometry.HEIGHT_DP * d).roundToInt()
+            val size = (io.github.offlineglass.hook.topbar.TopBarGeometry.BUTTON_DP * d).roundToInt()
+            val gap = (io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP * d).roundToInt()
             val canvasWidth = content.width.takeIf { it > 0 } ?: row.resources.displayMetrics.widthPixels
             englishSlotWidths = measureChannelSlots(shown, d, row.resources.displayMetrics.scaledDensity, compactEnglishTabs)
             val desiredWidth = if (englishSlotWidths.isEmpty()) (visibleCount+1)*42*d

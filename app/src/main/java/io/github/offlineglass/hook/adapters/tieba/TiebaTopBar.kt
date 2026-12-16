@@ -143,8 +143,8 @@ internal object TiebaTopBar {
         private val root = owner.rootView as FrameLayout
         private val context = owner.context
         private val density = resourcesDensity()
-        private val height = (40f * density).roundToInt()
-        private val gap = (12f * density).roundToInt()
+        private val height = (io.github.offlineglass.hook.topbar.TopBarGeometry.HEIGHT_DP * density).roundToInt()
+        private val gap = (io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP * density).roundToInt()
         private val originalAlpha = (listOf(left, tabBar, rightSlot) + decorations).associateWith { it.alpha }
         private val position = IntArray(2)
         private val rootPosition = IntArray(2)

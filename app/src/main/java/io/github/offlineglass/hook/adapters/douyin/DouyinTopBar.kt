@@ -272,9 +272,9 @@ internal object DouyinTopBar {
             overlay.alpha = parentAlpha.coerceIn(0f, 1f)
             content.getLocationOnScreen(contentPos); row.getLocationOnScreen(rowPos)
             val d = row.resources.displayMetrics.density
-            val h = (row.height * .9f).roundToInt().coerceIn((32*d).roundToInt(), (48*d).roundToInt())
-            val size = (h * .92f).roundToInt()
-            val gap = (12*d).roundToInt()
+            val h = (io.github.offlineglass.hook.topbar.TopBarGeometry.HEIGHT_DP * d).roundToInt()
+            val size = (io.github.offlineglass.hook.topbar.TopBarGeometry.BUTTON_DP * d).roundToInt()
+            val gap = (io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP * d).roundToInt()
             if (visual.moving()) visual = motion.frame(now)
             channelSizing = channelMeasure.update(channelTitles,
                 d, 14f * row.resources.displayMetrics.scaledDensity)
