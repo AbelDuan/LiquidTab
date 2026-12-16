@@ -3,10 +3,10 @@ package io.github.offlineglass.hook.adapters.weibo
 import android.app.Activity
 import android.app.Instrumentation
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -20,8 +20,8 @@ import io.github.offlineglass.hook.GlassInstaller
 import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.glassHostHeightPx
 import io.github.offlineglass.hook.glassHostBottomMarginPx
-import io.github.offlineglass.hook.bottomBarMarginIncreasePx
 import io.github.offlineglass.hook.unifiedBarPitchPx
+import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
@@ -30,7 +30,12 @@ import io.github.offlineglass.hook.compat.XposedBridge
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
-/** The detail footer draws native controls above two material-only panels. */
+/**
+ * The detail footer is redrawn here as a module-owned bar: a three-slot glass
+ * capsule carrying the native action glyphs plus a 48dp round assistant button.
+ * The native controls stay attached (and clickable through performClick) but
+ * draw nothing themselves.
+ */
 internal object WeiboDetailGlass {
     private val sessions = WeakHashMap<Activity, Session>()
     private var installed = false
@@ -82,6 +87,30 @@ internal object WeiboDetailGlass {
         (0 until childCount).map(::getChildAt)
             .singleOrNull { WeiboHomeTopBinding.name(it) == name } as? ViewGroup
 
+    /** The largest drawable-bearing ImageView inside a native compound control. */
+    private fun primaryIcon(view: View): ImageView? {
+        val root = view as? ViewGroup ?: return (view as? ImageView)?.takeIf { it.drawable != null }
+        var best: ImageView? = null
+        var bestArea = 0
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (current is ImageView && current.drawable != null) {
+                val drawable = current.drawable
+                val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: current.width
+                val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: current.height
+                val area = width * height
+                if (area > bestArea) {
+                    bestArea = area
+                    best = current
+                }
+            }
+            if (current is ViewGroup) for (i in 0 until current.childCount) queue.add(current.getChildAt(i))
+        }
+        return best
+    }
+
     private data class Binding(
         val container: ViewGroup,
         val page: RelativeLayout,
@@ -90,7 +119,10 @@ internal object WeiboDetailGlass {
         val footer: ViewGroup,
         val assistant: View,
         val actionRow: View,
+        val actions: List<View>,
         val controls: List<View>,
+        val assistantIcon: ImageView?,
+        val actionIcons: List<ImageView?>,
         val chrome: List<View>,
     ) {
         fun isCurrent(root: ViewGroup): Boolean =
@@ -135,7 +167,20 @@ internal object WeiboDetailGlass {
             WeiboHomeTopBinding.name(view) in bottomMaskNames && view.width == footer.width &&
                 controls.none { view in chain(it) }
         }
-        return Binding(container, page, viewport, pager, footer, left, row, controls, chrome.distinct())
+        return Binding(
+            container = container,
+            page = page,
+            viewport = viewport,
+            pager = pager,
+            footer = footer,
+            assistant = assistant,
+            actionRow = row,
+            actions = actions,
+            controls = controls,
+            assistantIcon = primaryIcon(assistant),
+            actionIcons = actions.map(::primaryIcon),
+            chrome = chrome.distinct(),
+        )
     }
 
     private val bottomMaskNames = setOf("ai_comment_gradient_view", "bottom_mask", "bottomMaskView")
@@ -146,8 +191,6 @@ internal object WeiboDetailGlass {
             clipToPadding = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
-
-        override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
     }
 
     private data class Chrome(val background: Drawable?, val foreground: Drawable?) {
@@ -166,29 +209,149 @@ internal object WeiboDetailGlass {
         }
     }
 
-    private data class EdgeLayout(val bottomInset: Int, val nativeFooterMargin: Int, val height: Int)
+    /**
+     * Common backdrop, lifecycle and drawing support for both module-owned hosts.
+     * Nothing here projects native rows: every glyph is drawn from the native
+     * ImageView's current Drawable, so selection changes remain native-driven.
+     */
+    private abstract class HostState(protected val binding: Binding) : AppNavigationState {
+        private var seenIcons = emptyList<Drawable?>()
+        private val savedBounds = Rect()
+
+        override val allowsSoftwareBackdropCapture = false
+        override fun allowsOpticalSurfacePipeline() = false
+        override fun resolveBackdropScene(host: View): View = binding.viewport
+        override fun backdropSceneBaseColor(scene: View, fallback: Int): Int =
+            (binding.page.background as? ColorDrawable)?.color ?: fallback
+        override fun allowsHostTouch() = true
+        override fun retainNavigationWithoutNativeSource(selectedIndex: Int) = true
+        override fun pauseBackdropWork(host: View) = !host.isShown || !host.hasWindowFocus()
+
+        protected fun invalidateIfIconsChanged(host: View, sources: List<ImageView?>) {
+            val current = sources.map { it?.drawable }
+            var changed = current.size != seenIcons.size
+            if (!changed) {
+                for (index in current.indices) {
+                    if (current[index] !== seenIcons[index]) {
+                        changed = true
+                        break
+                    }
+                }
+            }
+            if (!changed) return
+            seenIcons = current
+            host.invalidate()
+        }
+
+        protected fun drawGlyph(canvas: Canvas, source: ImageView?, centerX: Float, centerY: Float, box: Float) {
+            val view = source ?: return
+            val drawable = view.drawable ?: return
+            val intrinsicWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: view.width
+            val intrinsicHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: view.height
+            if (intrinsicWidth <= 0 || intrinsicHeight <= 0 || box <= 0f) return
+            val scale = minOf(box / intrinsicWidth, box / intrinsicHeight)
+            val width = (intrinsicWidth * scale).roundToInt().coerceAtLeast(1)
+            val height = (intrinsicHeight * scale).roundToInt().coerceAtLeast(1)
+            savedBounds.set(drawable.bounds)
+            drawable.setBounds(
+                (centerX - width / 2f).roundToInt(),
+                (centerY - height / 2f).roundToInt(),
+                (centerX - width / 2f).roundToInt() + width,
+                (centerY - height / 2f).roundToInt() + height,
+            )
+            drawable.draw(canvas)
+            drawable.setBounds(savedBounds)
+        }
+    }
+
+    private class ActionState(binding: Binding) : HostState(binding) {
+        override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
+            if (frame.slotCount != 3) return
+            val box = minOf(24f * frame.density * frame.iconScale * frame.extraScale, frame.height * 0.56f)
+            for (index in 0 until 3) {
+                drawGlyph(
+                    canvas,
+                    binding.actionIcons.getOrNull(index),
+                    frame.channelCenter(index),
+                    frame.height / 2f,
+                    box,
+                )
+            }
+        }
+
+        override fun onHostFrame(host: View) = invalidateIfIconsChanged(host, binding.actionIcons)
+
+        override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
+            if (slotCount != 3) return false
+            val action = binding.actions.getOrNull(index) ?: return false
+            if (!action.isAttachedToWindow) return false
+            val handled = action.performClick()
+            if (!handled) android.util.Log.w("LiquidTabWbDetail", "action $index performClick returned false")
+            host.invalidate()
+            return handled
+        }
+    }
+
+    private class AssistantState(binding: Binding) : HostState(binding) {
+        override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
+            val box = minOf(26f * frame.density * frame.iconScale * frame.extraScale, frame.height * 0.6f)
+            drawGlyph(canvas, binding.assistantIcon, frame.width / 2f, frame.height / 2f, box)
+        }
+
+        override fun onHostFrame(host: View) = invalidateIfIconsChanged(host, listOf(binding.assistantIcon))
+
+        override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
+            val assistant = binding.assistant
+            if (!assistant.isAttachedToWindow) return false
+            val handled = assistant.performClick()
+            if (!handled) android.util.Log.w("LiquidTabWbDetail", "assistant performClick returned false")
+            host.invalidate()
+            return handled
+        }
+    }
+
+    /** Module-owned bar: owns navigation drawing and tap routing for its host. */
+    private class HostAdapter(
+        private val binding: Binding,
+        private val assistant: Boolean,
+    ) : TargetAdapter {
+        override val key = "weibo-detail-actions"
+        override val ownsNavigationDrawing = true
+        override val ownsNavigationTap = true
+        override val ownsHostLayout = true
+        override val managesHostSiblingOrder = true
+        override val skipNavigationSnapshot = true
+        override val hasPerFrameScene = true
+        override val disablePlatformForceDark = true
+        override val contentAncestorMaxDepth = 0
+        override fun glassSurfaceFillBlendMode(dark: Boolean) = weiboGlassFillBlendMode(dark)
+        override fun normalizeConfig(config: GlassConfig) =
+            config.copy(cornerRadiusPercent = 50f, solidBarEnabled = false, detachedPublish = false)
+        override fun createNavigationState(context: Context): AppNavigationState =
+            if (assistant) AssistantState(binding) else ActionState(binding)
+    }
 
     private class Session(val activity: Activity, val root: FrameLayout) {
         private val layer = Layer(activity)
         private var binding: Binding? = null
         private val chrome = mutableMapOf<View, Chrome>()
         private val listPadding = mutableMapOf<ViewGroup, ListPadding>()
+        private val hiddenVisibility = mutableMapOf<View, Int>()
         private var pagerChildren = emptyList<View>()
         private var missingListRetry = 0
-        private var edgeLayout: EdgeLayout? = null
         private var config: GlassConfig? = null
-        private var naturalRowWidth = 0
         private var closed = false
         private var logKey: String? = null
+        private var barTop = 0
         private val origin = IntArray(2)
         private val location = IntArray(2)
         private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { update() }
         private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
             if (!closed) {
                 val active = binding
-                if (active != null && layer.parent === active.page &&
-                    root.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) != true) {
-                    applyUnifiedBarGeometry(active)
+                if (active != null && layer.parent === active.page) {
+                    if (active.footer.isShown) ensureNativeHidden(active)
+                    applyGeometry(active)
                 }
             }
             true
@@ -209,98 +372,56 @@ internal object WeiboDetailGlass {
                 attach(found, config)
                 found
             }
-            val visible = active.footer.isShown && active.controls.all { it.isShown }
+            val imeVisible = root.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+            val visible = active.footer.isShown && !imeVisible
             layer.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-            if (visible) active.chrome.forEach(::stripChrome)
-
-            applyUnifiedBarGeometry(active)
-            updateNavigationInset(active)
-            updateListPadding(active, if (visible) root.height - bounds(active.footer).top else 0)
+            if (visible) {
+                active.chrome.forEach(::stripChrome)
+                ensureNativeHidden(active)
+            }
+            applyGeometry(active)
+            updateListPadding(active, if (visible) root.height - barTop else 0)
         }
 
-        /**
-         * Shared bottom-bar geometry for the detail footer: the capsule and
-         * assistant circle are sized from the shared 48dp height / 74.4dp slot
-         * pitch and anchored at the home bar's screen-bottom margin. The
-         * footer's native actions keep their own (wider) layout but are scaled
-         * uniformly so their visual width matches the capsule exactly; thus the
-         * container always spans the content, in any window ratio.
-         */
-        private fun applyUnifiedBarGeometry(active: Binding) {
+        private fun density(): Float = activity.resources.displayMetrics.density
+
+        private fun applyGeometry(active: Binding) {
             val cfg = config ?: return
-            val density = activity.resources.displayMetrics.density
+            val density = density()
             val barHeight = glassHostHeightPx(density, cfg, activity.packageName, 3)
             val pitch = unifiedBarPitchPx(density, cfg)
-            val sideInset = (8f * density).roundToInt()
-            val gap = (12f * density).toInt()
-            val page = bounds(active.page)
-            val footer = active.footer
-            val row = active.actionRow as? ViewGroup ?: return
-            val assistant = active.assistant
-            if (footer.translationX != 0f || footer.translationY != 0f) {
-                footer.translationX = 0f
-                footer.translationY = 0f
-            }
-            val sideGap = io.github.offlineglass.hook.globalGlassBottomGapPx(root)
-            val naturalPill = (8f * density + pitch * 3f).roundToInt().coerceAtLeast(barHeight) +
-                sideInset * 2
-            val available = (page.width() - sideGap * 2 - barHeight - gap)
-                .coerceAtLeast(barHeight)
-            val pillWidth = minOf(naturalPill, available)
+            val sideInset = (4f * density).roundToInt()
+            val naturalWidth = (pitch * 3f).roundToInt() + sideInset * 2
+            val roundSize = (48f * density).roundToInt()
+            val gap = (12f * density).roundToInt()
+            val side = (8f * density).roundToInt()
+            val width = layer.width.takeIf { it > 0 } ?: active.page.width
+            val availableBar = width - side * 2 - gap - roundSize
+            val barWidth = if (availableBar >= barHeight) minOf(naturalWidth, availableBar) else naturalWidth
+            val total = roundSize + gap + barWidth
+            val left = ((width - total) / 2).coerceAtLeast(side)
+            val margin = glassHostBottomMarginPx(root, cfg)
+            val mainTopRoot = root.height - margin - barHeight
+            val roundTopRoot = mainTopRoot + (barHeight - roundSize) / 2
+            val layerRect = bounds(layer)
+            val mainTop = mainTopRoot - layerRect.top
+            val roundTop = roundTopRoot - layerRect.top
+            place(layer.getChildAt(0), left, roundTop, roundSize, roundSize)
+            place(layer.getChildAt(1), left + roundSize + gap, mainTop, barWidth, barHeight)
+            barTop = minOf(mainTopRoot, roundTopRoot)
 
-            // Scale the native action row uniformly to the capsule width. Its
-            // layout box stays at the app's size; only the visual content
-            // shrinks proportionally (icons, counts and gaps together).
-            val naturalRow = if (naturalRowWidth > 0) naturalRowWidth else row.width
-            val rowScale = if (naturalRow > pillWidth) pillWidth.toFloat() / naturalRow else 1f
-            row.scaleX = rowScale
-            row.scaleY = rowScale
-
-            val area = bounds(assistant)
-            val circleScale = barHeight.toFloat() / area.height().coerceAtLeast(1)
-            assistant.scaleX = circleScale
-            assistant.scaleY = circleScale
-
-            val rowRect = bounds(row)
-            val margin = glassHostBottomMarginPx(root, cfg) + bottomBarMarginIncreasePx(root, cfg)
-            val topRoot = root.height - margin - barHeight
-            // Scale happens around the row's own centre, so the visible cells
-            // are where the children's layout positions map to under that
-            // scale, not the whole (padded) row box.
-            val firstCell = bounds(row.getChildAt(0))
-            val lastCell = bounds(row.getChildAt(row.childCount - 1))
-            val rowCx = rowRect.exactCenterX()
-            val cellLeft = rowCx + (firstCell.left - rowCx) * rowScale
-            val cellRight = rowCx + (lastCell.right - rowCx) * rowScale
-            val halfW = (cellRight - cellLeft) / 2f
-            val cellCx = (cellLeft + cellRight) / 2f
-            val circleCx = area.centerX()
-            val circleHalf = barHeight / 2f
-            val left = minOf(circleCx - circleHalf, cellLeft)
-            val right = maxOf(circleCx + circleHalf, cellRight)
-            footer.translationX = (page.left + page.width() / 2f) - (left + right) / 2f
-            footer.translationY = topRoot - (area.centerY() - circleHalf)
-
-            val dx = footer.translationX
-            val dy = footer.translationY
-            // Container and buttons move as one group: the glass hosts take
-            // the native views' untouched layout boxes and the exact same
-            // scale/pivot/translation, so they can never drift apart.
-            placeGroupHost(0, area, circleScale, dx, dy)
-            placeGroupHost(1, rowRect, rowScale, dx, dy)
-            if (logKey != "$barHeight|$topRoot|$pillWidth|${rowScale}|$row") {
-                logKey = "$barHeight|$topRoot|$pillWidth|${rowScale}|$row"
-                android.util.Log.i("LiquidTabWbDetail", "barH=$barHeight topRoot=$topRoot pillW=$pillWidth " +
-                    "rowScale=$rowScale rowW=$naturalRow rowH=${rowRect.height()} " +
-                    "circleX=$circleCx circleY=${area.centerY()} " +
-                    "tx=${footer.translationX} ty=${footer.translationY}")
+            val key = "$barWidth|$barHeight|$roundSize|$left|$mainTop|$roundTop|$margin"
+            if (logKey != key) {
+                logKey = key
+                android.util.Log.i("LiquidTabWbDetail", "selfDrawn bar=${barWidth}x$barHeight round=$roundSize " +
+                    "left=$left mainTop=$mainTop roundTop=$roundTop margin=$margin pitch=$pitch")
             }
         }
 
-        private fun placeHost(index: Int, x: Int, y: Int, width: Int, height: Int) {
-            val host = layer.getChildAt(index) ?: return
+        private fun place(host: View?, x: Int, y: Int, width: Int, height: Int) {
+            if (host == null) return
             val lp = host.layoutParams as? FrameLayout.LayoutParams ?: return
-            if (lp.leftMargin == x && lp.topMargin == y && lp.width == width && lp.height == height) return
+            if (lp.width == width && lp.height == height && lp.leftMargin == x && lp.topMargin == y) return
             lp.width = width
             lp.height = height
             lp.leftMargin = x
@@ -308,56 +429,39 @@ internal object WeiboDetailGlass {
             host.layoutParams = lp
         }
 
-        /** Puts a glass host over [rect] (root coords) and gives it the same
-         *  scale-about-centre + translation as the native view it covers. */
-        private fun placeGroupHost(index: Int, rect: Rect, scale: Float, dx: Float, dy: Float) {
-            val host = layer.getChildAt(index) ?: return
-            val layerRect = bounds(layer)
-            val lp = host.layoutParams as? FrameLayout.LayoutParams ?: return
-            val x = rect.left - layerRect.left
-            val y = rect.top - layerRect.top
-            if (lp.leftMargin != x || lp.topMargin != y || lp.width != rect.width() || lp.height != rect.height()) {
-                lp.leftMargin = x
-                lp.topMargin = y
-                lp.width = rect.width()
-                lp.height = rect.height()
-                host.layoutParams = lp
-            }
-            if (host.scaleX != scale || host.scaleY != scale) {
-                host.scaleX = scale
-                host.scaleY = scale
-            }
-            host.translationX = dx
-            host.translationY = dy
-        }
-
-        private fun place(view: View, x: Int, y: Int, width: Int, height: Int, parent: ViewGroup) {
-            val parentRect = bounds(parent)
-            val wantLeft = x - parentRect.left
-            val wantTop = y - parentRect.top
-            if (view.width == width && view.height == height &&
-                view.left == wantLeft && view.top == wantTop) return
-            view.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
-            )
-            view.layout(wantLeft, wantTop, wantLeft + width, wantTop + height)
-        }
-
         private fun attach(found: Binding, config: GlassConfig) {
             binding = found
             this.config = config
-            naturalRowWidth = found.actionRow.width
-            repeat(2) {
-                layer.addView(GlassHostLayout(activity, config, 1, nativeSelectionReliable = false,
-                    navigationSource = null, sliderEnabled = false, adapterOverride = Panel(found)),
-                    FrameLayout.LayoutParams(1, 1))
+            repeat(2) { index ->
+                val assistant = index == 0
+                val host = GlassHostLayout(
+                    activity,
+                    config,
+                    if (assistant) 1 else 3,
+                    nativeSelectionReliable = false,
+                    navigationSource = null,
+                    sliderEnabled = false,
+                    adapterOverride = HostAdapter(found, assistant),
+                ).apply {
+                    isClickable = true
+                    isFocusable = false
+                    elevation = 0f
+                    contentDescription = if (assistant) "微博AI搜索" else "微博转发、评论、点赞"
+                }
+                layer.addView(host, FrameLayout.LayoutParams(1, 1))
             }
 
             // Draw above the feed and below the native toolbar, without moving its touch targets.
             layer.z = found.footer.z
             found.page.addView(layer, found.page.indexOfChild(found.footer),
                 RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+
+        private fun ensureNativeHidden(active: Binding) {
+            listOf(active.assistant, active.actionRow).forEach { view ->
+                hiddenVisibility.getOrPut(view) { view.visibility }
+                if (view.visibility != View.INVISIBLE) view.visibility = View.INVISIBLE
+            }
         }
 
         private fun stripChrome(view: View) {
@@ -370,45 +474,6 @@ internal object WeiboDetailGlass {
             if (foreground != null) view.foreground = null
         }
 
-        private fun updateNavigationInset(active: Binding) {
-            val insets = root.rootWindowInsets ?: return
-            val bottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
-            val container = active.container.layoutParams as? FrameLayout.LayoutParams ?: return
-            val footer = active.footer.layoutParams as? RelativeLayout.LayoutParams ?: return
-            val previous = edgeLayout
-            if (insets.isVisible(WindowInsets.Type.ime()) || bottom <= 0 || container.bottomMargin != bottom ||
-                footer.getRule(RelativeLayout.ALIGN_PARENT_BOTTOM) == 0 ||
-                (previous != null && previous.bottomInset != bottom)) {
-                restoreEdgeLayout(active)
-                return
-            }
-            if (previous == null && (container.height != ViewGroup.LayoutParams.MATCH_PARENT ||
-                    root.height - root.paddingBottom - active.container.bottom != bottom)) return
-
-            // Weibo reapplies its navigation margin during inset dispatch. Size the window's
-            // content explicitly and keep the native margin available to its inset listener.
-            val height = root.height - root.paddingBottom - active.container.top
-            if (height <= 0) return
-            val nativeFooterMargin = previous?.nativeFooterMargin ?: footer.bottomMargin
-            edgeLayout = EdgeLayout(bottom, nativeFooterMargin, height)
-            if (container.height != height) active.container.layoutParams = container.apply { this.height = height }
-            val footerMargin = nativeFooterMargin + bottom
-            if (footer.bottomMargin != footerMargin) active.footer.layoutParams = footer.apply { bottomMargin = footerMargin }
-        }
-
-        private fun restoreEdgeLayout(active: Binding) {
-            val previous = edgeLayout ?: return
-            edgeLayout = null
-            val container = active.container.layoutParams as? FrameLayout.LayoutParams
-            if (container?.height == previous.height) {
-                active.container.layoutParams = container.apply { height = ViewGroup.LayoutParams.MATCH_PARENT }
-            }
-            val footer = active.footer.layoutParams as? RelativeLayout.LayoutParams
-            if (footer?.bottomMargin == previous.nativeFooterMargin + previous.bottomInset) {
-                active.footer.layoutParams = footer.apply { bottomMargin = previous.nativeFooterMargin }
-            }
-        }
-
         private fun bounds(view: View): Rect {
             // Screen coordinates: inside a parallel window getLocationInWindow
             // can disagree between the activity root and nested footer views.
@@ -417,20 +482,6 @@ internal object WeiboDetailGlass {
             val x = location[0] - origin[0]
             val y = location[1] - origin[1]
             return Rect(x, y, x + view.width, y + view.height)
-        }
-
-        private fun position(index: Int, source: View, circle: Boolean) {
-            val host = layer.getChildAt(index) ?: return
-            val area = bounds(source)
-            val page = bounds(binding?.page ?: return)
-            val height = area.height()
-            val width = if (circle) height else area.width()
-            val x = area.centerX() - page.left - width / 2
-            val y = area.top - page.top
-            val lp = host.layoutParams as FrameLayout.LayoutParams
-            if (lp.width != width || lp.height != height || lp.leftMargin != x || lp.topMargin != y) {
-                host.layoutParams = FrameLayout.LayoutParams(width, height).apply { leftMargin = x; topMargin = y }
-            }
         }
 
         private fun updateListPadding(active: Binding, clearance: Int) {
@@ -458,8 +509,6 @@ internal object WeiboDetailGlass {
         private fun release() {
             val active = binding ?: return
             binding = null
-            active.footer.translationX = 0f
-            active.footer.translationY = 0f
             (layer.parent as? ViewGroup)?.removeView(layer)
             layer.removeAllViews()
             listPadding.forEach { (list, padding) -> padding.apply(list, padding.bottom, padding.clipToPadding) }
@@ -468,7 +517,8 @@ internal object WeiboDetailGlass {
             missingListRetry = 0
             chrome.forEach { (view, saved) -> saved.restore(view) }
             chrome.clear()
-            restoreEdgeLayout(active)
+            hiddenVisibility.forEach { (view, visibility) -> view.visibility = visibility }
+            hiddenVisibility.clear()
             GlassInstaller.setNavigationBarImmersion(activity, false)
         }
 
@@ -479,30 +529,6 @@ internal object WeiboDetailGlass {
                 root.viewTreeObserver.removeOnPreDrawListener(preDrawListener)
             }
             release()
-        }
-    }
-
-    private class Panel(private val binding: Binding) : TargetAdapter {
-        override val key = "weibo-detail-actions"
-        override val ownsHostLayout = true
-        override val managesHostSiblingOrder = true
-        override val disablePlatformForceDark = true
-        override val hasPerFrameScene = true
-        override val contentAncestorMaxDepth = 0
-        override fun glassSurfaceFillBlendMode(dark: Boolean) = weiboGlassFillBlendMode(dark)
-        override fun normalizeConfig(config: GlassConfig) =
-            config.copy(cornerRadiusPercent = 50f, solidBarEnabled = false, detachedPublish = false)
-
-        override fun createNavigationState(context: Context) = object : AppNavigationState {
-            override val allowsSoftwareBackdropCapture = false
-            override fun allowsOpticalSurfacePipeline() = false
-            override fun resolveBackdropScene(host: View): View = binding.viewport
-            override fun backdropSceneBaseColor(scene: View, fallback: Int): Int =
-                (binding.page.background as? ColorDrawable)?.color ?: fallback
-            override fun allowsHostTouch() = false
-            override fun drawsNavigationContent() = false
-            override fun retainNavigationWithoutNativeSource(selectedIndex: Int) = true
-            override fun pauseBackdropWork(host: View) = !host.isShown || !host.hasWindowFocus()
         }
     }
 }
