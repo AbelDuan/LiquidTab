@@ -283,7 +283,7 @@ internal object WeiboDetailGlass {
                 logKey = "$barHeight|$topRoot|$pillWidth|${rowScale}|$row"
                 android.util.Log.i("LiquidTabWbDetail", "barH=$barHeight topRoot=$topRoot pillW=$pillWidth " +
                     "rowScale=$rowScale rowW=$naturalRow rowH=${rowRect.height()} " +
-                    "circleX=${circleCx.roundToInt()} circleY=${area.centerY().roundToInt()} " +
+                    "circleX=$circleCx circleY=${area.centerY()} " +
                     "tx=${footer.translationX} ty=${footer.translationY}")
             }
         }
