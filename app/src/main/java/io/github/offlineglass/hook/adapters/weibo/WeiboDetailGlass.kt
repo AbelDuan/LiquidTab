@@ -264,21 +264,29 @@ internal object WeiboDetailGlass {
             val rowRect = bounds(row)
             val margin = glassHostBottomMarginPx(root, cfg) + bottomBarMarginIncreasePx(root, cfg)
             val topRoot = root.height - margin - barHeight
-            val rowHalfW = rowRect.width() * rowScale / 2f
-            val rowHalfH = rowRect.height() * rowScale / 2f
+            // Scale happens around the row's own centre, so the visible cells
+            // are where the children's layout positions map to under that
+            // scale, not the whole (padded) row box.
+            val firstCell = bounds(row.getChildAt(0))
+            val lastCell = bounds(row.getChildAt(row.childCount - 1))
+            val rowCx = rowRect.exactCenterX()
+            val cellLeft = rowCx + (firstCell.left - rowCx) * rowScale
+            val cellRight = rowCx + (lastCell.right - rowCx) * rowScale
+            val halfW = (cellRight - cellLeft) / 2f
+            val cellCx = (cellLeft + cellRight) / 2f
             val circleCx = area.centerX()
             val circleHalf = barHeight / 2f
-            val left = minOf(circleCx - circleHalf, rowRect.exactCenterX() - rowHalfW)
-            val right = maxOf(circleCx + circleHalf, rowRect.exactCenterX() + rowHalfW)
+            val left = minOf(circleCx - circleHalf, cellLeft)
+            val right = maxOf(circleCx + circleHalf, cellRight)
             footer.translationX = (page.left + page.width() / 2f) - (left + right) / 2f
             footer.translationY = topRoot - (area.centerY() - circleHalf)
 
             val dx = footer.translationX
             val circleLeft = (circleCx + dx - page.left - circleHalf).roundToInt()
-            val pillLeft = (rowRect.exactCenterX() + dx - page.left - rowHalfW).roundToInt()
+            val pillLeft = (cellCx + dx - page.left - halfW).roundToInt()
             val hostTop = topRoot - page.top
             placeHost(0, circleLeft, hostTop, barHeight, barHeight)
-            placeHost(1, pillLeft, hostTop, (rowHalfW * 2f).roundToInt(), barHeight)
+            placeHost(1, pillLeft, hostTop, (halfW * 2f).roundToInt().coerceAtLeast(1), barHeight)
             if (logKey != "$barHeight|$topRoot|$pillWidth|${rowScale}|$row") {
                 logKey = "$barHeight|$topRoot|$pillWidth|${rowScale}|$row"
                 android.util.Log.i("LiquidTabWbDetail", "barH=$barHeight topRoot=$topRoot pillW=$pillWidth " +
