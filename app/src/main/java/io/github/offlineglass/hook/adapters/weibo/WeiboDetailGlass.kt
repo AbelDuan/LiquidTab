@@ -177,6 +177,7 @@ internal object WeiboDetailGlass {
         private var missingListRetry = 0
         private var edgeLayout: EdgeLayout? = null
         private var config: GlassConfig? = null
+        private var naturalRowWidth = 0
         private var closed = false
         private var logKey: String? = null
         private val origin = IntArray(2)
@@ -218,96 +219,73 @@ internal object WeiboDetailGlass {
         }
 
         /**
-         * Shared bottom-bar geometry for the detail footer: 48dp bar height,
-         * 74.4dp slot pitch, 12dp gap before the detached action key, centred
-         * horizontally and anchored at the same screen-bottom margin as the
-         * home bar. The footer's children are resized in place (the app lays
-         * them out itself) and the whole footer is translated so its top
-         * lands on the home bar's vertical position.
+         * Shared bottom-bar geometry for the detail footer: the capsule and
+         * assistant circle are sized from the shared 48dp height / 74.4dp slot
+         * pitch and anchored at the home bar's screen-bottom margin. The
+         * footer's native actions keep their own (wider) layout but are scaled
+         * uniformly so their visual width matches the capsule exactly; thus the
+         * container always spans the content, in any window ratio.
          */
         private fun applyUnifiedBarGeometry(active: Binding) {
             val cfg = config ?: return
             val density = activity.resources.displayMetrics.density
             val barHeight = glassHostHeightPx(density, cfg, activity.packageName, 3)
             val pitch = unifiedBarPitchPx(density, cfg)
-            // The three actions carry icon + count, so give the capsule 8dp more
-            // breathing room on each side than the icon-only slot reference.
             val sideInset = (8f * density).roundToInt()
             val gap = (12f * density).toInt()
-            // The capsule follows the pane edge: never wider than the pane
-            // leaves after the home bar's side margins. Its cells are divided
-            // inside that width, so buttons sit in the container instead of
-            // keeping a fixed pitch of their own.
-            val sideGap = io.github.offlineglass.hook.globalGlassBottomGapPx(root)
-            val naturalPill = (8f * density + pitch * 3f).roundToInt().coerceAtLeast(barHeight) +
-                sideInset * 2
-            val available = (bounds(active.page).width() - sideGap * 2 - barHeight - gap)
-                .coerceAtLeast(barHeight)
-            val pillWidth = minOf(naturalPill, available)
             val page = bounds(active.page)
             val footer = active.footer
             val row = active.actionRow as? ViewGroup ?: return
             val assistant = active.assistant
-
-            // Read natural positions without our own translation in the way.
             if (footer.translationX != 0f || footer.translationY != 0f) {
                 footer.translationX = 0f
                 footer.translationY = 0f
             }
+            val sideGap = io.github.offlineglass.hook.globalGlassBottomGapPx(root)
+            val naturalPill = (8f * density + pitch * 3f).roundToInt().coerceAtLeast(barHeight) +
+                sideInset * 2
+            val available = (page.width() - sideGap * 2 - barHeight - gap)
+                .coerceAtLeast(barHeight)
+            val pillWidth = minOf(naturalPill, available)
 
-            // Resize the action row where the app put it; keep its origin.
-            if (row.width != pillWidth || row.height != barHeight) {
-                row.measure(
-                    View.MeasureSpec.makeMeasureSpec(pillWidth, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(barHeight, View.MeasureSpec.EXACTLY),
-                )
-                row.layout(row.left, row.top, row.left + pillWidth, row.top + barHeight)
-            }
-            // The app lays the three actions out at their old, wider sizes and
-            // lets the last one fall outside the pill; divide the capsule's
-            // inner width between them so they stay inside its edges.
-            val count = row.childCount.coerceAtLeast(1)
-            val sidePad = minOf(sideInset, pillWidth / 4)
-            val slot = ((pillWidth - sidePad * 2) / count).coerceAtLeast(1)
-            for (i in 0 until row.childCount) {
-                val child = row.getChildAt(i)
-                if (child.width == slot && child.height == barHeight &&
-                    child.left == sidePad + i * slot) continue
-                child.measure(
-                    View.MeasureSpec.makeMeasureSpec(slot, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(barHeight, View.MeasureSpec.EXACTLY),
-                )
-                val x = sidePad + i * slot
-                child.layout(x, 0, x + slot, barHeight)
-            }
-            // The assistant graphic keeps its internal layout; scale it into
-            // the shared circle instead of re-laying it out (which left the
-            // glyph off-centre).
+            // Scale the native action row uniformly to the capsule width. Its
+            // layout box stays at the app's size; only the visual content
+            // shrinks proportionally (icons, counts and gaps together).
+            val naturalRow = if (naturalRowWidth > 0) naturalRowWidth else row.width
+            val rowScale = if (naturalRow > pillWidth) pillWidth.toFloat() / naturalRow else 1f
+            row.scaleX = rowScale
+            row.scaleY = rowScale
+
             val area = bounds(assistant)
-            val scale = barHeight.toFloat() / area.height().coerceAtLeast(1)
-            assistant.scaleX = scale
-            assistant.scaleY = scale
+            val circleScale = barHeight.toFloat() / area.height().coerceAtLeast(1)
+            assistant.scaleX = circleScale
+            assistant.scaleY = circleScale
 
             val rowRect = bounds(row)
-            val circleCx = area.centerX()
-            val compoundCenter = (circleCx - barHeight / 2f + rowRect.right) / 2f
             val margin = glassHostBottomMarginPx(root, cfg) + bottomBarMarginIncreasePx(root, cfg)
             val topRoot = root.height - margin - barHeight
-            val naturalTop = minOf(area.centerY() - barHeight / 2f, rowRect.top.toFloat())
-            footer.translationX = (page.left + page.width() / 2f) - compoundCenter
-            footer.translationY = topRoot - naturalTop
-            if (logKey != "$barHeight|$topRoot|$naturalTop|${page.top}|${root.height}|$margin") {
-                logKey = "$barHeight|$topRoot|$naturalTop|${page.top}|${root.height}|$margin"
-                android.util.Log.i("LiquidTabWbDetail", "barH=$barHeight topRoot=$topRoot naturalTop=$naturalTop " +
-                    "pageTop=${page.top} rootH=${root.height} margin=$margin rowTop=${rowRect.top} " +
-                    "circleCy=${area.centerY()} tx=${footer.translationX} ty=${footer.translationY}")
-            }
+            val rowHalfW = rowRect.width() * rowScale / 2f
+            val rowHalfH = rowRect.height() * rowScale / 2f
+            val circleCx = area.centerX()
+            val circleHalf = barHeight / 2f
+            val left = minOf(circleCx - circleHalf, rowRect.exactCenterX() - rowHalfW)
+            val right = maxOf(circleCx + circleHalf, rowRect.exactCenterX() + rowHalfW)
+            footer.translationX = (page.left + page.width() / 2f) - (left + right) / 2f
+            footer.translationY = topRoot - (area.centerY() - circleHalf)
 
-            val total = barHeight + gap + pillWidth
-            val startX = (page.width() - total) / 2
-            val topLocal = topRoot - page.top
-            placeHost(0, startX, topLocal, barHeight, barHeight)
-            placeHost(1, startX + barHeight + gap, topLocal, pillWidth, barHeight)
+            val dx = footer.translationX
+            val circleLeft = (circleCx + dx - page.left - circleHalf).roundToInt()
+            val pillLeft = (rowRect.exactCenterX() + dx - page.left - rowHalfW).roundToInt()
+            val hostTop = topRoot - page.top
+            placeHost(0, circleLeft, hostTop, barHeight, barHeight)
+            placeHost(1, pillLeft, hostTop, (rowHalfW * 2f).roundToInt(), barHeight)
+            if (logKey != "$barHeight|$topRoot|$pillWidth|${rowScale}|$row") {
+                logKey = "$barHeight|$topRoot|$pillWidth|${rowScale}|$row"
+                android.util.Log.i("LiquidTabWbDetail", "barH=$barHeight topRoot=$topRoot pillW=$pillWidth " +
+                    "rowScale=$rowScale rowW=$naturalRow rowH=${rowRect.height()} " +
+                    "circleX=${circleCx.roundToInt()} circleY=${area.centerY().roundToInt()} " +
+                    "tx=${footer.translationX} ty=${footer.translationY}")
+            }
         }
 
         private fun placeHost(index: Int, x: Int, y: Int, width: Int, height: Int) {
@@ -337,6 +315,7 @@ internal object WeiboDetailGlass {
         private fun attach(found: Binding, config: GlassConfig) {
             binding = found
             this.config = config
+            naturalRowWidth = found.actionRow.width
             repeat(2) {
                 layer.addView(GlassHostLayout(activity, config, 1, nativeSelectionReliable = false,
                     navigationSource = null, sliderEnabled = false, adapterOverride = Panel(found)),
