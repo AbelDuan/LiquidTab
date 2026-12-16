@@ -227,6 +227,23 @@ internal object WeiboDetailGlass {
             val top = footer.centerY() - barHeight / 2
             place(left, startX, top, barHeight, barHeight, shell)
             place(row, startX + barHeight + gap, top, pillWidth, barHeight, shell)
+            // The app lays its three action cells out at their old, wider
+            // sizes and lets the last one fall outside the pill. Re-slot them
+            // at the shared pitch so every action stays inside the capsule.
+            val rowView = row as? ViewGroup ?: return
+            val slot = pitch.roundToInt()
+            val sidePad = ((pillWidth - slot * rowView.childCount) / 2).coerceAtLeast(0)
+            for (i in 0 until rowView.childCount) {
+                val child = rowView.getChildAt(i)
+                if (child.width == slot && child.height == barHeight &&
+                    child.left == sidePad + i * slot) continue
+                child.measure(
+                    View.MeasureSpec.makeMeasureSpec(slot, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(barHeight, View.MeasureSpec.EXACTLY),
+                )
+                val x = sidePad + i * slot
+                child.layout(x, 0, x + slot, barHeight)
+            }
         }
 
         private fun place(view: View, x: Int, y: Int, width: Int, height: Int, parent: ViewGroup) {
