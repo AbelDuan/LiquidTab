@@ -282,15 +282,12 @@ internal object WeiboDetailGlass {
             footer.translationY = topRoot - (area.centerY() - circleHalf)
 
             val dx = footer.translationX
-            // Hosts live in |layer|, whose origin is not page.left in a
-            // parallel window; convert the root-relative target rect through
-            // the layer's own origin.
-            val layerRect = bounds(layer)
-            val circleLeft = (circleCx + dx - layerRect.left - circleHalf).roundToInt()
-            val pillLeft = (cellCx + dx - layerRect.left - halfW).roundToInt()
-            val hostTop = topRoot - layerRect.top
-            placeHost(0, circleLeft, hostTop, barHeight, barHeight)
-            placeHost(1, pillLeft, hostTop, (halfW * 2f).roundToInt().coerceAtLeast(1), barHeight)
+            val dy = footer.translationY
+            // Container and buttons move as one group: the glass hosts take
+            // the native views' untouched layout boxes and the exact same
+            // scale/pivot/translation, so they can never drift apart.
+            placeGroupHost(0, area, circleScale, dx, dy)
+            placeGroupHost(1, rowRect, rowScale, dx, dy)
             if (logKey != "$barHeight|$topRoot|$pillWidth|${rowScale}|$row") {
                 logKey = "$barHeight|$topRoot|$pillWidth|${rowScale}|$row"
                 android.util.Log.i("LiquidTabWbDetail", "barH=$barHeight topRoot=$topRoot pillW=$pillWidth " +
@@ -309,6 +306,29 @@ internal object WeiboDetailGlass {
             lp.leftMargin = x
             lp.topMargin = y
             host.layoutParams = lp
+        }
+
+        /** Puts a glass host over [rect] (root coords) and gives it the same
+         *  scale-about-centre + translation as the native view it covers. */
+        private fun placeGroupHost(index: Int, rect: Rect, scale: Float, dx: Float, dy: Float) {
+            val host = layer.getChildAt(index) ?: return
+            val layerRect = bounds(layer)
+            val lp = host.layoutParams as? FrameLayout.LayoutParams ?: return
+            val x = rect.left - layerRect.left
+            val y = rect.top - layerRect.top
+            if (lp.leftMargin != x || lp.topMargin != y || lp.width != rect.width() || lp.height != rect.height()) {
+                lp.leftMargin = x
+                lp.topMargin = y
+                lp.width = rect.width()
+                lp.height = rect.height()
+                host.layoutParams = lp
+            }
+            if (host.scaleX != scale || host.scaleY != scale) {
+                host.scaleX = scale
+                host.scaleY = scale
+            }
+            host.translationX = dx
+            host.translationY = dy
         }
 
         private fun place(view: View, x: Int, y: Int, width: Int, height: Int, parent: ViewGroup) {
