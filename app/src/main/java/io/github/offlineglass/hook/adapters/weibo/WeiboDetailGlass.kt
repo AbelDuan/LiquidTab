@@ -178,11 +178,25 @@ internal object WeiboDetailGlass {
         private var edgeLayout: EdgeLayout? = null
         private var config: GlassConfig? = null
         private var closed = false
+        private var logKey: String? = null
         private val origin = IntArray(2)
         private val location = IntArray(2)
         private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { update() }
+        private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
+            if (!closed) {
+                val active = binding
+                if (active != null && layer.parent === active.page &&
+                    root.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) != true) {
+                    applyUnifiedBarGeometry(active)
+                }
+            }
+            true
+        }
 
-        init { root.viewTreeObserver.addOnGlobalLayoutListener(layoutListener) }
+        init {
+            root.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+            root.viewTreeObserver.addOnPreDrawListener(preDrawListener)
+        }
 
         fun update() {
             if (closed) return
@@ -266,9 +280,15 @@ internal object WeiboDetailGlass {
             val compoundCenter = (circleCx - barHeight / 2f + rowRect.right) / 2f
             val margin = glassHostBottomMarginPx(root, cfg) + bottomBarMarginIncreasePx(root, cfg)
             val topRoot = root.height - margin - barHeight
-            val naturalTop = minOf(circleCx - barHeight / 2f, rowRect.top.toFloat())
+            val naturalTop = minOf(area.centerY() - barHeight / 2f, rowRect.top.toFloat())
             footer.translationX = (page.left + page.width() / 2f) - compoundCenter
             footer.translationY = topRoot - naturalTop
+            if (logKey != "$barHeight|$topRoot|$naturalTop|${page.top}|${root.height}|$margin") {
+                logKey = "$barHeight|$topRoot|$naturalTop|${page.top}|${root.height}|$margin"
+                android.util.Log.i("LiquidTabWbDetail", "barH=$barHeight topRoot=$topRoot naturalTop=$naturalTop " +
+                    "pageTop=${page.top} rootH=${root.height} margin=$margin rowTop=${rowRect.top} " +
+                    "circleCy=${area.centerY()} tx=${footer.translationX} ty=${footer.translationY}")
+            }
 
             val total = barHeight + gap + pillWidth
             val startX = (page.width() - total) / 2
@@ -428,7 +448,10 @@ internal object WeiboDetailGlass {
 
         fun close() {
             closed = true
-            if (root.viewTreeObserver.isAlive) root.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
+            if (root.viewTreeObserver.isAlive) {
+                root.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
+                root.viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+            }
             release()
         }
     }
