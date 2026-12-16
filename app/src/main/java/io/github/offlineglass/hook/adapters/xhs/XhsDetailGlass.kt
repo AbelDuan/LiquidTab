@@ -608,10 +608,7 @@ internal object XhsDetailGlass {
             if (button.width <= 0 || button.height <= 0) return
             val display = button.resources.displayMetrics
             val dp = display.density
-            val availableHeight = minOf(
-                io.github.offlineglass.hook.glassHostHeightPx(dp, latestConfig, "com.xingin.xhs", 3).toFloat(),
-                button.height.toFloat(),
-            )
+            val availableHeight = minOf(48f * dp, button.height.toFloat())
             paint.color = count.currentTextColor
             paint.textSize = minOf(10f * display.scaledDensity, availableHeight / 2f)
             paint.getFontMetrics(fontMetrics)

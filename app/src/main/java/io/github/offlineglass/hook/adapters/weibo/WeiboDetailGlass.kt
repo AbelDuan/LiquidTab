@@ -215,7 +215,6 @@ internal object WeiboDetailGlass {
             val pitch = unifiedBarPitchPx(density, cfg)
             val pillWidth = (8f * density + pitch * 3f).toInt().coerceAtLeast(barHeight)
             resize(active.actionRow, pillWidth, barHeight)
-            resize(active.left, barHeight, barHeight)
             resize(active.assistant, barHeight, barHeight)
         }
 
