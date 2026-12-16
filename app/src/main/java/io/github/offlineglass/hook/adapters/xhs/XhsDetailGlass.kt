@@ -23,6 +23,7 @@ import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.BloomTiltTracker
 import io.github.offlineglass.hook.globalGlassBottomGapPx
 import java.util.WeakHashMap
+import kotlin.math.roundToInt
 import java.lang.ref.WeakReference
 
 /** Detail-page-only skin. Native hierarchy, listeners and touch bounds never change. */
@@ -354,8 +355,9 @@ internal object XhsDetailGlass {
             val input = comment ?: return
             if (compactActions.size != 3 || toolbar.width <= 0) return
             val dp = toolbar.resources.displayMetrics.density
-            // Keep native 48dp touch targets, with screen-relative outer margins.
-            val slot = (48f * dp).toInt()
+            // Shared bottom-bar slot pitch (the 5-tab capsule reference), with
+            // screen-relative outer margins.
+            val slot = io.github.offlineglass.hook.unifiedBarPitchPx(dp, latestConfig).roundToInt()
             val side = globalGlassBottomGapPx(toolbar)
             val end = toolbar.width - side
             val nativeStart = originalBounds[compactActions.first()]?.left ?: return
@@ -370,7 +372,10 @@ internal object XhsDetailGlass {
                 }
             }
             val capsuleLeft = start + 4f * dp
-            val capsuleHeight = minOf(48f * dp, toolbar.height.toFloat())
+            val capsuleHeight = minOf(
+                io.github.offlineglass.hook.glassHostHeightPx(dp, latestConfig, "com.xingin.xhs", 3).toFloat(),
+                toolbar.height.toFloat(),
+            )
             val capsuleTop = (toolbar.height - capsuleHeight) / 2f
             val capsuleBottom = capsuleTop + capsuleHeight
             if (actionCapsule.left != capsuleLeft || actionCapsule.right != end.toFloat() ||
@@ -603,7 +608,10 @@ internal object XhsDetailGlass {
             if (button.width <= 0 || button.height <= 0) return
             val display = button.resources.displayMetrics
             val dp = display.density
-            val availableHeight = minOf(48f * dp, button.height.toFloat())
+            val availableHeight = minOf(
+                io.github.offlineglass.hook.glassHostHeightPx(dp, latestConfig, "com.xingin.xhs", 3).toFloat(),
+                button.height.toFloat(),
+            )
             paint.color = count.currentTextColor
             paint.textSize = minOf(10f * display.scaledDensity, availableHeight / 2f)
             paint.getFontMetrics(fontMetrics)

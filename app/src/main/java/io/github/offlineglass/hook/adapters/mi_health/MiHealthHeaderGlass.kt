@@ -137,7 +137,7 @@ internal class MiHealthHeaderGlass {
             if (!visible || !button.active()) return@forEach
             val target = button.target
             target.getLocationOnScreen(location)
-            val side = (44f * target.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+            val side = (io.github.offlineglass.hook.topbar.TopBarGeometry.BUTTON_DP * target.resources.displayMetrics.density).toInt().coerceAtLeast(1)
             val x = location[0] - rootLocation[0] + (target.width - side) / 2
             val y = location[1] - rootLocation[1] + (target.height - side) / 2
             val params = button.panel.layoutParams as FrameLayout.LayoutParams

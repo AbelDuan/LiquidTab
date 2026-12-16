@@ -68,7 +68,7 @@ internal class WeChatMomentsActions private constructor(
             return
         }
         val density = header.resources.displayMetrics.density
-        val side = (44f * density).roundToInt().coerceAtMost(toolbar.height)
+        val side = (io.github.offlineglass.hook.topbar.TopBarGeometry.BUTTON_DP * density).roundToInt().coerceAtMost(toolbar.height)
         val margin = (header.width - glassHostWidthPx(header.rootView, 5, config, density).coerceAtMost(header.width)) / 2
         val top = toolbar.top + (toolbar.height - side) / 2
         val maxWidth = (header.width - margin * 2 - side - (8f * density).roundToInt()).coerceAtLeast(side)

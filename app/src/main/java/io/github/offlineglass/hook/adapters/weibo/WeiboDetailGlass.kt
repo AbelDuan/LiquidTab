@@ -18,6 +18,8 @@ import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.GlassInstaller
 import io.github.offlineglass.hook.HookConfigReader
+import io.github.offlineglass.hook.glassHostHeightPx
+import io.github.offlineglass.hook.unifiedBarPitchPx
 import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
@@ -171,6 +173,7 @@ internal object WeiboDetailGlass {
         private var pagerChildren = emptyList<View>()
         private var missingListRetry = 0
         private var edgeLayout: EdgeLayout? = null
+        private var config: GlassConfig? = null
         private var closed = false
         private val origin = IntArray(2)
         private val location = IntArray(2)
@@ -192,14 +195,41 @@ internal object WeiboDetailGlass {
             layer.visibility = if (visible) View.VISIBLE else View.INVISIBLE
             if (visible) active.chrome.forEach(::stripChrome)
 
+            applyUnifiedBarGeometry(active)
             updateNavigationInset(active)
             position(0, active.assistant, circle = true)
             position(1, active.actionRow, circle = false)
             updateListPadding(active, if (visible) root.height - bounds(active.footer).top else 0)
         }
 
+        /**
+         * The footer keeps its native controls but takes the shared bottom-bar
+         * geometry: 50dp bar height (compact 48dp), the 74.4dp slot pitch and
+         * the 12dp gap of the detached action key. Only sizes change; the
+         * native footer still owns the placement and touch targets.
+         */
+        private fun applyUnifiedBarGeometry(active: Binding) {
+            val cfg = config ?: return
+            val density = activity.resources.displayMetrics.density
+            val barHeight = glassHostHeightPx(density, cfg, activity.packageName, 3)
+            val pitch = unifiedBarPitchPx(density, cfg)
+            val pillWidth = (8f * density + pitch * 3f).toInt().coerceAtLeast(barHeight)
+            resize(active.actionRow, pillWidth, barHeight)
+            resize(active.left, barHeight, barHeight)
+            resize(active.assistant, barHeight, barHeight)
+        }
+
+        private fun resize(view: View, width: Int, height: Int) {
+            val lp = view.layoutParams ?: return
+            if (lp.width == width && lp.height == height) return
+            lp.width = width
+            lp.height = height
+            view.layoutParams = lp
+        }
+
         private fun attach(found: Binding, config: GlassConfig) {
             binding = found
+            this.config = config
             repeat(2) {
                 layer.addView(GlassHostLayout(activity, config, 1, nativeSelectionReliable = false,
                     navigationSource = null, sliderEnabled = false, adapterOverride = Panel(found)),

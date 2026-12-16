@@ -308,7 +308,7 @@ internal object SpotifySearchTopBar {
             val side=((screen-glassHostWidthPx(content,5,config,density))/2).coerceAtLeast(0)
             val inset=decor.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())?.top ?: 0
             layer.topGradient.setFadeHeight(inset+dp(168f))
-            val top=inset+dp(6f);val size=dp(48f)
+            val top=inset+dp(6f);val size=dp(40f)
             val label=titleLabel
             titlePaint.textSize=24f*activity.resources.displayMetrics.scaledDensity
             val wanted=dp(64f)+titlePaint.measureText(label).roundToInt()
@@ -318,7 +318,7 @@ internal object SpotifySearchTopBar {
             val camera=(structure?.nativeCamera as? ImageView)?.drawable
             SpotifyTopContinuity.show(activity,SpotifyTopContinuity.Page.SEARCH,config,leftBox,rightBox,label,camera,
                 avatarAction,cameraAction,root ?: return)
-            val fieldTop=top+size+dp(8f)
+            val fieldTop=top+size+dp(7f)
             val width=(screen-2*side).coerceAtLeast(1)
             val params=host.layoutParams as FrameLayout.LayoutParams
             if(params.leftMargin!=side || params.topMargin!=fieldTop || params.width!=width || params.height!=size) {
@@ -396,12 +396,12 @@ internal object SpotifySearchTopBar {
                 override fun glassSurfaceFillColor(dark: Boolean,selectedIndex: Int,defaultColor: Int)=
                     0xFFFFFF or (Color.alpha(defaultColor) shl 24)
                 override fun normalizeConfig(config: GlassConfig)=config.copy(detachedPublish=false,hiddenMask=0,iconOnly=true,
-                    barHeight=48f,cornerRadiusPercent=50f,selectedAccent=false)
+                    barHeight=40f,cornerRadiusPercent=50f,selectedAccent=false)
             }
             panel=GlassHostLayout(activity,config,1,navigationSource=null,sliderEnabled=false,adapterOverride=adapter).also { host ->
                 host.isClickable=true;host.isFocusable=false;host.elevation=0f
                 host.contentDescription=searchLabel
-                layer.addView(host,FrameLayout.LayoutParams(1,dp(48f)))
+                layer.addView(host,FrameLayout.LayoutParams(1,dp(40f)))
             }
         }
         private fun restore() {

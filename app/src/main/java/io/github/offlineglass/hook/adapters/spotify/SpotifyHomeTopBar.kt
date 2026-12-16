@@ -247,7 +247,7 @@ internal object SpotifyHomeTopBar {
             layoutFeed(top+dp(60f))
             val side=params.leftMargin
             SpotifyTopContinuity.show(activity,SpotifyTopContinuity.Page.HOME,config,
-                Rect(side+dp(4f),top+dp(10f),side+dp(44f),top+dp(50f)),null,"",null,
+                Rect(side+dp(4f),top+dp(6f),side+dp(44f),top+dp(46f)),null,"",null,
                 { binding?.avatar?.let { binding?.click(it.label) }==true },{ false },header ?: return)
         }
         private fun beginNativeFilterClick(label: String) {
@@ -269,15 +269,15 @@ internal object SpotifyHomeTopBar {
                     clipChildren=false;clipToPadding=false
                 }
                 row=layout
-                overlay.addView(layout,FrameLayout.LayoutParams(-1,dp(48f),Gravity.TOP).apply {
+                overlay.addView(layout,FrameLayout.LayoutParams(-1,dp(40f),Gravity.TOP).apply {
                     leftMargin=0;rightMargin=0
                 })
                 // The persistent shared host is the sole avatar renderer.
                 // Keep geometry without a second GlassHost lifecycle/sampler.
                 layout.addView(android.widget.Space(activity),
-                    LinearLayout.LayoutParams(dp(40f),dp(40f)).apply { rightMargin=dp(8f) })
+                    LinearLayout.LayoutParams(dp(40f),dp(40f)).apply { rightMargin=dp(7f) })
                 val scroll=FadingFilters(activity)
-                layout.addView(scroll,LinearLayout.LayoutParams(0,dp(48f),1f))
+                layout.addView(scroll,LinearLayout.LayoutParams(0,dp(40f),1f))
                 strip=LinearLayout(activity).apply { orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;clipChildren=false;clipToPadding=false }
                 scroll.scroller.addView(strip,FrameLayout.LayoutParams(-2,-1))
             }
@@ -298,7 +298,7 @@ internal object SpotifyHomeTopBar {
                 if(existing==null) {
                     val view=button(group,false)
                     keyedPanels[key]=view
-                    strip?.addView(view,LinearLayout.LayoutParams(width,dp(42f)).apply { rightMargin=dp(8f) })
+                    strip?.addView(view,LinearLayout.LayoutParams(width,dp(40f)).apply { rightMargin=dp(7f) })
                 } // Existing controls have one geometry owner in updateControls.
             }
             updateControls.forEach { it(owner) }

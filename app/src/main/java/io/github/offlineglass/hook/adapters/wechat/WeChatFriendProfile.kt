@@ -585,7 +585,7 @@ internal object WeChatFriendProfile {
             val density = header.resources.displayMetrics.density
             val headerHeight = header.height - header.paddingTop - header.paddingBottom
             val headerWidth = header.width - header.paddingLeft - header.paddingRight
-            val side = (44 * density).roundToInt().coerceAtMost(headerHeight)
+            val side = (io.github.offlineglass.hook.topbar.TopBarGeometry.BUTTON_DP * density).roundToInt().coerceAtMost(headerHeight)
             val listLeft = listPath.sumOf { it.left } - header.left - header.paddingLeft
             val left = (listLeft + cardInset).coerceAtLeast(0)
             val right = (listLeft + list.width - cardInset).coerceAtMost(headerWidth)

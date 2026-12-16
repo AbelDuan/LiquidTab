@@ -205,7 +205,7 @@ internal object WeiboHomeTopBar {
             val fadeHeight = inset + dp(6)
             if (topFade.layoutParams.height != fadeHeight) topFade.layoutParams = FrameLayout.LayoutParams(-1, fadeHeight)
             val top = geometry.top().roundToInt(); val size = geometry.size().roundToInt()
-            place(hosts[0], geometry.left().roundToInt(), top, dp(48), size)
+            place(hosts[0], geometry.left().roundToInt(), top, size, size)
             hosts[1].updateTopBarTabs(tabs)
             place(hosts[1], geometry.tabs().roundToInt(), top, geometry.tabWidth().roundToInt(), size)
             place(hosts[2], geometry.reward().roundToInt(), top, size, size)

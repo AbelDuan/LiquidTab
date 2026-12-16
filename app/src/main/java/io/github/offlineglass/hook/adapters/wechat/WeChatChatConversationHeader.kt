@@ -400,7 +400,7 @@ internal class WeChatChatConversationHeader(private val scene: View) {
         private val touchOwners = WeakHashMap<View, WeakReference<Chrome>>()
 
         fun buttonSidePx(density: Float, availableHeight: Int): Int =
-            (44f * density).roundToInt().coerceAtMost(availableHeight)
+            (io.github.offlineglass.hook.topbar.TopBarGeometry.BUTTON_DP * density).roundToInt().coerceAtMost(availableHeight)
 
         fun installTouchObserver() {
             XposedBridge.hookAllMethods(Activity::class.java, "dispatchTouchEvent", object : XC_MethodHook() {

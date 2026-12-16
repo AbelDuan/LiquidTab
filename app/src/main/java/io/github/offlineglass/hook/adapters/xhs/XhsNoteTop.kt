@@ -289,7 +289,7 @@ internal object XhsNoteTop {
             val height = buttonHeight
             if (height <= 0 || width <= 0) return
             val side = globalGlassBottomGapPx(row)
-            val gap = dp(6)
+            val gap = (io.github.offlineglass.hook.topbar.TopBarGeometry.GAP_DP * density).roundToInt()
             val top = buttonTop(height)
             val y = binding.title.top + row.top + top
             val centerY = top + height / 2f

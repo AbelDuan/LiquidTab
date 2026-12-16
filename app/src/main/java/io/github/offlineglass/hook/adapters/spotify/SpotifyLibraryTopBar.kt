@@ -166,7 +166,7 @@ internal object SpotifyLibraryTopBar {
             val side=((screen-glassHostWidthPx(content,5,config,d))/2).coerceAtLeast(0)
             val status=decor.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())?.top ?: 0
             layer.topGradient.setFadeHeight(status+dp(168f))
-            val top=status+dp(6f);val size=dp(48f);val gap=dp(8f)
+            val top=status+dp(6f);val size=dp(40f);val gap=dp(7f)
             val measure=Paint().apply { typeface=Typeface.DEFAULT_BOLD;textSize=24f*activity.resources.displayMetrics.scaledDensity }
             val wanted=dp(64f)+measure.measureText(model.title.label).roundToInt()
             val titleWidth=wanted.coerceAtMost((screen-2*side-2*size-2*gap).coerceAtLeast(size))
@@ -177,7 +177,7 @@ internal object SpotifyLibraryTopBar {
             }
             // Avatar/title and the rightmost action belong to the shared host.
             place(panels[0],screen-side-2*size-gap,top,size,size)
-            filters?.let { place(it,side,top+size+gap,screen-side,dp(48f)) }
+            filters?.let { place(it,side,top+size+gap,screen-side,dp(40f)) }
             SpotifyTopContinuity.show(activity,SpotifyTopContinuity.Page.LIBRARY,config,
                 Rect(side,top,side+titleWidth,top+size),Rect(screen-side-size,top,screen-side,top+size),model.title.label,null,
                 { data?.owner?.let { SpotifyLibraryBinding.read(it) }?.avatar?.click()==true },
@@ -186,7 +186,7 @@ internal object SpotifyLibraryTopBar {
         private fun build() {
             layer.removeAllViews();panels.clear();filterViews.clear();selectionUpdates.clear();builtConfig=config
             val model=data ?: return
-            for(kind in 1..1)layer.addView(button(kind,null),FrameLayout.LayoutParams(1,dp(48f)))
+            for(kind in 1..1)layer.addView(button(kind,null),FrameLayout.LayoutParams(1,dp(40f)))
             val scroll=HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled=false;clipToPadding=true;clipChildren=true }
             strip=LinearLayout(activity).apply {
                 orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;clipChildren=false;clipToPadding=false
@@ -198,7 +198,7 @@ internal object SpotifyLibraryTopBar {
                     enableTransitionType(android.animation.LayoutTransition.CHANGING)
                 }
             }
-            scroll.addView(strip,FrameLayout.LayoutParams(-2,-1));filters=scroll;layer.addView(scroll,FrameLayout.LayoutParams(1,dp(48f)))
+            scroll.addView(strip,FrameLayout.LayoutParams(-2,-1));filters=scroll;layer.addView(scroll,FrameLayout.LayoutParams(1,dp(40f)))
             reconcileFilters()
         }
         private fun reconcileFilters() {
@@ -211,7 +211,7 @@ internal object SpotifyLibraryTopBar {
             model.filters.forEachIndexed { index,filter ->
                 val view=filterViews[filter.label] ?: button(3,filter.label).also { filterViews[filter.label]=it }
                 val width=if(filter.virtualId in model.clearFilterIds)dp(34f) else measure.measureText(filter.label).roundToInt()+dp(24f)
-                if(view.parent==null)row.addView(view,index,LinearLayout.LayoutParams(width,dp(34f)).apply { rightMargin=dp(8f) })
+                if(view.parent==null)row.addView(view,index,LinearLayout.LayoutParams(width,dp(34f)).apply { rightMargin=dp(7f) })
                 else if(row.indexOfChild(view)!=index) { row.removeView(view);row.addView(view,index) }
             }
         }
