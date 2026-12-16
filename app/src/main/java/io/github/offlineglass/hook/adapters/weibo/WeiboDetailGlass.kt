@@ -19,6 +19,8 @@ import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.GlassInstaller
 import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.glassHostHeightPx
+import io.github.offlineglass.hook.glassHostBottomMarginPx
+import io.github.offlineglass.hook.bottomBarMarginIncreasePx
 import io.github.offlineglass.hook.unifiedBarPitchPx
 import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 import io.github.offlineglass.hook.adapters.AppNavigationState
@@ -198,17 +200,16 @@ internal object WeiboDetailGlass {
 
             applyUnifiedBarGeometry(active)
             updateNavigationInset(active)
-            position(0, active.assistant, circle = true)
-            position(1, active.actionRow, circle = false)
             updateListPadding(active, if (visible) root.height - bounds(active.footer).top else 0)
         }
 
         /**
-         * The footer keeps its native controls but takes the shared bottom-bar
-         * geometry: 48dp bar height, the 74.4dp slot pitch, a 12dp gap before
-         * the detached action key, and the compound centred in the page like
-         * the home bar. The app lays its footer controls out at fixed sizes,
-         * so measure/layout them directly after each of its passes.
+         * Shared bottom-bar geometry for the detail footer: 48dp bar height,
+         * 74.4dp slot pitch, 12dp gap before the detached action key, centred
+         * horizontally and anchored at the same screen-bottom margin as the
+         * home bar. The footer's children are resized in place (the app lays
+         * them out itself) and the whole footer is translated so its top
+         * lands on the home bar's vertical position.
          */
         private fun applyUnifiedBarGeometry(active: Binding) {
             val cfg = config ?: return
@@ -218,24 +219,31 @@ internal object WeiboDetailGlass {
             val pillWidth = (8f * density + pitch * 3f).toInt().coerceAtLeast(barHeight)
             val gap = (12f * density).toInt()
             val page = bounds(active.page)
-            val footer = bounds(active.footer)
-            val row = active.actionRow
-            val left = active.assistant
-            val shell = row.parent as? ViewGroup ?: return
-            if (shell !== left.parent) return
-            val total = barHeight + gap + pillWidth
-            val startX = page.left + (page.width() - total) / 2
-            val top = footer.centerY() - barHeight / 2
-            place(left, startX, top, barHeight, barHeight, shell)
-            place(row, startX + barHeight + gap, top, pillWidth, barHeight, shell)
-            // The app lays its three action cells out at their old, wider
-            // sizes and lets the last one fall outside the pill. Re-slot them
-            // at the shared pitch so every action stays inside the capsule.
-            val rowView = row as? ViewGroup ?: return
+            val footer = active.footer
+            val row = active.actionRow as? ViewGroup ?: return
+            val assistant = active.assistant
+
+            // Read natural positions without our own translation in the way.
+            if (footer.translationX != 0f || footer.translationY != 0f) {
+                footer.translationX = 0f
+                footer.translationY = 0f
+            }
+
+            // Resize the action row where the app put it; keep its origin.
+            if (row.width != pillWidth || row.height != barHeight) {
+                row.measure(
+                    View.MeasureSpec.makeMeasureSpec(pillWidth, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(barHeight, View.MeasureSpec.EXACTLY),
+                )
+                row.layout(row.left, row.top, row.left + pillWidth, row.top + barHeight)
+            }
+            // The app lays the three actions out at their old, wider sizes and
+            // lets the last one fall outside the pill; re-slot them at the
+            // shared pitch so every action stays inside the capsule.
             val slot = pitch.roundToInt()
-            val sidePad = ((pillWidth - slot * rowView.childCount) / 2).coerceAtLeast(0)
-            for (i in 0 until rowView.childCount) {
-                val child = rowView.getChildAt(i)
+            val sidePad = ((pillWidth - slot * row.childCount) / 2).coerceAtLeast(0)
+            for (i in 0 until row.childCount) {
+                val child = row.getChildAt(i)
                 if (child.width == slot && child.height == barHeight &&
                     child.left == sidePad + i * slot) continue
                 child.measure(
@@ -245,6 +253,39 @@ internal object WeiboDetailGlass {
                 val x = sidePad + i * slot
                 child.layout(x, 0, x + slot, barHeight)
             }
+            // The assistant graphic keeps its internal layout; scale it into
+            // the shared circle instead of re-laying it out (which left the
+            // glyph off-centre).
+            val area = bounds(assistant)
+            val scale = barHeight.toFloat() / area.height().coerceAtLeast(1)
+            assistant.scaleX = scale
+            assistant.scaleY = scale
+
+            val rowRect = bounds(row)
+            val circleCx = area.centerX()
+            val compoundCenter = (circleCx - barHeight / 2f + rowRect.right) / 2f
+            val margin = glassHostBottomMarginPx(root, cfg) + bottomBarMarginIncreasePx(root, cfg)
+            val topRoot = root.height - margin - barHeight
+            val naturalTop = minOf(circleCx - barHeight / 2f, rowRect.top.toFloat())
+            footer.translationX = (page.left + page.width() / 2f) - compoundCenter
+            footer.translationY = topRoot - naturalTop
+
+            val total = barHeight + gap + pillWidth
+            val startX = (page.width() - total) / 2
+            val topLocal = topRoot - page.top
+            placeHost(0, startX, topLocal, barHeight, barHeight)
+            placeHost(1, startX + barHeight + gap, topLocal, pillWidth, barHeight)
+        }
+
+        private fun placeHost(index: Int, x: Int, y: Int, width: Int, height: Int) {
+            val host = layer.getChildAt(index) ?: return
+            val lp = host.layoutParams as? FrameLayout.LayoutParams ?: return
+            if (lp.leftMargin == x && lp.topMargin == y && lp.width == width && lp.height == height) return
+            lp.width = width
+            lp.height = height
+            lp.leftMargin = x
+            lp.topMargin = y
+            host.layoutParams = lp
         }
 
         private fun place(view: View, x: Int, y: Int, width: Int, height: Int, parent: ViewGroup) {
@@ -371,6 +412,8 @@ internal object WeiboDetailGlass {
         private fun release() {
             val active = binding ?: return
             binding = null
+            active.footer.translationX = 0f
+            active.footer.translationY = 0f
             (layer.parent as? ViewGroup)?.removeView(layer)
             layer.removeAllViews()
             listPadding.forEach { (list, padding) -> padding.apply(list, padding.bottom, padding.clipToPadding) }
