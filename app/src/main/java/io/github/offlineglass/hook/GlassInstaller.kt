@@ -170,9 +170,12 @@ internal fun symmetricGlassHostWidthPx(
         // generic compact-width calculation can overwrite it.
         return glassHostWidthPx(view, referenceSlots, config, density)
     }
-    val screenWidth = view.width.coerceAtLeast(
-        view.resources.displayMetrics.widthPixels,
-    )
+    // The window's own width is authoritative: in a parallel window the
+    // activity is one pane, so display metrics must not widen the bar back to
+    // the whole display. Fall back only while the view has not been laid out.
+    val screenWidth = view.width.takeIf { it > 0 }
+        ?: view.rootView.width.takeIf { it > 0 }
+        ?: view.resources.displayMetrics.widthPixels
     val fullWidth = (screenWidth - 2 * symmetricGlassSideMarginPx(view, density))
         .coerceAtLeast((4 * config.tabWidth * density).toInt())
     fun tabRowWidth(count: Int): Int {

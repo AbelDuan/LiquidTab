@@ -2200,6 +2200,12 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
     private var sourceVisibilityListener: ViewTreeObserver.OnPreDrawListener? = null
 
+    private var rootSizeWatcher: View.OnLayoutChangeListener? = null
+
+    private var watchedRootWidth = 0
+
+    private var watchedRootHeight = 0
+
     private var lastCapture = 0L
 
     private var capturing = false
@@ -2763,6 +2769,28 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
         }
 
         super.onAttachedToWindow()
+        // The host carries an explicit pixel width, so a window resize alone
+        // never reaches its own onSizeChanged: without this the bar keeps the
+        // width it was installed at. Follow the root window instead - it is
+        // what changes when a parallel-window divider is dragged.
+        if (rootSizeWatcher == null) {
+            val geometryRoot = rootView
+            val watcher = View.OnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+                val width = r - l
+                val height = b - t
+                if (width > 0 && height > 0 &&
+                    (width != watchedRootWidth || height != watchedRootHeight)) {
+                    watchedRootWidth = width
+                    watchedRootHeight = height
+                    updateHostLayoutForConfig()
+                    invalidate()
+                }
+            }
+            geometryRoot.addOnLayoutChangeListener(watcher)
+            rootSizeWatcher = watcher
+            watchedRootWidth = geometryRoot.width
+            watchedRootHeight = geometryRoot.height
+        }
         if (useGlasmio || config.glassmioEnabled) syncGlasmio()
         if (useGlasmio) {
             updateHostLayoutForConfig()
@@ -3162,6 +3190,10 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
     }
 
     override fun onDetachedFromWindow() {
+        rootSizeWatcher?.let { listener -> rootView.removeOnLayoutChangeListener(listener) }
+        rootSizeWatcher = null
+        watchedRootWidth = 0
+        watchedRootHeight = 0
         glasmio?.dispose()
         glasmio = null
         sharedGlass?.dispose()
@@ -4203,6 +4235,7 @@ internal fun syncOpticalVisibilityCompanions() {
     override fun onConfigurationChanged(newConfig: Configuration) {
 
         super.onConfigurationChanged(newConfig)
+        updateHostLayoutForConfig()
         glasmio?.refreshTheme()
 
         if (managesWindowNavigationInsets) context.findActivity()?.let { activity ->
