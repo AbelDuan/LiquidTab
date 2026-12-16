@@ -282,9 +282,13 @@ internal object WeiboDetailGlass {
             footer.translationY = topRoot - (area.centerY() - circleHalf)
 
             val dx = footer.translationX
-            val circleLeft = (circleCx + dx - page.left - circleHalf).roundToInt()
-            val pillLeft = (cellCx + dx - page.left - halfW).roundToInt()
-            val hostTop = topRoot - page.top
+            // Hosts live in |layer|, whose origin is not page.left in a
+            // parallel window; convert the root-relative target rect through
+            // the layer's own origin.
+            val layerRect = bounds(layer)
+            val circleLeft = (circleCx + dx - layerRect.left - circleHalf).roundToInt()
+            val pillLeft = (cellCx + dx - layerRect.left - halfW).roundToInt()
+            val hostTop = topRoot - layerRect.top
             placeHost(0, circleLeft, hostTop, barHeight, barHeight)
             placeHost(1, pillLeft, hostTop, (halfW * 2f).roundToInt().coerceAtLeast(1), barHeight)
             if (logKey != "$barHeight|$topRoot|$pillWidth|${rowScale}|$row") {
