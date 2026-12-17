@@ -20,8 +20,8 @@
 
 `fork/upstream-base` 是当前补丁栈的基线。同步上游时脚本会读它，并把补丁逐个 cherry-pick 到新 tag 上。
 
-> 当前（2026-12-17）：`custom` = 上游 `v3.0.1` + 54 个补丁，HEAD `dda5702e`（`patch=45`）。
-> 完整提交清单、77 个变更文件和下次同步的冲突提示见 [`PATCHES.md`](PATCHES.md)。
+> 当前（2026-12-17）：`custom` = 上游 `v3.0.1` + 代码补丁栈（`patch=45`，代码补丁头 `dda5702e`）。
+> 完整提交清单、77 个变更文件和下次同步的冲突提示见 [`PATCHES.md`](PATCHES.md)；后续文档提交也在 `custom` 上。
 
 ## 快速同步上游
 
