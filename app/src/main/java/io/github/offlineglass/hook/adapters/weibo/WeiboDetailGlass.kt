@@ -161,8 +161,7 @@ internal object WeiboDetailGlass {
         // Find the visible native controls, then derive their owning container.
         val candidates = descendants(page, 2048) ?: return null
         val actions = candidates.filter {
-            it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailBottomComponentView" &&
-                it.isShown && it.width > 0 && it.height > 0
+            it.javaClass.name in actionClasses && it.isShown && it.width > 0 && it.height > 0
         }
         val row = actions.firstOrNull()?.parent as? ViewGroup ?: return null
         if (actions.size != 3 || actions.any { it.parent !== row }) return null
@@ -180,9 +179,7 @@ internal object WeiboDetailGlass {
         }
         if (row.width < row.height * 2) return null
         val controls = if (assistant != null) listOf(assistant) + actions else actions
-        if (controls.any { control ->
-                control !is ViewGroup || (0 until control.childCount).none { control.getChildAt(it) is ImageView }
-            }) return null
+        if (controls.any { primaryIcon(it) == null }) return null
 
         // Only wrappers on the verified paths and named bottom masks are chrome.
         val chrome = (listOfNotNull(assistant, row) + actions).flatMap { control ->
@@ -224,7 +221,7 @@ internal object WeiboDetailGlass {
             }
         }
         val activeControls = descendants(root, 2048)?.filter {
-            it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailBottomComponentView" ||
+            it.javaClass.name in actionClasses ||
                 it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailAiSearchView"
         }?.take(8)?.joinToString("|") { view ->
             val owners = chain(view).take(5).joinToString(">") {
@@ -239,6 +236,10 @@ internal object WeiboDetailGlass {
     }
 
     private val bottomMaskNames = setOf("ai_comment_gradient_view", "bottom_mask", "bottomMaskView")
+    private val actionClasses = setOf(
+        "com.sina.weibo.feed.detail.component.view.DetailBottomComponentView",
+        "com.sina.weibo.feed.view.InteractOperationBtnView",
+    )
 
     private class Layer(activity: Activity) : FrameLayout(activity), AdapterOwnedOverlay {
         init {
