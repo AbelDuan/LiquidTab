@@ -18,6 +18,8 @@ internal class WeChatNavigationState : AppNavigationState {
     private var stateDrawLogs = 0
     private var nativeDrawLogs = 0
     private var lastBadgeSignature: String? = null
+    private val nativeBadges = arrayOfNulls<WeChatBadgeOverlay.Badge>(4)
+    private var nativeBadgeLogs = 0
     private val sceneResume = WeChatGlassSceneResume()
     private var managerEnglishLabels = false
     private var selectedArtwork = false
@@ -156,6 +158,7 @@ internal class WeChatNavigationState : AppNavigationState {
         badgeOverlay = java.lang.ref.WeakReference<WeChatBadgeOverlay>(null)
         badgeOwner = java.lang.ref.WeakReference<View>(null)
         pendingBadges = emptyList()
+        nativeBadges.fill(null)
     }
 
     override fun transientPageAllowsNavigation(activity: android.app.Activity?): Boolean =
@@ -190,27 +193,58 @@ internal class WeChatNavigationState : AppNavigationState {
     }
 
     override fun drawNativeNavigation(canvas: Canvas, source: ViewGroup, density: Float): Boolean {
-        if (nativeDrawLogs < 2) {
-            nativeDrawLogs++
-            android.util.Log.i("LiquidTabWeChatTop", "nativeDraw source=${source.width}x${source.height} " +
-                "matrix=${canvas.matrix.toShortString()}")
-        }
-        tabsRenderer.draw(canvas, source, density, selectedArtwork = selectedArtwork, dark = artworkDark,
-            managerEnglishLabels = managerEnglishLabels,
-            iconOnly = artworkHost.get()?.config?.let { it.bottomBarIconOnly || it.iconOnly } == true)
-        return true
+        return drawNativeNavigation(canvas, source, density, false)
     }
 
     override fun drawNativeNavigation(canvas: Canvas, source: ViewGroup, density: Float, forOptics: Boolean): Boolean {
-        if (nativeDrawLogs < 4) {
+        val collected = ArrayList<WeChatTabsRenderer.BadgeSpec>(4)
+        if (nativeDrawLogs < 8) {
             nativeDrawLogs++
             android.util.Log.i("LiquidTabWeChatTop", "nativeDraw optics=$forOptics source=${source.width}x${source.height} " +
                 "matrix=${canvas.matrix.toShortString()}")
         }
         tabsRenderer.draw(canvas, source, density, selectedArtwork = forOptics || selectedArtwork, dark = artworkDark,
             managerEnglishLabels = managerEnglishLabels,
-            iconOnly = artworkHost.get()?.config?.let { it.bottomBarIconOnly || it.iconOnly } == true)
+            iconOnly = artworkHost.get()?.config?.let { it.bottomBarIconOnly || it.iconOnly } == true,
+            badges = if (forOptics) null else collected)
+        if (!forOptics) publishNativeBadges(canvas, source, collected)
         return true
+    }
+
+    private fun publishNativeBadges(
+        canvas: Canvas,
+        source: ViewGroup,
+        raw: List<WeChatTabsRenderer.BadgeSpec>,
+    ) {
+        if (source.width <= 0 || source.height <= 0) return
+        val clip = android.graphics.Rect()
+        if (!canvas.getClipBounds(clip)) return
+        val slotWidth = source.width / 4f
+        val tabIndex = (clip.exactCenterX() / slotWidth).toInt().coerceIn(0, 3)
+        val matrix = android.graphics.Matrix()
+        canvas.getMatrix(matrix)
+        val scale = matrix.mapRadius(1f)
+        val badge = raw.asSequence().filter {
+            (it.centerX / slotWidth).toInt().coerceIn(0, 3) == tabIndex
+        }.map {
+            val point = floatArrayOf(it.centerX, it.centerY)
+            matrix.mapPoints(point)
+            WeChatBadgeOverlay.Badge(
+                centerX = point[0],
+                centerY = point[1],
+                radius = it.radius * scale,
+                text = it.text,
+                textSize = it.textSize * scale,
+            )
+        }.firstOrNull()
+        nativeBadges[tabIndex] = badge
+        pendingBadges = nativeBadges.filterNotNull()
+        badgeOverlay?.get()?.setBadges(pendingBadges)
+        if (nativeBadgeLogs < 12) {
+            nativeBadgeLogs++
+            android.util.Log.i("LiquidTabWeChatTop", "nativeBadge tab=$tabIndex clip=$clip " +
+                "matrix=${matrix.toShortString()} raw=${raw.size} badge=$badge")
+        }
     }
 
     // The shared host routes adapters that own their artwork through draw(),
