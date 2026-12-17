@@ -39,6 +39,10 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
     private var diagnosticDumps = 0
     private var lastDiagnosticAt = 0L
     private var lastShowBackground: Boolean? = null
+    private var lastToolbarWidth = -1
+    private var lastToolbarHeight = -1
+    private var lastHeaderWidth = -1
+    private var lastHeaderHeight = -1
 
     fun update(config: GlassConfig?, launcherPage: Int?, showBackground: Boolean) {
         if (config == null || !config.enabled) {
@@ -57,6 +61,16 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
         if (!toolbar.isShown || launcherPage !in 0..2) {
             layer.get()?.hide(immediately = launcherPage == 3)
             return
+        }
+        if (toolbar.width != lastToolbarWidth || toolbar.height != lastToolbarHeight ||
+            header.width != lastHeaderWidth || header.height != lastHeaderHeight) {
+            lastToolbarWidth = toolbar.width
+            lastToolbarHeight = toolbar.height
+            lastHeaderWidth = header.width
+            lastHeaderHeight = header.height
+            binding = null
+            android.util.Log.i(TAG, "rebind header=${header.width}x${header.height} " +
+                "toolbar=${toolbar.width}x${toolbar.height}")
         }
 
         val actions = binding?.takeIf { it.valid(toolbar) } ?: run {
@@ -217,6 +231,10 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
             found.add(Triple(view, icon, centerX))
         }
         if (found.isEmpty()) return null
+        if (found.size > 2) {
+            android.util.Log.i(TAG, "candidates=${found.size} " +
+                found.joinToString { (target, _, x) -> "${target.javaClass.simpleName}@$x" })
+        }
         val items = found.sortedBy { it.third }.takeLast(2).map { Action(it.first, it.second) }
         return Binding(items)
     }
