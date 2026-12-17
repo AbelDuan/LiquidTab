@@ -442,7 +442,7 @@ internal object WeChatChatToolbarGradient {
                         current.title.clear()
                         false
                     }
-                    current.actions?.update(current.config, selected, showActionGlass)
+                    current.actions?.update(current.config, selected, showActionGlass, current.baseColor)
                     return true
                 }
             })

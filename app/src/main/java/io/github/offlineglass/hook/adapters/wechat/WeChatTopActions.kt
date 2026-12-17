@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Matrix
+import android.graphics.drawable.ColorDrawable
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.PathInterpolator
@@ -44,7 +45,7 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
     private var lastHeaderWidth = -1
     private var lastHeaderHeight = -1
 
-    fun update(config: GlassConfig?, launcherPage: Int?, showBackground: Boolean) {
+    fun update(config: GlassConfig?, launcherPage: Int?, showBackground: Boolean, headerColor: Int) {
         if (config == null || !config.enabled) {
             dispose()
             return
@@ -135,7 +136,10 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
             android.util.Log.i(TAG, "box page=$launcherPage count=$visibleCount background=$showBackground " +
                 "x=${box.x} y=${box.y} w=${box.width} h=${box.height} alpha=$nativeAlpha")
         }
-        current.update(config, box, visibleCount, pressed, showBackground, showTint, immediately = returningFromProfile)
+        current.update(
+            config, box, visibleCount, pressed, showBackground, showTint, headerColor,
+            immediately = returningFromProfile,
+        )
         returningFromProfile = false
     }
 
@@ -264,6 +268,9 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
         private var backgroundOpacity = if (showBackground) 1f else 0f
         private var backgroundTarget = backgroundOpacity
         private var backgroundStart = backgroundOpacity
+        private val headerBacking = ColorDrawable(0)
+        private var headerColor = 0
+        private var headerBackingActive = false
         private var tintFraction = if (showTint) 1f else 0f
         private var tintTarget = tintFraction
         private var tintStart = tintFraction
@@ -323,6 +330,7 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
             header.clipChildren = false
             header.clipToPadding = false
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            background = headerBacking
             addView(panel, LayoutParams(0, 0))
         }
 
@@ -366,12 +374,15 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
 
         fun update(
             config: GlassConfig, box: Box, count: Int, pressed: Boolean, showBackground: Boolean, showTint: Boolean,
-            immediately: Boolean,
+            headerColor: Int, immediately: Boolean,
         ) {
             if (this.config != config) {
                 this.config = config
                 panel.refreshAdapterDerivedConfig()
             }
+            this.headerColor = headerColor
+            headerBackingActive = true
+            applyHeaderBacking()
             if (this.pressed != pressed) {
                 this.pressed = pressed
                 val scale = if (pressed) 1f + 4f / 48f else 1f
@@ -412,6 +423,7 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
         }
 
         private fun applyPanelOpacity() {
+            applyHeaderBacking()
             val opacity = ((current?.alpha ?: 0f) * backgroundOpacity * 255f).roundToInt()
             if (panelOpacity != opacity) {
                 panelOpacity = opacity
@@ -424,6 +436,23 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
             else sceneResume.update(panel, source = scene.get())
         }
 
+        /**
+         * The header is transparent so content can run under it while scrolled.
+         * At rest WeChat sometimes keeps a stale header from the previous
+         * parallel-window pane behind this window; an opaque rest backing hides
+         * it without affecting the glass capsule.
+         */
+        private fun applyHeaderBacking() {
+            val alpha = if (headerBackingActive) {
+                ((1f - backgroundOpacity) * 255f).roundToInt().coerceIn(0, 255)
+            } else 0
+            val color = (alpha shl 24) or (headerColor and 0x00FFFFFF)
+            if (headerBacking.color != color) {
+                headerBacking.color = color
+                invalidate()
+            }
+        }
+
         private fun animateScale(scale: Float, duration: Long) {
             panel.animate().scaleX(scale).scaleY(scale).setDuration(duration).setUpdateListener {
                 if (panelOpacity in 1..254) invalidate()
@@ -431,6 +460,8 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
         }
 
         fun hide(immediately: Boolean = false) {
+            headerBackingActive = false
+            applyHeaderBacking()
             sceneResume.suspend()
             if (immediately) {
                 if (current == null && target == null && panel.visibility == View.INVISIBLE) return
