@@ -7,6 +7,8 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -324,11 +326,37 @@ internal object WeiboDetailGlass {
             if (slotCount != 3) return false
             val action = binding.actions.getOrNull(index) ?: return false
             if (!action.isAttachedToWindow) return false
-            val handled = action.performClick()
-            android.util.Log.i("LiquidTabWbDetail", "tap action=$index click=$handled")
-            if (!handled) android.util.Log.w("LiquidTabWbDetail", "action $index performClick returned false")
+            var handled = action.performClick()
+            if (!handled) {
+                handled = dispatchNativeTouch(action)
+                android.util.Log.i("LiquidTabWbDetail", "tap action=$index click=false touch=$handled")
+            } else {
+                android.util.Log.i("LiquidTabWbDetail", "tap action=$index click=true")
+            }
+            if (!handled) android.util.Log.w("LiquidTabWbDetail", "action $index was not handled")
             host.invalidate()
             return handled
+        }
+    }
+
+    /**
+     * Weibo's like component owns an OnTouchListener (DetailLikeState) instead
+     * of an OnClickListener, so performClick() cannot start the like service.
+     * Deliver the same down/up pair to the still-attached native control.
+     */
+    private fun dispatchNativeTouch(view: View): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val x = (view.width / 2f).coerceAtLeast(1f)
+        val y = (view.height / 2f).coerceAtLeast(1f)
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = MotionEvent.obtain(now, now + 40L, MotionEvent.ACTION_UP, x, y, 0)
+        return try {
+            val downHandled = view.dispatchTouchEvent(down)
+            val upHandled = view.dispatchTouchEvent(up)
+            downHandled && upHandled
+        } finally {
+            down.recycle()
+            up.recycle()
         }
     }
 
