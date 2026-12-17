@@ -261,7 +261,13 @@ internal class WeChatNavigationState : AppNavigationState {
                 textSize = spec.textSize * scale,
             )
         }
-        pendingBadges = mapped
-        badgeOverlay?.get()?.setBadges(mapped)
+        if (mapped != pendingBadges) {
+            pendingBadges = mapped
+            badgeOverlay?.get()?.setBadges(mapped)
+            android.util.Log.i("LiquidTabWeChatTop", "badges raw=${raw.size} mapped=$mapped " +
+                "overlay=${badgeOverlay?.get()} host=${artworkHost.get()?.let {
+                    "${it.width}x${it.height}@${it.left},${it.top}"
+                }}")
+        }
     }
 }

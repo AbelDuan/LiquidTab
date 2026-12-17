@@ -31,6 +31,7 @@ internal class WeChatBadgeOverlay(context: Context, host: View) : View(context) 
     private val hostRef = WeakReference(host)
     private var badges: List<Badge> = emptyList()
     private var lastTransformSignature = Long.MIN_VALUE
+    private var lastDrawLog: String? = null
     private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.RED }
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -122,6 +123,12 @@ internal class WeChatBadgeOverlay(context: Context, host: View) : View(context) 
         val parentView = parent as? ViewGroup ?: return
         if (!badgeEnabled || !host.isShown || host.visibility != VISIBLE || host.alpha <= 0.001f) return
         if (host.parent !== parentView || badges.isEmpty()) return
+        val drawKey = "draw host=${host.left},${host.top} ${host.width}x${host.height} alpha=${host.alpha} " +
+            "badges=$badges"
+        if (drawKey != lastDrawLog) {
+            lastDrawLog = drawKey
+            android.util.Log.i("LiquidTabWeChatTop", drawKey)
+        }
         canvas.save()
         // Canvas origin is this overlay's own top-left, which may be inset by
         // the parent's padding; convert the sibling host's position into it.

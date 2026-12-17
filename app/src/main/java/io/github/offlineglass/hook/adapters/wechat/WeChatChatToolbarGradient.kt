@@ -30,6 +30,7 @@ internal object WeChatChatToolbarGradient {
     private val clippingOwners = WeakHashMap<ViewGroup, State>()
     private val lastWindowBind = WeakHashMap<View, Long>()
     private val diagnosticDumps = WeakHashMap<View, Int>()
+    private val overlayDiagnostics = WeakHashMap<View, Int>()
     private var applying = false
     private var bindingTypes: Pair<Class<*>, Class<*>>? = null
 
@@ -48,6 +49,24 @@ internal object WeChatChatToolbarGradient {
                 found = true
                 val parent = view.parent as? ViewGroup ?: continue
                 refresh(parent, types.first, types.second)
+            }
+            if (view is ViewGroup && view.javaClass.name == "androidx.appcompat.widget.ActionBarOverlayLayout") {
+                val count = overlayDiagnostics[view] ?: 0
+                if (count < 1) {
+                    overlayDiagnostics[view] = count + 1
+                    android.util.Log.i("LiquidTabWeChatTop", "overlay ${view.javaClass.name} kids=${view.childCount} " +
+                        "containerType=${types.first.name} containerLoader=${types.first.classLoader?.javaClass?.name}")
+                    for (index in 0 until view.childCount) {
+                        val child = view.getChildAt(index)
+                        val id = if (child.id == View.NO_ID) "" else runCatching {
+                            child.resources.getResourceEntryName(child.id)
+                        }.getOrDefault("#${child.id}")
+                        android.util.Log.i("LiquidTabWeChatTop", "overlay child[$index] ${child.javaClass.name} id=$id " +
+                            "container=${types.first.isInstance(child)} toolbar=${types.second.isInstance(child)} " +
+                            "sameLoader=${child.javaClass.classLoader === types.first.classLoader} " +
+                            "${child.width}x${child.height} kids=${(child as? ViewGroup)?.childCount ?: -1}")
+                    }
+                }
             }
             if (view is android.widget.AbsListView) continue
             if (view is ViewGroup) for (i in 0 until view.childCount) queue += view.getChildAt(i)
