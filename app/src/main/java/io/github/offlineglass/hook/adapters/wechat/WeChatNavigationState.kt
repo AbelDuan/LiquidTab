@@ -122,7 +122,7 @@ internal class WeChatNavigationState : AppNavigationState {
         }
         if (now < refreshBackdropUntil && host.isShown) host.postInvalidateOnAnimation()
         glass?.let { foldController.adjust(it, page, density, recentVisible) }
-        glass?.let { if (it.parent != null) ensureBadgeOverlay(it).enabled = enabled }
+        glass?.let { if (it.parent != null) ensureBadgeOverlay(it).badgeEnabled = enabled }
         visualOrchestrator.update(
             host, source, selected, enabled, density,
             foldController, contentTargetProbe, veilController, surfaceColor,

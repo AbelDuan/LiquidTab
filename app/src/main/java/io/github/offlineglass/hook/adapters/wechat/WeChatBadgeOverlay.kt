@@ -37,7 +37,7 @@ internal class WeChatBadgeOverlay(context: Context, host: View) : View(context) 
         isFakeBoldText = true
     }
 
-    var enabled: Boolean = true
+    var badgeEnabled: Boolean = true
         set(value) {
             if (field == value) return
             field = value
@@ -83,7 +83,7 @@ internal class WeChatBadgeOverlay(context: Context, host: View) : View(context) 
             if (visibility != INVISIBLE) visibility = INVISIBLE
             return
         }
-        val visible = enabled && host.isShown && host.visibility == VISIBLE && host.alpha > 0.001f
+        val visible = badgeEnabled && host.isShown && host.visibility == VISIBLE && host.alpha > 0.001f
         val wanted = if (visible) VISIBLE else INVISIBLE
         if (visibility != wanted) visibility = wanted
         if (alpha != host.alpha) alpha = host.alpha
@@ -120,10 +120,12 @@ internal class WeChatBadgeOverlay(context: Context, host: View) : View(context) 
     override fun onDraw(canvas: Canvas) {
         val host = hostRef.get() ?: return
         val parentView = parent as? ViewGroup ?: return
-        if (!enabled || !host.isShown || host.visibility != VISIBLE || host.alpha <= 0.001f) return
+        if (!badgeEnabled || !host.isShown || host.visibility != VISIBLE || host.alpha <= 0.001f) return
         if (host.parent !== parentView || badges.isEmpty()) return
         canvas.save()
-        canvas.translate(host.left.toFloat(), host.top.toFloat())
+        // Canvas origin is this overlay's own top-left, which may be inset by
+        // the parent's padding; convert the sibling host's position into it.
+        canvas.translate((host.left - left).toFloat(), (host.top - top).toFloat())
         canvas.concat(host.matrix)
         for (badge in badges) {
             canvas.drawCircle(badge.centerX, badge.centerY, badge.radius, circlePaint)
