@@ -325,6 +325,7 @@ internal object WeiboDetailGlass {
             val action = binding.actions.getOrNull(index) ?: return false
             if (!action.isAttachedToWindow) return false
             val handled = action.performClick()
+            android.util.Log.i("LiquidTabWbDetail", "tap action=$index click=$handled")
             if (!handled) android.util.Log.w("LiquidTabWbDetail", "action $index performClick returned false")
             host.invalidate()
             return handled
@@ -360,6 +361,7 @@ internal object WeiboDetailGlass {
             val assistant = binding.assistant
             if (!assistant.isAttachedToWindow) return false
             val handled = assistant.performClick()
+            android.util.Log.i("LiquidTabWbDetail", "tap assistant click=$handled")
             if (!handled) android.util.Log.w("LiquidTabWbDetail", "assistant performClick returned false")
             host.invalidate()
             return handled
@@ -507,9 +509,12 @@ internal object WeiboDetailGlass {
                 layer.addView(host, FrameLayout.LayoutParams(1, 1))
             }
 
-            // Draw above the feed and below the native toolbar, without moving its touch targets.
+            // Touch must reach the module-owned hosts before the native footer
+            // (which keeps consuming touches even while its children are
+            // invisible). Add the layer above its siblings; outside the hosts
+            // the layer consumes nothing, so page content stays interactive.
             layer.z = found.footer.z
-            found.page.addView(layer, found.page.indexOfChild(found.footer),
+            found.page.addView(layer,
                 RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
 
