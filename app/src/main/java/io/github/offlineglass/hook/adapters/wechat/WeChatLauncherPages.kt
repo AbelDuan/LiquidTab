@@ -13,19 +13,25 @@ internal object WeChatLauncherPages {
     private const val TASKBAR = "com.tencent.mm.plugin.taskbar.ui.TaskBarContainer"
 
     private val pagerStates = java.util.WeakHashMap<View, Int>()
-    private var currentItem: java.lang.reflect.Method? = null
+    private val currentItemMethods = java.util.WeakHashMap<Class<*>, java.lang.reflect.Method>()
+    private val hookedPagerTypes = java.util.WeakHashMap<Class<*>, Unit>()
 
     fun installPagerTransition(loader: ClassLoader) {
         val pager = Class.forName(PAGER, false, loader)
         val getter = pager.getMethod("getCurrentItem")
         check(getter.returnType == Int::class.javaPrimitiveType)
-        currentItem = getter
+        hookPagerType(pager)
+    }
+
+    private fun hookPagerType(pager: Class<*>) {
+        if (hookedPagerTypes.containsKey(pager)) return
+        hookedPagerTypes[pager] = Unit
         // WxViewPager owns this private transition writer. Public-only lookup
         // on CustomViewPager misses it even though getCurrentItem is public.
         val setter = generateSequence<Class<*>>(pager) { it.superclass }.mapNotNull { type ->
             runCatching { type.getDeclaredMethod("setScrollState", Int::class.javaPrimitiveType) }.getOrNull()
-        }.firstOrNull() ?: error("Missing native pager scroll-state writer")
-        check(setter.returnType == Void.TYPE && setter.declaringClass.isAssignableFrom(pager))
+        }.firstOrNull() ?: return
+        if (setter.returnType != Void.TYPE || !setter.declaringClass.isAssignableFrom(pager)) return
         io.github.offlineglass.hook.compat.XposedBridge.hookMethod(setter,
             object : io.github.offlineglass.hook.compat.XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
@@ -37,9 +43,12 @@ internal object WeChatLauncherPages {
             })
     }
 
-    fun selectedPage(pager: View): Int? = currentItem?.let { getter ->
-        runCatching { getter.invoke(pager) as? Int }.getOrNull()
-    }
+    fun selectedPage(pager: View): Int? = runCatching {
+        val type = pager.javaClass
+        hookPagerType(type)
+        val getter = currentItemMethods.getOrPut(type) { type.getMethod("getCurrentItem") }
+        getter.invoke(pager) as? Int
+    }.getOrNull()
 
     fun hasSettled(source: View?, selected: Int): Boolean {
         val parent = source?.parent as? ViewGroup ?: return true
