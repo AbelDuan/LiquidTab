@@ -153,13 +153,13 @@ internal object WeiboDetailGlass {
         val container = root.directChild("container") ?: return null
         val page = container.directChild("rootLayout") as? RelativeLayout ?: return null
         val viewport = page.directChild("secondFloorPullDownLayout") ?: return null
-        val footer = page.directChild("footerLayout") ?: return null
         val pager = viewport.directChild("firstFloorLayout")?.directChild("refreshLayout")
             ?.directChild("coordinatorLayout")?.directChild("viewpager") ?: return null
-        if (!footer.isShown || footer.width <= 0 || footer.height <= 0 ||
-            page.indexOfChild(viewport) >= page.indexOfChild(footer)) return null
 
-        val candidates = descendants(footer, 96) ?: return null
+        // Some post pages replace the base footer (the second-floor / full-screen
+        // presentation keeps the real controls in another direct page child).
+        // Find the visible native controls, then derive their owning container.
+        val candidates = descendants(page, 2048) ?: return null
         val actions = candidates.filter {
             it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailBottomComponentView" &&
                 it.isShown && it.width > 0 && it.height > 0
@@ -167,6 +167,8 @@ internal object WeiboDetailGlass {
         val row = actions.firstOrNull()?.parent as? ViewGroup ?: return null
         if (actions.size != 3 || actions.any { it.parent !== row }) return null
         val shell = row.parent as? ViewGroup ?: return null
+        val footer = chain(row).firstOrNull { it.parent === page } ?: return null
+        if (!footer.isShown || footer.width <= 0 || footer.height <= 0) return null
         val assistant = candidates.firstOrNull {
             it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailAiSearchView" &&
                 it.isShown && it.width > 0 && it.height > 0 &&
@@ -221,9 +223,19 @@ internal object WeiboDetailGlass {
                 WeiboHomeTopBinding.name(child) ?: child.javaClass.simpleName
             }
         }
+        val activeControls = descendants(root, 2048)?.filter {
+            it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailBottomComponentView" ||
+                it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailAiSearchView"
+        }?.take(8)?.joinToString("|") { view ->
+            val owners = chain(view).take(5).joinToString(">") {
+                WeiboHomeTopBinding.name(it) ?: it.javaClass.simpleName
+            }
+            "${view.javaClass.simpleName}:${view.width}x${view.height}:shown=${view.isShown}:$owners"
+        }
         return "container=${container != null} page=${page != null} " +
             "pageKids=[$pageKids] footer=${footer?.javaClass?.name} " +
-            "size=${footer?.width}x${footer?.height} footerKids=[$footerKids]"
+            "size=${footer?.width}x${footer?.height} footerKids=[$footerKids] " +
+            "controls=[$activeControls]"
     }
 
     private val bottomMaskNames = setOf("ai_comment_gradient_view", "bottom_mask", "bottomMaskView")
