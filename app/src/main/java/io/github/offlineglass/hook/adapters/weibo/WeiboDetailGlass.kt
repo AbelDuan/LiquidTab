@@ -34,7 +34,8 @@ import kotlin.math.roundToInt
 
 /**
  * The detail footer is redrawn here as a module-owned bar: a three-slot glass
- * capsule carrying the native action glyphs plus a 48dp round assistant button.
+ * capsule carrying the native action glyphs, plus the 48dp round assistant
+ * button when the post has one.
  * The native controls stay attached (and clickable through performClick) but
  * draw nothing themselves.
  */
@@ -134,7 +135,7 @@ internal object WeiboDetailGlass {
         val viewport: ViewGroup,
         val pager: ViewGroup,
         val footer: ViewGroup,
-        val assistant: View,
+        val assistant: View?,
         val actionRow: View,
         val actions: List<View>,
         val controls: List<View>,
@@ -159,10 +160,6 @@ internal object WeiboDetailGlass {
             page.indexOfChild(viewport) >= page.indexOfChild(footer)) return null
 
         val candidates = descendants(footer, 96) ?: return null
-        val assistant = candidates.singleOrNull {
-            it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailAiSearchView" &&
-                it.isShown && it.width > 0 && it.height > 0
-        } ?: return null
         val actions = candidates.filter {
             it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailBottomComponentView" &&
                 it.isShown && it.width > 0 && it.height > 0
@@ -170,15 +167,23 @@ internal object WeiboDetailGlass {
         val row = actions.firstOrNull()?.parent as? ViewGroup ?: return null
         if (actions.size != 3 || actions.any { it.parent !== row }) return null
         val shell = row.parent as? ViewGroup ?: return null
-        val left = chain(assistant).firstOrNull { it.parent === shell } ?: return null
-        if (left === row || left.width <= 0 || left.height <= 0 || row.width < row.height * 2) return null
-        val controls = listOf(assistant) + actions
+        val assistant = candidates.firstOrNull {
+            it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailAiSearchView" &&
+                it.isShown && it.width > 0 && it.height > 0 &&
+                chain(it).any { ancestor -> ancestor === shell }
+        }
+        if (assistant != null) {
+            val left = chain(assistant).firstOrNull { it.parent === shell } ?: return null
+            if (left === row || left.width <= 0 || left.height <= 0) return null
+        }
+        if (row.width < row.height * 2) return null
+        val controls = if (assistant != null) listOf(assistant) + actions else actions
         if (controls.any { control ->
                 control !is ViewGroup || (0 until control.childCount).none { control.getChildAt(it) is ImageView }
             }) return null
 
         // Only wrappers on the verified paths and named bottom masks are chrome.
-        val chrome = (listOf(assistant, row) + actions).flatMap { control ->
+        val chrome = (listOfNotNull(assistant, row) + actions).flatMap { control ->
             chain(control).takeWhile { it !== page }.toList()
         } + candidates.filter { view ->
             WeiboHomeTopBinding.name(view) in bottomMaskNames && view.width == footer.width &&
@@ -194,10 +199,31 @@ internal object WeiboDetailGlass {
             actionRow = row,
             actions = actions,
             controls = controls,
-            assistantIcon = primaryIcon(assistant),
+            assistantIcon = assistant?.let(::primaryIcon),
             actionIcons = actions.map(::primaryIcon),
             chrome = chrome.distinct(),
         )
+    }
+
+    private fun missingReport(root: FrameLayout): String {
+        val container = root.directChild("container")
+        val page = container?.directChild("rootLayout") as? RelativeLayout
+        val footer = page?.directChild("footerLayout")
+        val pageKids = page?.let { parent ->
+            (0 until parent.childCount).joinToString(",") { index ->
+                val child = parent.getChildAt(index)
+                WeiboHomeTopBinding.name(child) ?: child.javaClass.simpleName
+            }
+        }
+        val footerKids = footer?.let { parent ->
+            (0 until parent.childCount).joinToString(",") { index ->
+                val child = parent.getChildAt(index)
+                WeiboHomeTopBinding.name(child) ?: child.javaClass.simpleName
+            }
+        }
+        return "container=${container != null} page=${page != null} " +
+            "pageKids=[$pageKids] footer=${footer?.javaClass?.name} " +
+            "size=${footer?.width}x${footer?.height} footerKids=[$footerKids]"
     }
 
     private val bottomMaskNames = setOf("ai_comment_gradient_view", "bottom_mask", "bottomMaskView")
@@ -366,7 +392,7 @@ internal object WeiboDetailGlass {
         private fun icon(): ImageView? {
             val cached = iconView
             if (cached != null && cached.isAttachedToWindow && cached.drawable != null) return cached
-            val found = primaryIcon(binding.assistant) ?: cached
+            val found = binding.assistant?.let(::primaryIcon) ?: cached
             if (found != null && found !== cached) {
                 iconView = found
                 val drawable = found.drawable
@@ -386,7 +412,7 @@ internal object WeiboDetailGlass {
         override fun onHostFrame(host: View) = invalidateIfIconsChanged(host, listOf(icon()))
 
         override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
-            val assistant = binding.assistant
+            val assistant = binding.assistant ?: return false
             if (!assistant.isAttachedToWindow) return false
             val handled = assistant.performClick()
             android.util.Log.i("LiquidTabWbDetail", "tap assistant click=$handled")
@@ -429,6 +455,8 @@ internal object WeiboDetailGlass {
         private var closed = false
         private var logKey: String? = null
         private var barTop = 0
+        private var missingLogAt = 0L
+        private var missingLogs = 0
         private val origin = IntArray(2)
         private val location = IntArray(2)
         private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { update() }
@@ -452,7 +480,15 @@ internal object WeiboDetailGlass {
             if (closed) return
             val active = binding?.takeIf { layer.parent === it.page && it.isCurrent(root) } ?: run {
                 release()
-                val found = resolve(root) ?: return
+                val found = resolve(root) ?: run {
+                    val now = SystemClock.uptimeMillis()
+                    if (root.height > 0 && missingLogs < 4 && now - missingLogAt > 3000L) {
+                        missingLogAt = now
+                        missingLogs++
+                        android.util.Log.i("LiquidTabWbDetail", "missing " + missingReport(root))
+                    }
+                    return
+                }
                 val config = HookConfigReader.read(activity, activity.packageName)
                 if (!config.enabled) return
                 attach(found, config)
@@ -482,19 +518,25 @@ internal object WeiboDetailGlass {
             val gap = (12f * density).roundToInt()
             val side = (8f * density).roundToInt()
             val width = layer.width.takeIf { it > 0 } ?: active.page.width
-            val availableBar = width - side * 2 - gap - roundSize
+            val hasAssistant = active.assistant != null
+            val availableBar = if (hasAssistant) width - side * 2 - gap - roundSize else width - side * 2
             val barWidth = if (availableBar >= barHeight) minOf(naturalWidth, availableBar) else naturalWidth
-            val total = roundSize + gap + barWidth
-            val left = ((width - total) / 2).coerceAtLeast(side)
             val margin = glassHostBottomMarginPx(root, cfg)
             val mainTopRoot = root.height - margin - barHeight
             val roundTopRoot = mainTopRoot + (barHeight - roundSize) / 2
             val layerRect = bounds(layer)
             val mainTop = mainTopRoot - layerRect.top
             val roundTop = roundTopRoot - layerRect.top
-            place(layer.getChildAt(0), left, roundTop, roundSize, roundSize)
-            place(layer.getChildAt(1), left + roundSize + gap, mainTop, barWidth, barHeight)
-            barTop = minOf(mainTopRoot, roundTopRoot)
+            val left: Int
+            if (hasAssistant) {
+                left = ((width - (roundSize + gap + barWidth)) / 2).coerceAtLeast(side)
+                place(layer.getChildAt(0), left, roundTop, roundSize, roundSize)
+                place(layer.getChildAt(1), left + roundSize + gap, mainTop, barWidth, barHeight)
+            } else {
+                left = ((width - barWidth) / 2).coerceAtLeast(side)
+                place(layer.getChildAt(0), left, mainTop, barWidth, barHeight)
+            }
+            barTop = mainTopRoot
 
             val key = "$barWidth|$barHeight|$roundSize|$left|$mainTop|$roundTop|$margin"
             if (logKey != key) {
@@ -518,8 +560,7 @@ internal object WeiboDetailGlass {
         private fun attach(found: Binding, config: GlassConfig) {
             binding = found
             this.config = config
-            repeat(2) { index ->
-                val assistant = index == 0
+            fun addHost(assistant: Boolean) {
                 val host = GlassHostLayout(
                     activity,
                     config,
@@ -536,6 +577,8 @@ internal object WeiboDetailGlass {
                 }
                 layer.addView(host, FrameLayout.LayoutParams(1, 1))
             }
+            if (found.assistant != null) addHost(true)
+            addHost(false)
 
             // Touch must reach the module-owned hosts before the native footer
             // (which keeps consuming touches even while its children are
@@ -547,7 +590,7 @@ internal object WeiboDetailGlass {
         }
 
         private fun ensureNativeHidden(active: Binding) {
-            listOf(active.assistant, active.actionRow).forEach { view ->
+            listOfNotNull(active.assistant, active.actionRow).forEach { view ->
                 hiddenVisibility.getOrPut(view) { view.visibility }
                 if (view.visibility != View.INVISIBLE) view.visibility = View.INVISIBLE
             }
