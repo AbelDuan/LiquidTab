@@ -167,7 +167,7 @@ internal object WeiboDetailGlass {
         val row = actions.firstOrNull()?.parent as? ViewGroup ?: return null
         if (actions.size != 3 || actions.any { it.parent !== row }) return null
         val shell = row.parent as? ViewGroup ?: return null
-        val footer = chain(row).firstOrNull { it.parent === page } ?: return null
+        val footer = chain(row).firstOrNull { it.parent === page } as? ViewGroup ?: return null
         if (!footer.isShown || footer.width <= 0 || footer.height <= 0) return null
         val assistant = candidates.firstOrNull {
             it.javaClass.name == "com.sina.weibo.feed.detail.component.view.DetailAiSearchView" &&
