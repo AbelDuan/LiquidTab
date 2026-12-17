@@ -87,28 +87,43 @@ internal object WeiboDetailGlass {
         (0 until childCount).map(::getChildAt)
             .singleOrNull { WeiboHomeTopBinding.name(it) == name } as? ViewGroup
 
-    /** The largest drawable-bearing ImageView inside a native compound control. */
+    /**
+     * The largest drawable-bearing ImageView inside a native compound control.
+     * Some Weibo actions (the like envelope and the AI glyph) receive their
+     * drawable after the first layout, so keep an ImageView candidate even when
+     * its drawable is still null and re-resolve from the draw path.
+     */
     private fun primaryIcon(view: View): ImageView? {
-        val root = view as? ViewGroup ?: return (view as? ImageView)?.takeIf { it.drawable != null }
+        val root = view as? ViewGroup ?: return view as? ImageView
         var best: ImageView? = null
         var bestArea = 0
+        var fallback: ImageView? = null
+        var fallbackArea = 0
         val queue = ArrayDeque<View>()
         queue.add(root)
         while (queue.isNotEmpty()) {
             val current = queue.removeFirst()
-            if (current is ImageView && current.drawable != null) {
+            if (current is ImageView) {
                 val drawable = current.drawable
-                val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: current.width
-                val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: current.height
-                val area = width * height
-                if (area > bestArea) {
-                    bestArea = area
-                    best = current
+                if (drawable != null) {
+                    val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: current.width
+                    val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: current.height
+                    val area = width * height
+                    if (area > bestArea) {
+                        bestArea = area
+                        best = current
+                    }
+                } else {
+                    val area = current.width * current.height
+                    if (area > fallbackArea) {
+                        fallbackArea = area
+                        fallback = current
+                    }
                 }
             }
             if (current is ViewGroup) for (i in 0 until current.childCount) queue.add(current.getChildAt(i))
         }
-        return best
+        return best ?: fallback
     }
 
     private data class Binding(
@@ -265,13 +280,34 @@ internal object WeiboDetailGlass {
     }
 
     private class ActionState(binding: Binding) : HostState(binding) {
+        private val iconViews = arrayOfNulls<ImageView>(3).also { cache ->
+            binding.actionIcons.forEachIndexed { index, view ->
+                if (index < cache.size) cache[index] = view
+            }
+        }
+
+        private fun iconAt(index: Int): ImageView? {
+            val cached = iconViews[index]
+            if (cached != null && cached.isAttachedToWindow && cached.drawable != null) return cached
+            val found = primaryIcon(binding.actions[index]) ?: cached
+            if (found != null && found !== cached) {
+                iconViews[index] = found
+                val drawable = found.drawable
+                android.util.Log.i("LiquidTabWbDetail", "action$index icon=" +
+                    "${found.javaClass.name} id=${found.id} view=${found.width}x${found.height} " +
+                    "drawable=${drawable?.javaClass?.name} intrinsic=" +
+                    "${drawable?.intrinsicWidth}x${drawable?.intrinsicHeight}")
+            }
+            return found
+        }
+
         override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
             if (frame.slotCount != 3) return
             val box = minOf(24f * frame.density * frame.iconScale * frame.extraScale, frame.height * 0.56f)
             for (index in 0 until 3) {
                 drawGlyph(
                     canvas,
-                    binding.actionIcons.getOrNull(index),
+                    iconAt(index),
                     frame.channelCenter(index),
                     frame.height / 2f,
                     box,
@@ -279,7 +315,10 @@ internal object WeiboDetailGlass {
             }
         }
 
-        override fun onHostFrame(host: View) = invalidateIfIconsChanged(host, binding.actionIcons)
+        override fun onHostFrame(host: View) {
+            val sources = (0 until 3).map(::iconAt)
+            invalidateIfIconsChanged(host, sources)
+        }
 
         override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
             if (slotCount != 3) return false
@@ -293,12 +332,29 @@ internal object WeiboDetailGlass {
     }
 
     private class AssistantState(binding: Binding) : HostState(binding) {
-        override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
-            val box = minOf(26f * frame.density * frame.iconScale * frame.extraScale, frame.height * 0.6f)
-            drawGlyph(canvas, binding.assistantIcon, frame.width / 2f, frame.height / 2f, box)
+        private var iconView: ImageView? = binding.assistantIcon
+
+        private fun icon(): ImageView? {
+            val cached = iconView
+            if (cached != null && cached.isAttachedToWindow && cached.drawable != null) return cached
+            val found = primaryIcon(binding.assistant) ?: cached
+            if (found != null && found !== cached) {
+                iconView = found
+                val drawable = found.drawable
+                android.util.Log.i("LiquidTabWbDetail", "assistant icon=" +
+                    "${found.javaClass.name} id=${found.id} view=${found.width}x${found.height} " +
+                    "drawable=${drawable?.javaClass?.name} intrinsic=" +
+                    "${drawable?.intrinsicWidth}x${drawable?.intrinsicHeight}")
+            }
+            return found
         }
 
-        override fun onHostFrame(host: View) = invalidateIfIconsChanged(host, listOf(binding.assistantIcon))
+        override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
+            val box = minOf(26f * frame.density * frame.iconScale * frame.extraScale, frame.height * 0.6f)
+            drawGlyph(canvas, icon(), frame.width / 2f, frame.height / 2f, box)
+        }
+
+        override fun onHostFrame(host: View) = invalidateIfIconsChanged(host, listOf(icon()))
 
         override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
             val assistant = binding.assistant
