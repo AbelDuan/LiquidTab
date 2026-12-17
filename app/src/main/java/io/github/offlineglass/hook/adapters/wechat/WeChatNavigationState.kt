@@ -15,6 +15,9 @@ internal class WeChatNavigationState : AppNavigationState {
     private var badgeOverlay = java.lang.ref.WeakReference<WeChatBadgeOverlay>(null)
     private var badgeOwner = java.lang.ref.WeakReference<View>(null)
     private var pendingBadges: List<WeChatBadgeOverlay.Badge> = emptyList()
+    private var stateDrawLogs = 0
+    private var nativeDrawLogs = 0
+    private var lastBadgeSignature: String? = null
     private val sceneResume = WeChatGlassSceneResume()
     private var managerEnglishLabels = false
     private var selectedArtwork = false
@@ -187,6 +190,11 @@ internal class WeChatNavigationState : AppNavigationState {
     }
 
     override fun drawNativeNavigation(canvas: Canvas, source: ViewGroup, density: Float): Boolean {
+        if (nativeDrawLogs < 2) {
+            nativeDrawLogs++
+            android.util.Log.i("LiquidTabWeChatTop", "nativeDraw source=${source.width}x${source.height} " +
+                "matrix=${canvas.matrix.toShortString()}")
+        }
         tabsRenderer.draw(canvas, source, density, selectedArtwork = selectedArtwork, dark = artworkDark,
             managerEnglishLabels = managerEnglishLabels,
             iconOnly = artworkHost.get()?.config?.let { it.bottomBarIconOnly || it.iconOnly } == true)
@@ -194,6 +202,11 @@ internal class WeChatNavigationState : AppNavigationState {
     }
 
     override fun drawNativeNavigation(canvas: Canvas, source: ViewGroup, density: Float, forOptics: Boolean): Boolean {
+        if (nativeDrawLogs < 4) {
+            nativeDrawLogs++
+            android.util.Log.i("LiquidTabWeChatTop", "nativeDraw optics=$forOptics source=${source.width}x${source.height} " +
+                "matrix=${canvas.matrix.toShortString()}")
+        }
         tabsRenderer.draw(canvas, source, density, selectedArtwork = forOptics || selectedArtwork, dark = artworkDark,
             managerEnglishLabels = managerEnglishLabels,
             iconOnly = artworkHost.get()?.config?.let { it.bottomBarIconOnly || it.iconOnly } == true)
@@ -207,6 +220,11 @@ internal class WeChatNavigationState : AppNavigationState {
     override fun draw(canvas: Canvas, frame: io.github.offlineglass.hook.adapters.AdapterNavigationFrame) {
         managerEnglishLabels = frame.managerEnglishLabels
         val source = currentNavigationSource
+        if (stateDrawLogs < 4) {
+            stateDrawLogs++
+            android.util.Log.i("LiquidTabWeChatTop", "state.draw source=${source?.javaClass?.name} " +
+                "frame=${frame.width}x${frame.height} scale=${frame.extraScale}")
+        }
         if (source == null) {
             pendingBadges = emptyList()
             badgeOverlay?.get()?.setBadges(emptyList())
@@ -236,6 +254,8 @@ internal class WeChatNavigationState : AppNavigationState {
         existing?.let { (it.parent as? ViewGroup)?.removeView(it) }
         val overlay = WeChatBadgeOverlay(host.context, host)
         if (parent != null) parent.addView(overlay, WeChatBadgeOverlay.layoutParams(parent))
+        android.util.Log.i("LiquidTabWeChatTop", "badge overlay create parent=${parent?.javaClass?.name} " +
+            "host=${host.javaClass.name} ${parent?.width}x${parent?.height}")
         overlay.setBadges(pendingBadges)
         badgeOverlay = java.lang.ref.WeakReference(overlay)
         badgeOwner = java.lang.ref.WeakReference(host)
@@ -261,13 +281,14 @@ internal class WeChatNavigationState : AppNavigationState {
                 textSize = spec.textSize * scale,
             )
         }
+        val signature = "raw=${raw.size} mapped=$mapped overlay=${badgeOverlay?.get() != null}"
+        if (signature != lastBadgeSignature) {
+            lastBadgeSignature = signature
+            android.util.Log.i("LiquidTabWeChatTop", "badges $signature")
+        }
         if (mapped != pendingBadges) {
             pendingBadges = mapped
             badgeOverlay?.get()?.setBadges(mapped)
-            android.util.Log.i("LiquidTabWeChatTop", "badges raw=${raw.size} mapped=$mapped " +
-                "overlay=${badgeOverlay?.get()} host=${artworkHost.get()?.let {
-                    "${it.width}x${it.height}@${it.left},${it.top}"
-                }}")
         }
     }
 }
