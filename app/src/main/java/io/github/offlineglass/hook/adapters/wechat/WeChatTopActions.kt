@@ -164,48 +164,61 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
         val icon = WeakReference(icon)
     }
 
-    private class Binding(custom: RelativeLayout, outer: LinearLayout, row: LinearLayout, val items: List<Action>) {
-        private val custom = WeakReference(custom)
-        private val outer = WeakReference(outer)
-        private val row = WeakReference(row)
-
-        fun valid(toolbar: ViewGroup): Boolean {
-            val custom = custom.get() ?: return false
-            val outer = outer.get() ?: return false
-            val row = row.get() ?: return false
-            return custom.parent === toolbar && outer.parent === custom && row.parent === outer &&
-                row.childCount == items.size && items.all { action ->
-                    val target = action.target.get()
-                    target?.parent === row && action.icon.get()?.parent === target
-                }
+    private class Binding(val items: List<Action>) {
+        fun valid(toolbar: ViewGroup): Boolean = items.all { action ->
+            val target = action.target.get() ?: return@all false
+            val icon = action.icon.get() ?: return@all false
+            if (!target.isAttachedToWindow || !icon.isAttachedToWindow || icon.parent !== target) return@all false
+            var node: View? = target
+            while (node != null) {
+                if (node === toolbar) return@all true
+                node = node.parent as? View
+            }
+            false
         }
     }
 
     private fun findActions(toolbar: ViewGroup): Binding? {
-        // HomeUI installs a custom RelativeLayout containing the centered
-        // android title and a right-aligned horizontal row of native actions.
-        val title = toolbar.findViewById<View>(android.R.id.text1) ?: return null
-        return (0 until toolbar.childCount).asSequence().mapNotNull { index ->
-            val custom = toolbar.getChildAt(index) as? RelativeLayout ?: return@mapNotNull null
-            if (custom.findViewById<View>(android.R.id.text1) !== title) return@mapNotNull null
-            val outer = (0 until custom.childCount).asSequence().mapNotNull { custom.getChildAt(it) as? LinearLayout }
-                .filter { child ->
-                    val params = child.layoutParams as? RelativeLayout.LayoutParams ?: return@filter false
-                    params.getRule(RelativeLayout.ALIGN_PARENT_RIGHT) != 0 || params.getRule(RelativeLayout.ALIGN_PARENT_END) != 0
-                }.toList().singleOrNull() ?: return@mapNotNull null
-            if (outer.orientation != LinearLayout.HORIZONTAL || outer.childCount != 1) return@mapNotNull null
-            val row = outer.getChildAt(0) as? LinearLayout ?: return@mapNotNull null
-            if (row.orientation != LinearLayout.HORIZONTAL || row.childCount !in 1..2) return@mapNotNull null
-            val items = (0 until row.childCount).map { actionIndex ->
-                val target = row.getChildAt(actionIndex) as? ViewGroup ?: return@mapNotNull null
-                if (!target.hasOnClickListeners()) return@mapNotNull null
-                val icon = (0 until target.childCount).asSequence().mapNotNull { target.getChildAt(it) as? ImageView }
-                    .filter { it.javaClass.name == "com.tencent.mm.ui.widget.imageview.WeImageView" }
-                    .toList().singleOrNull() ?: return@mapNotNull null
-                Action(target, icon)
+        // 8.0.81 exposes the search and plus entries as MenuItem actionViews
+        // inside the toolbar's ActionMenuView. Older launchers nested the same
+        // roots inside the custom title RelativeLayout. Both are clickable
+        // RelativeLayout roots with one direct WeImageView and at most one
+        // badge ImageView, so discover them structurally instead of pinning a
+        // specific container class.
+        val toolbarLocation = IntArray(2)
+        toolbar.getLocationInWindow(toolbarLocation)
+        val found = ArrayList<Triple<ViewGroup, ImageView, Float>>()
+        val queue = ArrayDeque<View>()
+        queue.add(toolbar)
+        var visited = 0
+        while (queue.isNotEmpty() && visited++ < 640) {
+            val view = queue.removeFirst()
+            if (view is ViewGroup) for (index in 0 until view.childCount) queue.add(view.getChildAt(index))
+            if (view === toolbar || view !is ViewGroup) continue
+            if (!view.isShown || view.width <= 0 || view.height <= 0 || view.alpha <= .01f) continue
+            if (!view.hasOnClickListeners() || view.childCount !in 1..2) continue
+            var icon: ImageView? = null
+            var iconCount = 0
+            var other = false
+            for (index in 0 until view.childCount) {
+                val child = view.getChildAt(index)
+                if (child is ImageView && child.javaClass.name == "com.tencent.mm.ui.widget.imageview.WeImageView") {
+                    iconCount++
+                    icon = child
+                } else if (child !is ImageView) {
+                    other = true
+                }
             }
-            Binding(custom, outer, row, items)
-        }.toList().singleOrNull()
+            if (other || iconCount != 1 || icon == null) continue
+            val location = IntArray(2)
+            view.getLocationInWindow(location)
+            val centerX = location[0] - toolbarLocation[0] + view.width / 2f
+            if (centerX <= toolbar.width / 2f) continue
+            found.add(Triple(view, icon, centerX))
+        }
+        if (found.isEmpty()) return null
+        val items = found.sortedBy { it.third }.takeLast(2).map { Action(it.first, it.second) }
+        return Binding(items)
     }
 
     private data class Box(val x: Int, val y: Int, val width: Int, val height: Int, val alpha: Float) {
