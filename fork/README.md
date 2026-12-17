@@ -14,31 +14,34 @@
 | 分支/标签 | 用途 |
 | --- | --- |
 | `main` | 上游原样镜像，只用于 `git fetch upstream` 和对照，不直接构建 |
-| `custom` | 生产分支：`v2.1.2` + 我们的补丁，默认分支，CI 从这里出包 |
+| `custom` | 生产分支：`v3.0.1` + 我们的补丁，默认分支，CI 从这里出包 |
 | `custom-v*` | 我们自己的发布标签，推送后自动创建 GitHub Release |
 | `v*`（上游标签） | 上游每个版本的源码快照，`fork/upstream-base` 记录当前补丁基于哪个标签 |
 
 `fork/upstream-base` 是当前补丁栈的基线。同步上游时脚本会读它，并把补丁逐个 cherry-pick 到新 tag 上。
 
+> 当前（2026-12-17）：`custom` = 上游 `v3.0.1` + 54 个补丁，HEAD `dda5702e`（`patch=45`）。
+> 完整提交清单、77 个变更文件和下次同步的冲突提示见 [`PATCHES.md`](PATCHES.md)。
+
 ## 快速同步上游
 
-上游发新版本（比如 `v2.2`）后：
+上游发新版本（比如 `v3.0.2`）后：
 
 ```bash
 git remote add upstream https://github.com/big-dictator/LiquidTab.git  # 只需一次
 git fetch upstream --tags
-tools/sync-upstream.sh v2.2
+tools/sync-upstream.sh v3.0.2
 git push origin custom --follow-tags
 ```
 
 脚本会：
 
-1. 从 `v2.2` 建 `sync/v2.2` 分支；
-2. 把 `v2.1.2..custom` 的补丁逐个 cherry-pick 过去；
+1. 从 `v3.0.2` 建 `sync/v3.0.2` 分支；
+2. 把 `v3.0.1..custom` 的补丁逐个 cherry-pick 过去；
 3. 更新 `fork/upstream-base`；
 4. 把 `custom` 重置到同步结果（只在成功后执行）。
 
-有冲突时脚本会停下，保留 `sync/v2.2` 现场。按提示解决后 `git cherry-pick --continue`，再手工把 `custom` 指过去。**不要**用 GitHub 网页的 “Sync fork” 覆盖 `custom`。
+有冲突时脚本会停下，保留 `sync/v3.0.2` 现场。按提示解决后 `git cherry-pick --continue`，再手工把 `custom` 指过去。**不要**用 GitHub 网页的 “Sync fork” 覆盖 `custom`。
 
 补丁导出/重放：
 
