@@ -12,6 +12,9 @@ internal class WeChatNavigationState : AppNavigationState {
     override val persistentRestingIndicatorFill = true
     override val retainHiddenSourceFillWhileExpanded = false
     private val tabsRenderer = WeChatTabsRenderer()
+    private var badgeOverlay = java.lang.ref.WeakReference<WeChatBadgeOverlay>(null)
+    private var badgeOwner = java.lang.ref.WeakReference<View>(null)
+    private var pendingBadges: List<WeChatBadgeOverlay.Badge> = emptyList()
     private val sceneResume = WeChatGlassSceneResume()
     private var managerEnglishLabels = false
     private var selectedArtwork = false
@@ -119,6 +122,7 @@ internal class WeChatNavigationState : AppNavigationState {
         }
         if (now < refreshBackdropUntil && host.isShown) host.postInvalidateOnAnimation()
         glass?.let { foldController.adjust(it, page, density, recentVisible) }
+        glass?.let { if (it.parent != null) ensureBadgeOverlay(it).enabled = enabled }
         visualOrchestrator.update(
             host, source, selected, enabled, density,
             foldController, contentTargetProbe, veilController, surfaceColor,
@@ -143,6 +147,12 @@ internal class WeChatNavigationState : AppNavigationState {
         veilController.clearContacts()
         veilController.clearChatList()
         veilController.clearNavigationBlend()
+        badgeOverlay?.get()?.let { overlay ->
+            (overlay.parent as? ViewGroup)?.removeView(overlay)
+        }
+        badgeOverlay = java.lang.ref.WeakReference<WeChatBadgeOverlay>(null)
+        badgeOwner = java.lang.ref.WeakReference<View>(null)
+        pendingBadges = emptyList()
     }
 
     override fun transientPageAllowsNavigation(activity: android.app.Activity?): Boolean =
@@ -196,7 +206,13 @@ internal class WeChatNavigationState : AppNavigationState {
     // the LiquidTab surface.
     override fun draw(canvas: Canvas, frame: io.github.offlineglass.hook.adapters.AdapterNavigationFrame) {
         managerEnglishLabels = frame.managerEnglishLabels
-        val source = currentNavigationSource ?: return
+        val source = currentNavigationSource
+        if (source == null) {
+            pendingBadges = emptyList()
+            badgeOverlay?.get()?.setBadges(emptyList())
+            return
+        }
+        val badges = ArrayList<WeChatTabsRenderer.BadgeSpec>(4)
         canvas.save()
         val mainWidth = if (frame.glasmio) frame.width.toFloat()
             else frame.barLayout?.mainWidth ?: frame.width.toFloat()
@@ -206,7 +222,46 @@ internal class WeChatNavigationState : AppNavigationState {
         tabsRenderer.draw(canvas, source, frame.density, frame.iconScale * 1.15f,
             frame.hideSelectedForOptics || selectedArtwork, frame.darkGlass, frame.managerEnglishLabels,
             iconOnly = frame.iconOnly, hostHeight = frame.height.toFloat(), hostWidth = (mainWidth - 2f * inset).roundToInt(),
-            iconPixels = if (frame.glasmio) frame.glasmioIconPx else null)
+            iconPixels = if (frame.glasmio) frame.glasmioIconPx else null, badges = badges)
         canvas.restore()
+        publishBadges(badges, frame, mainWidth, inset)
+    }
+
+    private fun ensureBadgeOverlay(host: View): WeChatBadgeOverlay {
+        val parent = host.parent as? ViewGroup
+        val existing = badgeOverlay?.get()
+        if (existing != null && parent != null && existing.parent === parent && badgeOwner?.get() === host) {
+            return existing
+        }
+        existing?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        val overlay = WeChatBadgeOverlay(host.context, host)
+        if (parent != null) parent.addView(overlay, WeChatBadgeOverlay.layoutParams(parent))
+        overlay.setBadges(pendingBadges)
+        badgeOverlay = java.lang.ref.WeakReference(overlay)
+        badgeOwner = java.lang.ref.WeakReference(host)
+        return overlay
+    }
+
+    private fun publishBadges(
+        raw: List<WeChatTabsRenderer.BadgeSpec>,
+        frame: io.github.offlineglass.hook.adapters.AdapterNavigationFrame,
+        mainWidth: Float,
+        inset: Float,
+    ) {
+        val pivotX = mainWidth / 2f
+        val pivotY = frame.height / 2f
+        val scale = frame.extraScale
+        val translateX = (frame.barLayout?.mainLeft ?: 0f) + inset
+        val mapped = raw.map { spec ->
+            WeChatBadgeOverlay.Badge(
+                centerX = translateX + pivotX + (spec.centerX - pivotX) * scale,
+                centerY = pivotY + (spec.centerY - pivotY) * scale,
+                radius = spec.radius * scale,
+                text = spec.text,
+                textSize = spec.textSize * scale,
+            )
+        }
+        pendingBadges = mapped
+        badgeOverlay?.get()?.setBadges(mapped)
     }
 }

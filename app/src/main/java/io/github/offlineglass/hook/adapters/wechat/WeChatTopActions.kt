@@ -35,6 +35,10 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
     private var layer = WeakReference<ActionLayer>(null)
     private var nextDiscovery = 0L
     private var returningFromProfile = false
+    private var loggedUpdate = false
+    private var diagnosticDumps = 0
+    private var lastDiagnosticAt = 0L
+    private var lastShowBackground: Boolean? = null
 
     fun update(config: GlassConfig?, launcherPage: Int?, showBackground: Boolean) {
         if (config == null || !config.enabled) {
@@ -44,6 +48,11 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
         val header = container.get() ?: return
         val toolbar = toolbar.get() ?: return
         val pager = pager.get() ?: return
+        if (!loggedUpdate) {
+            loggedUpdate = true
+            android.util.Log.i(TAG, "update page=$launcherPage background=$showBackground " +
+                "toolbarShown=${toolbar.isShown} header=${header.javaClass.name} toolbar=${toolbar.javaClass.name}")
+        }
         if (launcherPage == 3) returningFromProfile = true
         if (!toolbar.isShown || launcherPage !in 0..2) {
             layer.get()?.hide(immediately = launcherPage == 3)
@@ -57,6 +66,12 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
             findActions(toolbar).also { binding = it }
         }
         if (actions == null) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (diagnosticDumps < 2 && now >= lastDiagnosticAt) {
+                diagnosticDumps++
+                lastDiagnosticAt = now + 1_500L
+                logTree("findActions=null", toolbar)
+            }
             layer.get()?.hide()
             return
         }
@@ -101,8 +116,31 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
             layer = WeakReference(it)
             header.addView(it, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
+        if (lastShowBackground != showBackground) {
+            lastShowBackground = showBackground
+            android.util.Log.i(TAG, "box page=$launcherPage count=$visibleCount background=$showBackground " +
+                "x=${box.x} y=${box.y} w=${box.width} h=${box.height} alpha=$nativeAlpha")
+        }
         current.update(config, box, visibleCount, pressed, showBackground, showTint, immediately = returningFromProfile)
         returningFromProfile = false
+    }
+
+    private fun logTree(label: String, root: View) {
+        val lines = ArrayList<String>()
+        fun walk(view: View, depth: Int) {
+            if (lines.size >= 90) return
+            val id = if (view.id == View.NO_ID) "" else runCatching {
+                view.resources.getResourceEntryName(view.id)
+            }.getOrDefault("#${view.id}")
+            lines.add("  ".repeat(depth) + "${view.javaClass.name} id=$id ${view.width}x${view.height} " +
+                "vis=${view.visibility} click=${view.isClickable} listeners=${view.hasOnClickListeners()} " +
+                "kids=${(view as? ViewGroup)?.childCount ?: -1}")
+            if (view is ViewGroup && depth < 6) {
+                for (index in 0 until minOf(view.childCount, 24)) walk(view.getChildAt(index), depth + 1)
+            }
+        }
+        walk(root, 0)
+        lines.forEach { android.util.Log.i(TAG, "$label $it") }
     }
 
     private fun actionOpacity(icon: View, header: View): Float {
@@ -460,6 +498,7 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
     }
 
     private companion object {
+        const val TAG = "LiquidTabWeChatTop"
         val MATERIAL = TopBarMaterialPolicy(TopBarRole.ACTION, heightDp = 44f, iconOnly = true, selectedAccent = false)
     }
 }

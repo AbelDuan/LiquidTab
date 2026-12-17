@@ -29,6 +29,7 @@ internal object WeChatChatToolbarGradient {
     private val primaryColors = WeakHashMap<View, Int>()
     private val clippingOwners = WeakHashMap<ViewGroup, State>()
     private val lastWindowBind = WeakHashMap<View, Long>()
+    private val diagnosticDumps = WeakHashMap<View, Int>()
     private var applying = false
     private var bindingTypes: Pair<Class<*>, Class<*>>? = null
 
@@ -40,15 +41,42 @@ internal object WeChatChatToolbarGradient {
         val queue = ArrayDeque<View>()
         queue += window
         var visited = 0
+        var found = false
         while (queue.isNotEmpty() && visited++ < 384) {
             val view = queue.removeFirst()
             if (types.first.isInstance(view)) {
+                found = true
                 val parent = view.parent as? ViewGroup ?: continue
                 refresh(parent, types.first, types.second)
             }
             if (view is android.widget.AbsListView) continue
             if (view is ViewGroup) for (i in 0 until view.childCount) queue += view.getChildAt(i)
         }
+        if (!found) {
+            val count = diagnosticDumps[window] ?: 0
+            if (count < 2) {
+                diagnosticDumps[window] = count + 1
+                logTree("bindWindow no ${types.first.simpleName}", window)
+            }
+        }
+    }
+
+    private fun logTree(label: String, root: View) {
+        val lines = ArrayList<String>()
+        fun walk(view: View, depth: Int) {
+            if (lines.size >= 120) return
+            val id = if (view.id == View.NO_ID) "" else runCatching {
+                view.resources.getResourceEntryName(view.id)
+            }.getOrDefault("#${view.id}")
+            lines.add("  ".repeat(depth) + "${view.javaClass.name} id=$id ${view.width}x${view.height} " +
+                "vis=${view.visibility} click=${view.isClickable} kids=${(view as? ViewGroup)?.childCount ?: -1}")
+            if (view is android.widget.AbsListView || view.javaClass.name.contains("RecyclerView")) return
+            if (view is ViewGroup && depth < 7) {
+                for (index in 0 until minOf(view.childCount, 28)) walk(view.getChildAt(index), depth + 1)
+            }
+        }
+        walk(root, 0)
+        lines.forEach { android.util.Log.i("LiquidTabWeChatTop", "$label $it") }
     }
 
     private class State(root: ViewGroup, container: ViewGroup, toolbar: ViewGroup, pager: View) {
@@ -290,15 +318,34 @@ internal object WeChatChatToolbarGradient {
         if (root.width <= 0 || root.height <= 0) return
         var state = states[root]?.takeIf { it.valid(root) }
         if (state == null) {
-            val pager = findLauncherPager(root) ?: return
+            val pager = findLauncherPager(root) ?: run {
+                val count = diagnosticDumps[root] ?: 0
+                if (count < 2) {
+                    diagnosticDumps[root] = count + 1
+                    logTree("refresh no pager", root)
+                }
+                return
+            }
             val candidates = (0 until root.childCount).mapNotNull { root.getChildAt(it) as? ViewGroup }
                 .filter { containerType.isInstance(it) }
-            val container = candidates.singleOrNull() ?: return
+            val container = candidates.singleOrNull() ?: run {
+                logTree("refresh containers=${candidates.size}", root)
+                return
+            }
             val toolbar = (0 until container.childCount).mapNotNull { container.getChildAt(it) as? ViewGroup }
-                .filter { toolbarType.isInstance(it) }.singleOrNull() ?: return
+                .filter { toolbarType.isInstance(it) }.singleOrNull() ?: run {
+                val count = diagnosticDumps[container] ?: 0
+                if (count < 2) {
+                    diagnosticDumps[container] = count + 1
+                    logTree("refresh no Toolbar", container)
+                }
+                return
+            }
             states[root]?.actions?.dispose()
             states[root]?.title?.clear()
             val installed = State(root, container, toolbar, pager)
+            android.util.Log.i("LiquidTabWeChatTop", "state container=${container.javaClass.name} " +
+                "toolbar=${toolbar.javaClass.name} pager=${pager.javaClass.name}")
             state = installed
             states[root] = state
             containers[container] = state

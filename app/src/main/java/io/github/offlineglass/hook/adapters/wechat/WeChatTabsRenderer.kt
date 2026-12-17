@@ -17,20 +17,25 @@ internal class WeChatTabsRenderer {
         val tab: ViewGroup,
     )
 
+    /**
+     * Badge geometry stays in the renderer's canvas space; the owner maps it to
+     * host space and draws it from the unclipped top overlay instead of the
+     * selection foreground pass.
+     */
+    data class BadgeSpec(
+        val centerX: Float,
+        val centerY: Float,
+        val radius: Float,
+        val text: String,
+        val textSize: Float,
+    )
+
     private var weChatCachedTabs: List<WeChatTabViews>? = null
     private var weChatTabsCacheSource: View? = null
     private var foregroundResources: android.content.res.Resources? = null
     private var foregroundColorId = 0
     private val textBounds = android.graphics.Rect()
     private val labelPaint = android.text.TextPaint()
-    private val badgePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        color = android.graphics.Color.RED
-    }
-    private val badgeTextPaint = android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        color = android.graphics.Color.WHITE
-        isFakeBoldText = true
-    }
-
     private fun belongsTo(view: View?, parent: ViewGroup): Boolean {
         var current = view ?: return true
         repeat(16) {
@@ -43,7 +48,7 @@ internal class WeChatTabsRenderer {
     fun draw(canvas: Canvas, source: ViewGroup, density: Float, configIconScale: Float = 1f,
              selectedArtwork: Boolean? = null, dark: Boolean = false, managerEnglishLabels: Boolean = false,
              iconOnly: Boolean = false, hostHeight: Float? = null, hostWidth: Int = source.width,
-             iconPixels: Float? = null) {
+             iconPixels: Float? = null, badges: MutableList<BadgeSpec>? = null) {
 
         var remaining = 256
         fun findTabs(root: ViewGroup, depth: Int = 0): List<ViewGroup>? {
@@ -299,7 +304,8 @@ internal class WeChatTabsRenderer {
 
 
 
-                // Draw notification badge if unread messages exist
+                // Badges are painted by the owner's top overlay so the
+                // selection foreground clip cannot cut or tint them.
 
                 val cnt = tc.badgeCount
 
@@ -318,20 +324,7 @@ internal class WeChatTabsRenderer {
 
                         val by = if (iconPixels != null) maxOf(br, baseY + br * .65f) else br + 6f * density
 
-                        canvas.drawCircle(bx, by, br, badgePaint)
-
-                        val cp = badgeTextPaint
-                        cp.textSize = cnt.textSize
-
-                        val cs = text.toString()
-
-                        val cw = cp.measureText(cs)
-
-                        val cx = bx - cw * 0.5f
-
-                        val cy = by + (cp.descent() - cp.ascent()) * 0.5f - cp.descent()
-
-                        canvas.drawText(cs, cx, cy, cp)
+                        badges?.add(BadgeSpec(bx, by, br, text.toString(), cnt.textSize))
 
                     }
 
@@ -343,4 +336,3 @@ internal class WeChatTabsRenderer {
 
     }
 }
-
