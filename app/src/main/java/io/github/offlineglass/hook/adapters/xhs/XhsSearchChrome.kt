@@ -37,34 +37,38 @@ internal class XhsSearchChrome(
     private val iconRect = Rect()
     private val bounds = Rect()
     private val hints = ArrayList<TextView>(2)
+    private data class Band(val top: Int, val right: Int, val bottom: Int, val extent: Int, val density: Float)
 
     fun suppress(hide: (View, Boolean) -> Unit) {
-        if (!icon.isAttachedToWindow || icon.width <= 0 || icon.height <= 0) return
-        reportPathOnce()
-        val d = icon.resources.displayMetrics.density
-
-        var layer = icon.parent as? ViewGroup
-        var depth = 0
-        while (layer != null && layer !== root && depth < 3) {
-            if (isDedicatedLayer(layer)) {
-                hide(layer, false)
-                report("layer", layer)
-                return
+        // 9.59 首页会把旧搜索图标层折叠成 0×0，但页内热词胶囊仍然显示。
+        // 层隐藏只在图标有尺寸时做，胶囊扫描不能跟着图标一起停掉。
+        if (icon.isAttachedToWindow && icon.width > 0 && icon.height > 0) {
+            reportPathOnce()
+            var layer = icon.parent as? ViewGroup
+            var depth = 0
+            while (layer != null && layer !== root && depth < 3) {
+                if (isDedicatedLayer(layer)) {
+                    hide(layer, false)
+                    report("layer", layer)
+                    break
+                }
+                layer = layer.parent as? ViewGroup
+                depth++
             }
-            layer = layer.parent as? ViewGroup
-            depth++
         }
 
         if (hints.any { !it.isAttachedToWindow } || hints.isEmpty()) {
             hints.clear()
             discoverHints(hints)
         }
+        val searchBand = currentBand() ?: return
         var hidden = 0
         for (text in hints) {
             if (!text.isAttachedToWindow) continue
-            // 小红书会复用这些 TextView：一屏滚动后，之前记下的「搜索…」胶囊可能已经
-            // 被贴上了笔记标题。落笔前按当前文案复核一次，否则会淡掉一条卡片标题。
-            if (!text.text?.toString()?.trim().orEmpty().startsWith("搜索")) continue
+            // 小红书会复用这些 TextView：一屏滚动后，之前记下的搜索胶囊可能已经
+            // 被贴上了笔记标题。落笔前按当前结构/文案复核一次，否则会淡掉一条卡片标题。
+            if (!isSearchHint(text, searchBand)) continue
+            if (text.alpha == 0f) continue
             hide(text, false)
             hideCaptionCapsule(text, hide)
             val box = (text.parent as? ViewGroup)?.takeIf { parent ->
@@ -84,14 +88,7 @@ internal class XhsSearchChrome(
      * qualifies. Our own glass hosts are AdapterOwnedOverlay and are skipped.
      */
     private fun discoverHints(out: MutableList<TextView>) {
-        if (tabs.width <= 0) return
-        val d = icon.resources.displayMetrics.density
-        tabs.getLocationInWindow(location)
-        val tabLeft = location[0]
-        val tabTop = location[1]
-        val tabRight = tabLeft + tabs.width
-        val tabBottom = tabTop + tabs.height
-        val band = maxOf(tabs.height * 2, (40f * d).toInt())
+        val band = currentBand() ?: return
         val pending = ArrayDeque<View>()
         pending.add(root)
         var budget = 600
@@ -100,21 +97,7 @@ internal class XhsSearchChrome(
             if (view === tabs || view === menu || view === icon) continue
             if (view is AdapterOwnedOverlay || view is GlassHostLayout) continue
             if (view is TextView) {
-                // 只认搜索入口的文案。新版把整条胶囊做成带圆角底的可点击容器，
-                // 底画在更外层，所以不再用「有没有底色」当判据 —— 那个判据会把
-                // 版式相近的卡片标题也当成搜索栏淡掉。
-                val label = view.text?.toString()?.trim().orEmpty()
-                if (!label.startsWith("搜索")) continue
-                if (!view.isShown || view.width <= 0) continue
-                if (view.width > root.width * .75f) continue
-                if (contains(view, tabs)) continue
-                view.getLocationInWindow(location)
-                val left = location[0]
-                val top = location[1]
-                val bottom = top + view.height
-                if (left < tabRight - (8f * d).toInt()) continue
-                if (bottom < tabTop - band || top > tabBottom + band) continue
-                if (view.text.toString().trim().length < 1) continue
+                if (!isSearchHint(view, band)) continue
                 out.add(view)
                 continue
             }
@@ -123,6 +106,42 @@ internal class XhsSearchChrome(
                 for (i in 0 until view.childCount) pending.add(view.getChildAt(i))
             }
         }
+    }
+
+    private fun currentBand(): Band? {
+        if (tabs.width <= 0) return null
+        tabs.getLocationInWindow(location)
+        val d = icon.resources.displayMetrics.density
+        val top = location[1]
+        return Band(
+            top = top,
+            right = location[0] + tabs.width,
+            bottom = top + tabs.height,
+            extent = maxOf(tabs.height * 2, (40f * d).toInt()),
+            density = d,
+        )
+    }
+
+    /**
+     * 9.59 moved the native search pill out of the icon's header layer and
+     * changed its text from "搜索…" to a clickable hot topic. Keep the old
+     * text match, but also recognize the pill structurally by the same
+     * top-band/right-of-tabs band that previously bounded hints.
+     */
+    private fun isSearchHint(view: View, band: Band): Boolean {
+        if (view !is TextView || !view.isShown || !view.isEnabled || view.width <= 0 || view.height <= 0) return false
+        if (view.width > root.width * .75f || contains(view, tabs)) return false
+        view.getLocationInWindow(location)
+        val left = location[0]
+        val top = location[1]
+        val bottom = top + view.height
+        if (left < band.right - (8f * band.density).toInt()) return false
+        if (bottom < band.top - band.extent || top > band.bottom + band.extent) return false
+        val label = view.text?.toString()?.trim().orEmpty()
+        if (label.startsWith("搜索")) return true
+        // The new pill is a clickable TextTokenCustomView showing a hot term;
+        // ordinary feed card titles live in recyclers and never reach here.
+        return view.isClickable && view.javaClass.name.endsWith(".TextTokenCustomView")
     }
 
     /** 把文案所在的胶囊一起淡出：沿父链走到「不再像胶囊」的那一层为止。 */
