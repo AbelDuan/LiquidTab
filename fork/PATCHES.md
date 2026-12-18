@@ -1,9 +1,9 @@
 # 补丁清单
 
 当前基线：上游 `v3.0.1`（`18961b312a9f8476117b233126dc3e8e9969b757`，见 [`upstream-base`](upstream-base)）。
-当前补丁级：`patch=45`，代码补丁头 `dda5702e`（后续文档提交同样在 `custom` 上，会随补丁栈一起同步）。
+当前补丁级：`patch=46`，代码补丁头 `2d64bf88`（后续文档提交同样在 `custom` 上，会随补丁栈一起同步）。
 
-代码补丁栈相对基线有 **54 个提交、77 个变更文件**。下面按主题列出全部提交；每个提交就是一个补丁，下次上游同步按提交顺序 cherry-pick。
+代码补丁栈相对基线有 **55 个代码提交**（另有 2 个文档提交；合计 57 个提交、78 个变更文件）。下面按主题列出全部提交；每个提交就是一个补丁，下次上游同步按提交顺序 cherry-pick。
 
 ## 构建与上游同步（5）
 
@@ -76,9 +76,10 @@
 - `f98db5b` `diag(market): log which binding step bails` — 诊断日志（可删）。
 - `4b754fd` `diag(market): log chrome binding and search dispatch` — 诊断日志（可删）。
 
-## 小红书（1）
+## 小红书（2）
 
 - `a1c0aa9` `fix(xhs): re-check the caption text before hiding it`
+- `2d64bf88` `fix(xhs): hide 9.59 hot-word search capsule` — 9.59 把胶囊移到页内浮层、旧图标层会折叠成 0×0、文案改为热词；层隐藏后不再提前返回，图标无尺寸时仍扫描胶囊，并识别顶栏带内、标签右侧的 clickable `TextTokenCustomView`。
 
 ## 米家（1）
 
@@ -87,7 +88,7 @@
 ## 下次同步注意
 
 - `fork/upstream-base` 必须是 git 可解析的标签名：当前为 `v3.0.1`。上游标签带 `v` 前缀，同步脚本中请传同样的 `v…` 名。
-- 先 `git fetch upstream --tags`，确认本地有 `v3.0.1`；脚本随后从 `v3.0.1..custom` 重放这 54 个提交。
+- 先 `git fetch upstream --tags`，确认本地有 `v3.0.1`；脚本随后从 `v3.0.1..custom` 重放这 55 个代码提交。
 - 最容易冲突的区域：`GlassHostLayout.kt`、`GlassInstaller.kt`、`TargetAdapter.kt`、`FeedNavigationCollapse.kt`、`hook/topbar/` 及顶栏几何相关的多个适配器；微博 `WeiboDetailGlass.kt` 和微信顶栏四个文件次之。
 - 诊断提交（`4b754fd`、`f98db5b`、`65ac818`、`4c0ffd2`、`1891b5f` 以及 `bd1f24f` 里的诊断段落）只写日志；同步冲突时可直接丢弃/合并，不影响功能。
 - `bd1f24f`、`dda5702` 的微信平行窗口修复已在 custom.45 安装，但真实平行窗口未完成复测；验证前先关闭并重开微信进程。
