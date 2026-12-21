@@ -13,6 +13,7 @@ import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
+import io.github.offlineglass.hook.adapters.NavigationReferenceWidth
 import io.github.offlineglass.hook.adapters.NavigationLabelLocalization
 import kotlin.math.max
 import kotlin.math.min
@@ -198,9 +199,11 @@ internal class JdArtwork {
     fun draw(canvas: Canvas, bar: AdapterNavigationFrame) {
         val current = frame ?: return
         if (bar.width <= 0 || bar.height <= 0 || bar.slotWidth <= 0f) return
+        if (current.width <= 0 || current.height <= 0) return
         val badgeFrame = badges
         val resources = drawing.get()
         val itemScale = bar.iconScale * bar.extraScale * CONTENT_SCALE
+        val referenceWidth = NavigationReferenceWidth.px(bar.context, current.width)
         val centerY = bar.height / 2f
         val badgeCenterY = centerY + BADGE_OFFSET_Y_DP * bar.density
         for ((visualIndex, index) in bar.enabledIndices.withIndex()) {
@@ -208,7 +211,8 @@ internal class JdArtwork {
             val centerX = 4f * bar.density + (visualIndex + 0.5f) * bar.slotWidth
             val selected = index == bar.selectedIndex
             val color = if (selected) 0xFFE02E24.toInt() else if (bar.darkGlass) Color.WHITE else 0xFF424242.toInt()
-            val baseScale = min(bar.slotWidth / item.slotWidth, bar.height.toFloat() / current.height) * itemScale
+            val referenceSlot = item.slotWidth.toFloat() * referenceWidth / current.width
+            val baseScale = min(bar.slotWidth / referenceSlot, bar.height.toFloat() / current.height) * itemScale
             if (bar.managerEnglishLabels && item.language != NavigationLabelLocalization.language) {
                 val text = NavigationLabelLocalization.localize("jd", item.label.text)
                 item.translated = Caption(text, Rect().also { item.labelPaint.getTextBounds(text, 0, text.length, it) })
@@ -238,7 +242,8 @@ internal class JdArtwork {
                 canvas.drawText(label.text, centerX, baseline, resources.labelPaint)
             }
             badgeFrame.getOrNull(index)?.let { badge ->
-                val scale = min(bar.slotWidth / badge.slotWidth, bar.height.toFloat() / badge.rowHeight) * itemScale
+                val referenceSlot = badge.slotWidth.toFloat() * referenceWidth / current.width
+                val scale = min(bar.slotWidth / referenceSlot, bar.height.toFloat() / badge.rowHeight) * itemScale
                 val left = centerX - badge.slotWidth * scale / 2f
                 val originY = badgeCenterY - badge.rowHeight * scale / 2f
                 resources.bounds.set(left + badge.bounds.left * scale, originY + badge.bounds.top * scale,

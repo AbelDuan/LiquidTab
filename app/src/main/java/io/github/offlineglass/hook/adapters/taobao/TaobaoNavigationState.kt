@@ -540,7 +540,12 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
         val sourceHeight = pixels?.height ?: currentHost?.adapterNavigationSource?.height ?: frame.height
         if (sourceWidth <= 0 || sourceHeight <= 0) return
         val nativeSlotWidth = sourceWidth / frame.slotCount.coerceAtLeast(1).toFloat()
+        val referenceWidth = io.github.offlineglass.hook.adapters.NavigationReferenceWidth.px(frame.context, sourceWidth)
+        val referenceSlotWidth = referenceWidth / frame.slotCount.coerceAtLeast(1).toFloat()
+        // Fallback bitmap path keeps the live row geometry; packaged slot artwork uses
+        // the outer-screen reference so tablet layouts do not shrink the glass icons.
         val scale = minOf(frame.slotWidth / nativeSlotWidth, frame.height / sourceHeight.toFloat()).coerceAtLeast(.0001f)
+        val fixedScale = minOf(frame.slotWidth / referenceSlotWidth, frame.height / sourceHeight.toFloat()).coerceAtLeast(.0001f)
         val dy = (frame.height - sourceHeight * scale) / 2f
         for ((visual, index) in frame.enabledIndices.withIndex()) {
             val left = 4f * frame.density + visual * frame.slotWidth
@@ -551,7 +556,7 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
             val artworkSelection = if (frame.hideSelectedForOptics) index
                 else if (frame.navigationOpticalMix > 0f) -1 else frame.selectedIndex
             if (fixed && artwork.drawFixedSlot(canvas, index, artworkSelection, frame.darkGlass,
-                    center, frame.height / 2f, minOf(nativeSlotWidth, sourceHeight.toFloat()) * scale * frame.extraScale,
+                    center, frame.height / 2f, minOf(nativeSlotWidth, sourceHeight.toFloat()) * fixedScale * frame.extraScale,
                     iconOnly = frame.iconOnly, iconPx = if (frame.glasmio) frame.glasmioIconPx * (24f / 28f) * frame.extraScale else 0f)) {
                 canvas.restoreToCount(saved)
                 continue
