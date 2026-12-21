@@ -21,7 +21,11 @@ internal object NavigationReferenceWidth {
         val density = context.resources.displayMetrics.density.takeIf { it > 0f } ?: return currentWidth
         val minimum = (currentWidth * 0.4f).coerceAtLeast(1f)
         var reference = currentWidth
-        for (display in manager.displays) {
+        // When unfolded the outer panel is disabled and default getDisplays()
+        // omits it; the "all including disabled" category still exposes the
+        // phone-width panel so both screens can use the same icon scale.
+        val displays = manager.getDisplays("android.hardware.display.category.ALL_INCLUDING_DISABLED")
+        for (display in displays) {
             val physicalWidth = display.mode?.physicalWidth ?: continue
             if (physicalWidth <= 0) continue
             // Ignore small virtual/casting displays; the foldable pair stays within this range.
