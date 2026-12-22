@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -60,12 +61,13 @@ internal fun rememberManagerPagerState(
 internal fun BoxScope.ManagerPagePager(
     pagerState: PagerState,
     modifier: Modifier = Modifier,
+    allowSwipe: Boolean = true,
     content: @Composable (ManagerPage) -> Unit,
 ) {
     val pages = ManagerPage.available
     HorizontalPager(
         state = pagerState,
-        userScrollEnabled = LocalManagerSliderGesture.current?.active != true,
+        userScrollEnabled = allowSwipe && LocalManagerSliderGesture.current?.active != true,
         modifier = modifier,
         // Three bounded root pages: retain adjacent state instead of rebuilding
         // entire glass/control trees on repeated bottom-bar switches.
@@ -93,7 +95,11 @@ internal fun ManagerPagerTopBar(
                         translationX = (index - pagerState.currentPage - pagerState.currentPageOffsetFraction) *
                             size.width * direction
                     }
-                    .then(if (index == activePage) Modifier else Modifier.semantics { hideFromAccessibility() }),
+                    .then(if (index == activePage) Modifier else Modifier.semantics { hideFromAccessibility() }
+                        .layout { measurable, constraints ->
+                            val header = measurable.measure(constraints)
+                            layout(header.width, constraints.minHeight) { header.place(0, 0) }
+                        }),
             ) {
                 content(page)
             }

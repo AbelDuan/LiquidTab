@@ -601,18 +601,19 @@ internal object SystemUiControlArrangement {
     }
 
     private fun plan(api: Api, panel: Panel, manager: Any, recycler: Any?, count: Int): Plan? {
-        val saved = arrangement ?: return null
+        val stored = arrangement ?: return null
         val view = panel.view.get() ?: return null
         val adapter = panel.adapter.get() ?: return null
         if (count !in 1..160 || view.width <= 0 || view.height <= 0 || view.rootView.width <= 0 ||
-            kotlin.math.abs(view.rootView.width - saved.board.width) > 2) {
-            panel.stage = "viewport-${view.width}x${view.height}-${view.rootView.width}-${saved.board.width}-$count"
+            kotlin.math.abs(view.rootView.width - stored.board.width) > 2) {
+            panel.stage = "viewport-${view.width}x${view.height}-${view.rootView.width}-${stored.board.width}-$count"
             return null
         }
         val entries = api.entries(adapter)
         if (entries.size != count) { panel.stage = "count-${entries.size}-$count"; return null }
         val nativeKeys = entries.mapNotNull { it.first }
         if (nativeKeys.distinct().size != nativeKeys.size) { panel.stage = "duplicate-roles"; return null }
+        val saved = if ("fusion" in nativeKeys) stored else stored.withoutDeviceCenter() ?: return null
         val fusion = saved.visible.firstOrNull { it.key == "fusion" }
         var supported = if (fusion?.fixedFusionColumns != null && !SystemUiFusionLayout.available(view.javaClass.classLoader)) {
             val full = saved.resizeFusion(4, fromLeft = false) ?: saved.resizeFusion(4, fromLeft = true) ?: return null
@@ -641,7 +642,30 @@ internal object SystemUiControlArrangement {
             .mapTo(HashSet()) { it.key }
         val layout = supported.withoutStacks(unavailable).includeNativeTiles(nativeKeys)
         if (layout.stacks.any { it.key in unavailable }) return null
-        val controls = layout.alignedControls().associateBy { it.key }
+        // The editor and the plugin can resolve the same dimensions at different
+        // densities. Project the saved grid once, before placing any holders.
+        val grid = layout.board.controls.firstOrNull { it.key == "fusion" }
+        val savedWidth = grid?.fusionSize?.fullWidth ?: grid?.width
+            ?: layout.board.width - 2 * layout.board.controls.minOf { it.x }
+        val margin = dimension(view, "control_center_universal_margin")
+        val available = view.width - 2 * margin
+        if (savedWidth <= 0 || available <= 0) return null
+        val scale = minOf(1f, available.toFloat() / savedWidth)
+        val controls = layout.alignedControls().associate { control ->
+            control.key to if (scale == 1f) control else {
+                val left = (control.x - (layout.board.width - savedWidth) / 2) * scale
+                val width = (control.width * scale).roundToInt().coerceAtLeast(1)
+                val height = (control.height * scale).roundToInt().coerceAtLeast(1)
+                if (width > available || left < -1f || left + width > available + 1f) return null
+                control.copy(
+                    x = left.roundToInt().coerceIn(0, available - width) + margin,
+                    y = layout.top + ((control.y - layout.top) * scale).roundToInt(),
+                    width = width, height = height, radius = control.radius * scale,
+                    fusionSize = control.fusionSize?.let { size -> size.copy(fullWidth = available,
+                        fullHeight = (size.fullHeight * scale).roundToInt(), fullRadius = size.fullRadius * scale) },
+                )
+            }
+        }
         val spreadRows = layout.spreadRows(entries.count { it.second })
         if (!nativeKeys.containsAll(listOf("brightness", "volume")) ||
             !controls.keys.containsAll(listOf("brightness", "volume"))) {
@@ -649,7 +673,7 @@ internal object SystemUiControlArrangement {
             return null
         }
         val origin = layout.top
-        val horizontal = (view.width - layout.board.width) / 2
+        val horizontal = if (scale == 1f) (view.width - layout.board.width) / 2 else 0
         val gap = (view.width * .035f).roundToInt()
         if (controls.values.any { it.x + horizontal < 0 || it.x + it.width + horizontal > view.width }) {
             panel.stage = "outside-panel-${view.width}"
@@ -673,7 +697,7 @@ internal object SystemUiControlArrangement {
                 head += height
             }
         }
-        head += dimension(view, "control_center_universal_margin")
+        head += margin
         var end = head
         val media = controls["media"] ?: layout.board.controls.firstOrNull { it.key == "media" }
         val mediaMetrics = if (layout.stacks.isNotEmpty()) ControlCenterMediaCardMetrics.read(view.resources) else null
