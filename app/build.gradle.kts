@@ -377,9 +377,12 @@ abstract class CompactGlasmioAssets : DefaultTask() {
             exclude("$icons/**")
         }
         runner.exec {
-            commandLine("py", "-3", "-X", "utf8", packer.get().asFile,
+            val launcher =
+                if (org.gradle.internal.os.OperatingSystem.current().isWindows) listOf("py", "-3")
+                else listOf("python3")
+            commandLine(launcher + listOf("-X", "utf8", packer.get().asFile,
                 sourceAssets.dir(icons).get().asFile, packedAssets.dir(icons).get().asFile,
-                sources.get().asFile)
+                sources.get().asFile))
         }
     }
 }
