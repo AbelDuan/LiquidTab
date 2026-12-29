@@ -94,7 +94,7 @@ internal class WeChatFoldController {
         val hostRoot = host.rootView as? ViewGroup
         val feed = hostRoot?.let(WeChatFoldPresentation::nativeFeed)
         val showDetachedButton = useDetachedButton && selected == 0 &&
-            feed?.canScrollVertically(-1) == true
+            feedCanScrollBack(feed)
         if (showDetachedButton != detachedTarget) {
             if (host.isShown && !recentVisible && host.isSelectionMotionRunning()) {
                 host.postInvalidateOnAnimation()
@@ -121,7 +121,7 @@ internal class WeChatFoldController {
             proxy.returnToTop = feed?.let { view -> { scrollToTop(view) } }
             positionButton(host, proxy)
             proxy.showAnimated()
-            proxy.isEnabled = proxy.returnToTop != null && feed?.canScrollVertically(-1) == true
+            proxy.isEnabled = proxy.returnToTop != null && feedCanScrollBack(feed)
             return
         }
 
@@ -294,6 +294,19 @@ internal class WeChatFoldController {
                 .invoke(feed, 0)
             true
         }.getOrDefault(false)
+
+    private fun feedCanScrollBack(feed: View?): Boolean {
+        val list = feed ?: return false
+        if (!list.canScrollVertically(-1)) return false
+        if (list is ViewGroup) {
+            val first = list.getChildAt(0) ?: return false
+            // WeChat's list can report canScrollVertically(true) while its
+            // first row is still at the list's top inset. Use the row's actual
+            // position so the button only appears after the feed has moved.
+            return first.top < list.paddingTop - 1
+        }
+        return true
+    }
 
     private fun logWeChatFoldDiag(message: String) {
 
