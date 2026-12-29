@@ -1,6 +1,7 @@
 package io.github.offlineglass.hook.adapters.wechat
 
 import android.app.Activity
+import android.app.UiModeManager
 import android.content.ContextWrapper
 import android.graphics.Color
 import android.graphics.Rect
@@ -125,6 +126,11 @@ internal object WeChatChatInsets {
         return context as? Activity
     }
 
+    private fun isGestureNavigation(activity: Activity): Boolean {
+        val manager = activity.getSystemService(UiModeManager::class.java) ?: return false
+        return manager.navigationMode == UiModeManager.NAVIGATION_MODE_GESTURE
+    }
+
     @Suppress("DEPRECATION")
     private fun navigationBottom(view: View, insets: WindowInsets?): Int {
         insets ?: return 0
@@ -149,6 +155,7 @@ internal object WeChatChatInsets {
         private var activity: Activity? = null
         private var owner: View? = null
         private var standaloneImmersed = false
+        private var standaloneAttached = false
         private var edgeChild: View? = null
         private var edgeWrapper: ViewGroup? = null
         private var edgeChecked = false
@@ -198,12 +205,22 @@ internal object WeChatChatInsets {
             activity = host
             changeOwner(container)
             observer = page.viewTreeObserver.also { it.addOnPreDrawListener(this) }
+            // The standalone ChattingUI is about to receive its first
+            // traversal. Apply the final window mode now, before that frame is
+            // measured, instead of from onPreDraw where requestApplyInsets
+            // produces a visible whole-window bounce.
+            if (container == null && isGestureNavigation(host)) {
+                standaloneAttached = true
+                provisionalGesture[page] = true
+                setStandaloneImmersed(host, true)
+            }
         }
 
         override fun onViewDetachedFromWindow(v: View) {
             restoreEdge()
             observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
             observer = null
+            standaloneAttached = false
             activity?.takeIf { standaloneImmersed }?.let { host ->
                 mainHandler.post { if (!page.isAttachedToWindow) setStandaloneImmersed(host, false) }
             }
@@ -238,7 +255,11 @@ internal object WeChatChatInsets {
             if (currentOwner == null) {
                 // An independent ChattingUI owns a separate window. Keep the
                 // same fitting through the IME animation while the feed is bound.
-                val active = page.isShown && page.height > 0 && usesGestureEdge(page, root)
+                val laidOut = page.isShown && page.height > 0
+                // Do not undo the attach-time mode before the first traversal
+                // has had a chance to measure this page.
+                if (standaloneAttached && !laidOut) return true
+                val active = laidOut && usesGestureEdge(page, root)
                 setStandaloneImmersed(host, active)
                 if (active) extendEdge(root, standalone = true) else restoreEdge()
                 return true
