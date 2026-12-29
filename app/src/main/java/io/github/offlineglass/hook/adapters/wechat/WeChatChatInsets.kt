@@ -29,6 +29,7 @@ internal object WeChatChatInsets {
     private val observed = WeakHashMap<View, Unit>()
     private val gestureFeeds = java.util.Collections.newSetFromMap(WeakHashMap<View, Boolean>())
     private val gestureReported = java.util.Collections.newSetFromMap(WeakHashMap<View, Boolean>())
+    private val provisionalGesture = WeakHashMap<View, Boolean>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private const val CHAT_LAYOUT = "com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout"
 
@@ -66,17 +67,18 @@ internal object WeChatChatInsets {
 
     /**
      * The composer reports the final gesture-edge decision on its first pre-draw.
-     * Before that report, derive the same condition from the live insets so the
-     * chat's first frame never applies then removes the native bottom strip.
+     * Before that report, derive the same condition once from the initial insets.
+     * Its value must stay stable while setting navigation-bar immersion changes
+     * window insets; re-reading those insets here creates a full-window bounce loop.
      */
     private fun usesGestureEdge(page: View, root: View): Boolean {
         if (gestureReported.contains(page)) return gestureFeeds.contains(page)
+        provisionalGesture[page]?.let { return it }
         val insets = root.rootWindowInsets ?: return false
-        return if (Build.VERSION.SDK_INT >= 30) {
+        val gestureEdge = Build.VERSION.SDK_INT >= 30 &&
             insets.getInsetsIgnoringVisibility(WindowInsets.Type.tappableElement()).bottom == 0
-        } else {
-            false
-        }
+        provisionalGesture[page] = gestureEdge
+        return gestureEdge
     }
 
     fun configure(decor: View, enabled: Boolean) {
