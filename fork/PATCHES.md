@@ -1,7 +1,7 @@
 # 补丁清单
 
 当前基线：上游 `v3.0.2`（`9fd118225845ec5cc7dad2a84209aff7d49b9dfa`，见 [`upstream-base`](upstream-base)）。
-当前补丁级：`patch=51`。2026-12-23 已将上游 `v3.0.2` 合并进 `custom`；本页下面的提交清单是 v3.0.1 时期的补丁栈记录，下一轮同步以 `v3.0.2..custom` 为实际增量。同步脚本会跳过 merge 提交 `95eb832b`，只重放非 merge 的补丁提交。
+当前补丁级：`patch=55`。2026-12-23 已将上游 `v3.0.2` 合并进 `custom`；本页下面的提交清单是 v3.0.1 时期的补丁栈记录，下一轮同步以 `v3.0.2..custom` 为实际增量。同步脚本会跳过 merge 提交 `95eb832b`，只重放非 merge 的补丁提交。
 
 代码补丁栈相对基线有 **55 个代码提交**（另有 2 个文档提交；合计 57 个提交、78 个变更文件）。下面按主题列出全部提交；每个提交就是一个补丁，下次上游同步按提交顺序 cherry-pick。
 
@@ -19,6 +19,9 @@
 - `bb1e8f84` `fix(sync): skip merge commits when replaying patches` — 下次同步重放补丁时跳过 `95eb832b` 这种上游同步 merge。
 - `27860358` `fix(wechat): hide native tab before its first draw` — 微信启动在 `LauncherUIBottomTabView.onLayout` 结束后、首帧绘制前就把原生底栏设为透明；安装成功后仍由玻璃宿主接管，安装失败时还原原始 alpha。
 - `5adda170` `fix(wechat): decide chat gesture edge on the first pre-draw` — 对话页在输入玻璃首次上报前，直接按当前窗口 inset 判断手势导航，首帧不再套用白底和额外底部内边距。
+- `17ac722c` `fix(wechat): stabilize gesture-edge decision during chat insets` — 首次按 inset 得到的手势导航判定会缓存，避免自己设置导航栏沉浸后重置 inset 造成整窗上下抖动。
+- `3643076c` `fix(wechat): stop the fold button leaking taps to navigation` — 底部独立折叠箭头与导航宿主重叠；异步状态未就绪时改为吞掉点击，并在 native action 存在时即可绑定，避免误触进入“我”。
+- `7f75a18b` `fix(wechat): use system navigation mode for early chat immersion` — 用 `SystemNavigationMode` 判定手势导航，在独立 ChattingUI 视图 attach 时先设置导航栏沉浸，避免首帧 pre-draw 才 requestApplyInsets 导致整窗顶部/底部重排闪烁。
 
 ## 共享层：几何、主题、唤醒（13）
 
