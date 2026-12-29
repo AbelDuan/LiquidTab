@@ -28,6 +28,7 @@ internal object WeChatChatInsets {
     private data class NativeInset(val width: Int, val height: Int, val bottom: Int)
     private val observed = WeakHashMap<View, Unit>()
     private val gestureFeeds = java.util.Collections.newSetFromMap(WeakHashMap<View, Boolean>())
+    private val gestureReported = java.util.Collections.newSetFromMap(WeakHashMap<View, Boolean>())
     private val mainHandler = Handler(Looper.getMainLooper())
     private const val CHAT_LAYOUT = "com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout"
 
@@ -59,7 +60,23 @@ internal object WeChatChatInsets {
     }
 
     fun setGestureFeed(page: View, enabled: Boolean) {
+        gestureReported.add(page)
         if (enabled) gestureFeeds.add(page) else gestureFeeds.remove(page)
+    }
+
+    /**
+     * The composer reports the final gesture-edge decision on its first pre-draw.
+     * Before that report, derive the same condition from the live insets so the
+     * chat's first frame never applies then removes the native bottom strip.
+     */
+    private fun usesGestureEdge(page: View, root: View): Boolean {
+        if (gestureReported.contains(page)) return gestureFeeds.contains(page)
+        val insets = root.rootWindowInsets ?: return false
+        return if (Build.VERSION.SDK_INT >= 30) {
+            insets.getInsetsIgnoringVisibility(WindowInsets.Type.tappableElement()).bottom == 0
+        } else {
+            false
+        }
     }
 
     fun configure(decor: View, enabled: Boolean) {
@@ -219,7 +236,7 @@ internal object WeChatChatInsets {
             if (currentOwner == null) {
                 // An independent ChattingUI owns a separate window. Keep the
                 // same fitting through the IME animation while the feed is bound.
-                val active = page.isShown && page.height > 0 && page in gestureFeeds
+                val active = page.isShown && page.height > 0 && usesGestureEdge(page, root)
                 setStandaloneImmersed(host, active)
                 if (active) extendEdge(root, standalone = true) else restoreEdge()
                 return true
@@ -227,7 +244,8 @@ internal object WeChatChatInsets {
             if (currentOwner.rootView !== root) return true
             val enabled = HookConfigReader.startupSnapshot("com.tencent.mm")?.enabled != false &&
                 immersiveRoots[root] != false
-            if (enabled && page.isShown && page.height > 0 && page in gestureFeeds) {
+            val gestureEdge = usesGestureEdge(page, root)
+            if (enabled && page.isShown && page.height > 0 && gestureEdge) {
                 extendEdge(root, standalone = false)
             } else if (edgeChecked) restoreEdge()
             if (!page.isShown || page.height <= 0 || root.height <= 0) {
@@ -241,7 +259,7 @@ internal object WeChatChatInsets {
             val ownedPadding = (retainedPadding ?: nativeBottom) - nativeBottom
             // The reconstructed composer keeps its own native input clearance.
             // Let its message scene reach the gesture area without the legacy fill.
-            val extra = if (enabled && page !in gestureFeeds) {
+            val extra = if (enabled && !gestureEdge) {
                 requiredPadding(host, root, currentOwner, ownedPadding)
             } else 0
             val target = nativeBottom + extra
