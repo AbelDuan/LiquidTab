@@ -8,6 +8,7 @@ import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 import java.lang.ref.WeakReference
+import java.util.WeakHashMap
 
 /** The package-ready loader can precede WeChat's application/patch loader. Wait for
  * a real activity, but hook before its onCreate inflates any chat or tab content. */
@@ -24,6 +25,25 @@ internal object WeChatUiStartup {
     private var boundContextLoader: ClassLoader? = null
     private var boundAppLoader: ClassLoader? = null
     private var boundActivityLoader: ClassLoader? = null
+    private val preHiddenTabAlpha = WeakHashMap<View, Float>()
+
+    /**
+     * Hide a native tab at the end of its layout, before the first draw.
+     * [GlassInstaller] consumes the saved alpha so a failed install can still
+     * roll the native bar back to its visible state.
+     */
+    fun preHideNativeTab(tab: ViewGroup) {
+        if (tab.alpha == 0f) return
+        val activity = WeChatChatInsets.activityOf(tab) ?: return
+        if (activity.javaClass.name != LAUNCHER) return
+        val enabled = HookConfigReader.cachedSnapshot(PACKAGE)?.enabled
+            ?: HookConfigReader.startupSnapshot(PACKAGE)?.enabled
+        if (enabled != true) return
+        preHiddenTabAlpha[tab] = tab.alpha
+        tab.alpha = 0f
+    }
+
+    fun takeOriginalTabAlpha(tab: View): Float? = preHiddenTabAlpha.remove(tab)
 
     fun start(packageLoader: ClassLoader, install: (ClassLoader) -> Unit) {
         if (installer != null) return

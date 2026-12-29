@@ -499,7 +499,8 @@ object GlassInstaller {
             ?: rawConfig.normalized()
         val qqBottomChrome = if (spec.key == "qq") findQqBottomChrome(navigation) else emptyList()
         val originalParentBackground = parent.background
-        val originalNavigationAlpha = navigation.alpha
+        val originalNavigationAlpha =
+            TargetAdapterRegistry.forSpec(spec)?.takeOriginalNavigationAlpha(navigation) ?: navigation.alpha
         val originalNavigationBackground = navigation.background
         val managesSourceAppearance = TargetAdapterRegistry.forSpec(spec)?.managesNavigationSourceAppearance == true
         val originalPadding = intArrayOf(

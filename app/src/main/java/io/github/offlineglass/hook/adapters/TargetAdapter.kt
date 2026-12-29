@@ -339,6 +339,8 @@ internal interface TargetAdapter {
     fun suppressNativeBottomChromeOnRebind(navigation: ViewGroup) = Unit
     fun prepareContentForInstall(content: ViewGroup) = Unit
     fun prepareNavigationSource(navigation: ViewGroup, density: Float) = Unit
+    /** Alpha captured before a layout-time pre-hide, for install rollback. */
+    fun takeOriginalNavigationAlpha(navigation: ViewGroup): Float? = null
     /** Return true when the adapter fully configured this source label. */
     fun configureSourceText(view: TextView, config: GlassConfig, density: Float): Boolean = false
     /** Return true when the adapter fully configured this source icon. */
@@ -876,6 +878,5 @@ internal object AdapterNavigationSearch {
         if (view.id == View.NO_ID) null else view.resources.getResourceEntryName(view.id)
     }.getOrNull()
 }
-
 
 

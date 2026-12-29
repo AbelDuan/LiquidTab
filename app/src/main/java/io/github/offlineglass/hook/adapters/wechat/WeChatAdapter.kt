@@ -7,6 +7,7 @@ import io.github.offlineglass.hook.compat.XposedBridge
 import io.github.offlineglass.hook.compat.XposedHelpers
 import io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage
 import io.github.offlineglass.hook.HookCoordinator
+import io.github.offlineglass.hook.NavigationFinder
 import io.github.offlineglass.hook.adapters.TargetAdapter
 import io.github.offlineglass.targets.TargetSpec
 
@@ -74,6 +75,9 @@ internal object WeChatAdapter : TargetAdapter {
     }
     override fun acceptsNavigationSource(navigation: ViewGroup): Boolean =
         navigation.javaClass.name == bottomTabClass
+
+    override fun takeOriginalNavigationAlpha(navigation: ViewGroup): Float? =
+        WeChatUiStartup.takeOriginalTabAlpha(navigation)
 
     override fun resolveNestedNavigation(navigation: ViewGroup): Pair<ViewGroup, Int>? {
         var owner = navigation.parent as? View
@@ -214,6 +218,14 @@ internal object WeChatAdapter : TargetAdapter {
             WeChatUiHooks.hookAllMethods(tabViewClass, "onLayout", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as? ViewGroup ?: return
+                    // Hide the native tab before this frame draws. Waiting for the
+                    // posted navigation scan leaves WeChat's white tab strip visible
+                    // for at least one frame on cold entry.
+                    if (view.alpha != 0f &&
+                        NavigationFinder.estimateSlotCount(view, spec) >= 2
+                    ) {
+                        WeChatUiStartup.preHideNativeTab(view)
+                    }
                     // LauncherUI replaces this view in-place after returning
                     // from chat/background. ScannerSession has already marked
                     // the old source installed, so a global-layout scan alone
@@ -235,5 +247,4 @@ internal object WeChatAdapter : TargetAdapter {
 
 
 }
-
 
