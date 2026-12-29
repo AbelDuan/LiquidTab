@@ -25,23 +25,24 @@
 
 ## 快速同步上游
 
-上游发新版本（比如 `v3.0.2`）后：
+上游发新版本（比如 `v3.0.3`）后：
 
 ```bash
 git remote add upstream https://github.com/big-dictator/LiquidTab.git  # 只需一次
 git fetch upstream --tags
-tools/sync-upstream.sh v3.0.2
+tools/sync-upstream.sh v3.0.3
 git push origin custom --follow-tags
 ```
 
 脚本会：
 
-1. 从 `v3.0.2` 建 `sync/v3.0.2` 分支；
-2. 把 `v3.0.1..custom` 的补丁逐个 cherry-pick 过去；
+1. 从 `v3.0.3` 建 `sync/v3.0.3` 分支；
+2. 把 `v3.0.2..custom` 里非 merge 的补丁逐个 cherry-pick 过去（上游同步产生的
+   `merge: sync upstream ...` 提交跳过，上游内容由新 tag 提供）；
 3. 更新 `fork/upstream-base`；
 4. 把 `custom` 重置到同步结果（只在成功后执行）。
 
-有冲突时脚本会停下，保留 `sync/v3.0.2` 现场。按提示解决后 `git cherry-pick --continue`，再手工把 `custom` 指过去。**不要**用 GitHub 网页的 “Sync fork” 覆盖 `custom`。
+有冲突时脚本会停下，保留 `sync/v3.0.3` 现场。按提示解决后 `git cherry-pick --continue`，再手工把 `custom` 指过去。**不要**用 GitHub 网页的 “Sync fork” 覆盖 `custom`。
 
 补丁导出/重放：
 

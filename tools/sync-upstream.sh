@@ -18,7 +18,9 @@ git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || {
 git rev-parse -q --verify "refs/heads/custom" >/dev/null || { echo "缺少 custom 分支" >&2; exit 1; }
 [ "$BASE" != "$TAG" ] || { echo "基线已经是 $TAG，无需同步" >&2; exit 1; }
 
-mapfile -t PATCHES < <(git rev-list --reverse "$BASE..custom")
+# 上游同步本身用 merge 提交（例如 95eb832b）；它包含新 tag 的整棵源码树，
+# 重放时跳过 merge，只 cherry-pick 我们在新基线上需要保留的补丁。
+mapfile -t PATCHES < <(git rev-list --reverse --no-merges "$BASE..custom")
 if [ "${#PATCHES[@]}" -eq 0 ]; then
   echo "custom 相对 $BASE 没有补丁，直接重置到 $TAG"
   git switch -c "sync/$TAG" "$TAG"
