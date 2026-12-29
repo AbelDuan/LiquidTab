@@ -216,12 +216,17 @@ internal object WeChatChatInsets {
         }
 
         override fun onViewDetachedFromWindow(v: View) {
-            restoreEdge()
+            val host = activity
+            val closing = host?.isFinishing == true || host?.isDestroyed == true
+            // A finishing ChattingUI is still visible during its exit
+            // transition. Restoring the navigation strip on this dead window
+            // makes the home list underneath sink for a frame.
+            if (!closing) restoreEdge()
             observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
             observer = null
             standaloneAttached = false
-            activity?.takeIf { standaloneImmersed }?.let { host ->
-                mainHandler.post { if (!page.isAttachedToWindow) setStandaloneImmersed(host, false) }
+            host?.takeIf { standaloneImmersed && !closing }?.let { closingHost ->
+                mainHandler.post { if (!page.isAttachedToWindow) setStandaloneImmersed(closingHost, false) }
             }
             changeOwner(null)
             activity = null

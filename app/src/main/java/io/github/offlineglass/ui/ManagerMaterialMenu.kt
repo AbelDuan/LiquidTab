@@ -272,7 +272,7 @@ internal fun ManagerShortcutMenu(
     content: @Composable (selected: String, openMenu: () -> Unit) -> Unit,
 ) {
     if (target.key == "wechat") {
-        val items = listOf("无", "折叠置顶聊天")
+        val items = listOf("无", "返回顶部")
         val selected = if (config.wechatDetachedFoldButton) 1 else 0
         ManagerAnchoredPopup(
             settings = settings,

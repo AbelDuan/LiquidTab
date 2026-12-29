@@ -43,6 +43,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
     private var collapsed: Boolean? = null
     private var arrowAnimation: android.animation.ValueAnimator? = null
     var togglePinnedChats: (() -> Boolean)? = null
+    var returnToTop: (() -> Boolean)? = null
     private var pressedPlanB = false
 
     fun setFoldState(next: Boolean?) {
@@ -79,7 +80,11 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
         planB = enabled
         arrowAnimation?.cancel()
         collapsed = null
-        if (enabled) contentDescription = "收起置顶聊天"
+        if (enabled) {
+            contentDescription = "返回顶部"
+            arrowRotation = 0f
+            arrowTarget = 0f
+        }
         animate().cancel()
         visibilityTarget = false
         alpha = 0f
@@ -120,6 +125,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
         clickTarget = null
         beforeClick = null
         togglePinnedChats = null
+        returnToTop = null
     }
 
     fun hideWithHost() {
@@ -380,7 +386,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
     override fun performClick(): Boolean {
         if (!isEnabled) return false
         if (planB) {
-            if (togglePinnedChats?.invoke() != true) return false
+            if (returnToTop?.invoke() != true) return false
             super.performClick()
             return true
         }
@@ -475,7 +481,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
                     event.x >= width - inset || event.y >= height - inset) return false
 
                 if (planB) {
-                    pressedPlanB = isEnabled && togglePinnedChats != null
+                    pressedPlanB = isEnabled && returnToTop != null
                     downX = event.x
                     downY = event.y
                     moved = false

@@ -91,7 +91,10 @@ internal class WeChatFoldController {
         }
         val useDetachedButton = host.config.wechatDetachedFoldButton &&
             host.width > host.height * 2 + DETACHED_GAP_DP * density
-        val showDetachedButton = useDetachedButton && selected == 0
+        val hostRoot = host.rootView as? ViewGroup
+        val feed = hostRoot?.let(WeChatFoldPresentation::nativeFeed)
+        val showDetachedButton = useDetachedButton && selected == 0 &&
+            feed?.canScrollVertically(-1) == true
         if (showDetachedButton != detachedTarget) {
             if (host.isShown && !recentVisible && host.isSelectionMotionRunning()) {
                 host.postInvalidateOnAnimation()
@@ -106,25 +109,19 @@ internal class WeChatFoldController {
         }
 
         if (detachedTarget) {
-            val root = host.rootView as? ViewGroup ?: return
+            val root = hostRoot ?: return
             restoreAllWeChatFoldBarTranslations()
             weChatFoldBarTarget = null
-            val action = WeChatFoldPresentation.nativeAction(root)
             val proxy = obtainProxy(host) ?: return
             proxy.setPlanB(true)
-            proxy.configure(host, null, WeChatFoldPresentation.nativeFeed(root))
+            proxy.configure(host, null, feed)
             proxy.clickTarget = null
             proxy.beforeClick = null
-            val collapsed = action?.state()
-            proxy.setFoldState(collapsed)
-            // The native state is resolved asynchronously from WeChat's
-            // helper; keeping the action bound lets the detached button
-            // consume a tap while that read is pending instead of leaking
-            // it to the navigation host underneath.
-            proxy.togglePinnedChats = if (selected == 0 && action != null) action.onToggle else null
+            proxy.togglePinnedChats = null
+            proxy.returnToTop = feed?.let { view -> { scrollToTop(view) } }
             positionButton(host, proxy)
             proxy.showAnimated()
-            proxy.isEnabled = proxy.togglePinnedChats != null
+            proxy.isEnabled = proxy.returnToTop != null && feed?.canScrollVertically(-1) == true
             return
         }
 
@@ -164,7 +161,7 @@ internal class WeChatFoldController {
 
 
 
-        val root = host.rootView as? ViewGroup ?: return
+        val root = hostRoot ?: return
 
         // Throttle the expensive view-tree search, but update the translation
 
@@ -290,6 +287,13 @@ internal class WeChatFoldController {
         if (abs(view.translationY - base) > 0.5f) view.translationY = base
 
     }
+
+    private fun scrollToTop(feed: View): Boolean =
+        runCatching {
+            feed.javaClass.getMethod("smoothScrollToPosition", Int::class.javaPrimitiveType)
+                .invoke(feed, 0)
+            true
+        }.getOrDefault(false)
 
     private fun logWeChatFoldDiag(message: String) {
 
