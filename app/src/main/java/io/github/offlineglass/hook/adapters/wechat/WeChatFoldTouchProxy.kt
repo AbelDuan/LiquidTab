@@ -459,7 +459,12 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
 
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!isEnabled) return false
+        if (!isEnabled) {
+            // The detached fold button overlaps the navigation host's "Me"
+            // slot. A disabled but visible proxy must not leak the tap to that
+            // host; consume it until the native fold action is available.
+            return visibility == View.VISIBLE
+        }
 
         when (event.actionMasked) {
 

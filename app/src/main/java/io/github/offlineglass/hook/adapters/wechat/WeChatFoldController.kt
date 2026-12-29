@@ -117,7 +117,11 @@ internal class WeChatFoldController {
             proxy.beforeClick = null
             val collapsed = action?.state()
             proxy.setFoldState(collapsed)
-            proxy.togglePinnedChats = if (selected == 0 && collapsed != null) action.onToggle else null
+            // The native state is resolved asynchronously from WeChat's
+            // helper; keeping the action bound lets the detached button
+            // consume a tap while that read is pending instead of leaking
+            // it to the navigation host underneath.
+            proxy.togglePinnedChats = if (selected == 0 && action != null) action.onToggle else null
             positionButton(host, proxy)
             proxy.showAnimated()
             proxy.isEnabled = proxy.togglePinnedChats != null
@@ -547,4 +551,3 @@ internal class WeChatFoldController {
     }
 
 }
-
