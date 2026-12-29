@@ -27,6 +27,9 @@ internal object WeChatUiStartup {
     private var boundActivityLoader: ClassLoader? = null
     private val preHiddenTabAlpha = WeakHashMap<View, Float>()
 
+    internal fun secondaryUiEnabled(): Boolean =
+        HookConfigReader.startupSnapshot(PACKAGE)?.wechatSecondaryUi == true
+
     /**
      * Hide a native tab at the end of its layout, before the first draw.
      * [GlassInstaller] consumes the saved alpha so a failed install can still
@@ -91,6 +94,7 @@ internal object WeChatUiStartup {
         if (activity.packageName != PACKAGE || activity.isFinishing || activity.isDestroyed || installing) return false
         if (!activity.javaClass.name.startsWith("$PACKAGE.")) return false
         val launcher = activity.javaClass.name == LAUNCHER
+        if (!launcher && !secondaryUiEnabled()) return false
         val previous = installedLoader
         if (previous != null) {
             if (!launcher || previous === activity.classLoader) return true
@@ -148,6 +152,8 @@ internal object WeChatUiStartup {
     }
 
     fun onNavigationScan(window: View) {
+        val activity = WeChatChatInsets.activityOf(window)
+        if (activity != null && activity.javaClass.name != LAUNCHER && !secondaryUiEnabled()) return
         if (installedLoader == null) attempt("navigation owner") { WeChatChatInsets.activityOf(window)?.let(::resume) }
         attempt("toolbar") { WeChatChatToolbarGradient.bindWindow(window) }
     }
@@ -172,7 +178,7 @@ internal object WeChatUiStartup {
         // reproduce all three classes. Keep the last good registrations then.
         attempt("navigation types") { ensureNavigation(activity, tab, pager) }
         bindPager(activity, pager)
-        attempt("embedded chat") { WeChatChatRecovery.embedded(activity, tab, pager) }
+        if (secondaryUiEnabled()) attempt("embedded chat") { WeChatChatRecovery.embedded(activity, tab, pager) }
     }
 
     private fun ensureNavigation(activity: Activity, tab: ViewGroup, pager: ViewGroup) {

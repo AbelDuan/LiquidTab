@@ -151,6 +151,7 @@ object ConfigContract {
     const val KEY_SPOTIFY_PROGRESS_FILL = "spotify_progress_fill"
     const val KEY_WECHAT_DETACHED_FOLD_BUTTON = "wechat_fold_plan_b" // Preserve the saved switch on upgrade.
     const val KEY_WECHAT_REBUILD_MENU = "wechat_rebuild_menu"
+    const val KEY_WECHAT_SECONDARY_UI = "wechat_secondary_ui"
     const val KEY_APPLE_MUSIC_CLASSIC_ACCENT = "apple_music_classic_accent"
     const val KEY_MI_HEALTH_SIMPLIFY_MINE = "mi_health_simplify_mine"
     const val KEY_MI_HEALTH_IOS_ICONS = "mi_health_ios_icons"

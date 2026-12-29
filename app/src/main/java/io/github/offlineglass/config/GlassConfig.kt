@@ -172,6 +172,8 @@ data class GlassConfig(
     val sidebarGlassBlurDp: Float = SidebarGlassSettings.DEFAULT_BLUR,
     val sidebarGlassRefractionRangeDp: Float = SidebarGlassSettings.DEFAULT_REFRACTION_RANGE,
     val sidebarGlassRefractionStrengthPercent: Float = SidebarGlassSettings.DEFAULT_REFRACTION_STRENGTH,
+    /** Second-level WeChat surfaces (chats, moments, profiles, settings). */
+    val wechatSecondaryUi: Boolean = false,
 ) {
     internal val glasmioFace = GlasmioFace(
         glasmioTransparency, glasmioDiffusionFill, glasmioBlendWeight, glasmioDarkRollOff, glasmioBlurRadius,
@@ -441,6 +443,7 @@ data class GlassConfig(
         putBoolean(ConfigContract.KEY_SPOTIFY_PROGRESS_FILL, value.spotifyProgressFill)
         putBoolean(ConfigContract.KEY_WECHAT_DETACHED_FOLD_BUTTON, value.wechatDetachedFoldButton)
         putBoolean(ConfigContract.KEY_WECHAT_REBUILD_MENU, value.wechatRebuildMenu)
+        putBoolean(ConfigContract.KEY_WECHAT_SECONDARY_UI, value.wechatSecondaryUi)
         putBoolean(ConfigContract.KEY_APPLE_MUSIC_CLASSIC_ACCENT, value.appleMusicClassicAccent)
         putBoolean(ConfigContract.KEY_X_AUTO_HIDE_BAR, value.xAutoHideBar)
         putBoolean(ConfigContract.KEY_MI_HEALTH_SIMPLIFY_MINE, value.miHealthSimplifyMine)
@@ -613,6 +616,7 @@ data class GlassConfig(
                 spotifyProgressFill = bundle.getBoolean(ConfigContract.KEY_SPOTIFY_PROGRESS_FILL, true),
                 wechatDetachedFoldButton = bundle.getBoolean(ConfigContract.KEY_WECHAT_DETACHED_FOLD_BUTTON, false),
                 wechatRebuildMenu = bundle.getBoolean(ConfigContract.KEY_WECHAT_REBUILD_MENU, false),
+                wechatSecondaryUi = bundle.getBoolean(ConfigContract.KEY_WECHAT_SECONDARY_UI, false),
                 appleMusicClassicAccent = bundle.getBoolean(ConfigContract.KEY_APPLE_MUSIC_CLASSIC_ACCENT),
                 xAutoHideBar = bundle.getBoolean(ConfigContract.KEY_X_AUTO_HIDE_BAR, false),
                 miHealthSimplifyMine = bundle.getBoolean(ConfigContract.KEY_MI_HEALTH_SIMPLIFY_MINE, true),

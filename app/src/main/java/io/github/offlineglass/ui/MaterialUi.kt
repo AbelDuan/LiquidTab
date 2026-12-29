@@ -1231,6 +1231,9 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
                         ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->
                             ListItem(headlineContent = { Text("独立快捷键") }, supportingContent = { Text(selected) }, modifier = Modifier.clickable { openMenu() }, trailingContent = { Icon(Icons.Filled.ChevronRight, null) })
                         }
+                        MaterialSwitchRow("二级界面修改", "默认关闭，仅保留首页改造；开启后聊天、朋友圈、资料页、设置页等二级界面也使用 LiquidTab。修改后需重开微信。", config.wechatSecondaryUi) {
+                            actions.setAppConfig(target.packageName, config.copy(wechatSecondaryUi = it))
+                        }
                         MaterialSwitchRow("重构菜单", "点击聊天加号展开图文列表，保留键盘", config.wechatRebuildMenu) { actions.setAppConfig(target.packageName, config.copy(wechatRebuildMenu = it)) }
                     }
                 } else ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->

@@ -1180,6 +1180,12 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                         ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->
                             ArrowPreference(title = "独立快捷键", summary = selected, onClick = openMenu)
                         }
+                        SwitchPreference(
+                            title = "二级界面修改",
+                            summary = "默认关闭，仅保留首页改造；开启后聊天、朋友圈、资料页、设置页等二级界面也使用 LiquidTab。修改后需重开微信。",
+                            checked = config.wechatSecondaryUi,
+                            onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(wechatSecondaryUi = it)) },
+                        )
                         SwitchPreference(title = "重构菜单", summary = "点击聊天加号展开图文列表，保留键盘", checked = config.wechatRebuildMenu, onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(wechatRebuildMenu = it)) })
                     }
                 } else ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->

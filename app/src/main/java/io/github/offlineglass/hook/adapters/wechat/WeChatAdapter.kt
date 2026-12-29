@@ -106,6 +106,7 @@ internal object WeChatAdapter : TargetAdapter {
         // Auxiliary native repairs must never prevent the navigation host from loading.
         var failed = 0
         var changed = 0
+        val secondaryUi = WeChatUiStartup.secondaryUiEnabled()
         listOf<Pair<String, () -> Unit>>(
             "chat insets" to { WeChatChatInsets.install(loader) },
             "chat composer glass" to { WeChatChatComposerGlass.install(loader) },
@@ -134,7 +135,7 @@ internal object WeChatAdapter : TargetAdapter {
             "launcher pager transition" to { WeChatLauncherPages.installPagerTransition(loader) },
             "fold banner" to { WeChatFoldPresentation.install(loader) },
             "native frost" to { installWeChatNativeFrostSuppression(loader, spec) },
-        ).forEach { (name, install) ->
+        ).filterNot { (name, _) -> !secondaryUi && isSecondaryPageHook(name) }.forEach { (name, install) ->
             runCatching { if (WeChatUiHooks.bind(name, loader, install)) changed++ }.onFailure {
                 failed++
                 android.util.Log.e("LiquidTabWeChatTop", "WeChat $name contract installation failed", it)
@@ -143,6 +144,10 @@ internal object WeChatAdapter : TargetAdapter {
         }
         XposedBridge.log("[LiquidTab][WeChat] UI registration changed=$changed exceptions=$failed")
     }
+
+    private fun isSecondaryPageHook(name: String): Boolean =
+        (name.startsWith("chat ") && name != "chat toolbar gradient") ||
+            name in setOf("moments top gradient", "preference cards", "friend profile", "group details")
 
     private val frostProperties = listOf(
         Triple("getFrostedEnabled", "setFrostedEnabled", false),
@@ -247,4 +252,3 @@ internal object WeChatAdapter : TargetAdapter {
 
 
 }
-
