@@ -1,7 +1,6 @@
 package io.github.offlineglass.hook.adapters.wechat
 
 import android.app.Activity
-import android.app.UiModeManager
 import android.content.ContextWrapper
 import android.graphics.Color
 import android.graphics.Rect
@@ -19,6 +18,7 @@ import android.view.WindowInsets
 import io.github.offlineglass.hook.GlassInstaller
 import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.compat.XC_MethodHook
+import io.github.offlineglass.config.SystemNavigationMode
 import java.util.WeakHashMap
 
 /** Keep navigation spacing local to the active conversation layout. */
@@ -127,8 +127,7 @@ internal object WeChatChatInsets {
     }
 
     private fun isGestureNavigation(activity: Activity): Boolean {
-        val manager = activity.getSystemService(UiModeManager::class.java) ?: return false
-        return manager.navigationMode == UiModeManager.NAVIGATION_MODE_GESTURE
+        return !SystemNavigationMode.usesNavigationKeys(activity)
     }
 
     @Suppress("DEPRECATION")
