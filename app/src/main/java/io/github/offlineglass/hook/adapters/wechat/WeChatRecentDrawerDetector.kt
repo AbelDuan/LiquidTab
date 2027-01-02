@@ -1,162 +1,71 @@
 package io.github.offlineglass.hook.adapters.wechat
 
+import android.app.Activity
 import android.graphics.Rect
-import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
-import android.util.Log
-import de.robv.android.xposed.XposedBridge
+import java.lang.ref.WeakReference
 
+/** Native recent-page detection; the host owns both visibility animations. */
 internal class WeChatRecentDrawerDetector {
-    private var lastWeChatRecentProbeAt = 0L
-    private var weChatRecentDrawerOpen = false
-    private companion object {
-        const val PROBE_INTERVAL_MS = 120L
-        const val SIDE_SLACK_DP = 32f
-        const val MAX_VISITED = 4096
-        const val MAX_DEPTH = 24
+    private var panel = WeakReference<View>(null)
+
+    private var lastMissRoot = WeakReference<View>(null)
+    private var nextProbeAt = 0L
+    private val visibleBounds = Rect()
+
+    fun isVisible(activity: Activity?, minimumVisibleFraction: Float = 0.25f): Boolean =
+        visibleHeightFraction(activity?.window?.decorView as? ViewGroup) >= minimumVisibleFraction
+
+    fun visibleHeightFraction(root: ViewGroup?): Float {
+        if (root == null || !root.isAttachedToWindow || root.height <= 0) return 0f
+        val cached = panel.get()
+        if (cached != null && cached.isAttachedToWindow && cached.rootView === root) {
+            return visibleHeightFraction(cached, root, visibleBounds)
+        }
+        val now = android.os.SystemClock.uptimeMillis()
+        if (lastMissRoot.get() === root && now < nextProbeAt) return 0f
+        remaining = 4096
+        val found = findPanel(root, 0)
+        if (found != null) {
+            nextProbeAt = 0L
+            panel = WeakReference(found)
+            return visibleHeightFraction(found, root, visibleBounds)
+        }
+        if (lastMissRoot.get() !== root) lastMissRoot = WeakReference(root)
+        nextProbeAt = now + 48L
+        return 0f
     }
 
-    fun update(host: View, source: ViewGroup?, density: Float) {
+    private var remaining = 0
 
-        if (host.width <= 0 || host.height <= 0) return
-
-        val root = host.rootView as? ViewGroup ?: return
-
-        val now = SystemClock.uptimeMillis()
-
-        if (now - lastWeChatRecentProbeAt >= PROBE_INTERVAL_MS) {
-
-            lastWeChatRecentProbeAt = now
-
-            val open = scan(root, host, source, density)
-
-            if (open != weChatRecentDrawerOpen) {
-
-                weChatRecentDrawerOpen = open
-
-                // Entering the pull-down "recent" surface should hide LiquidTab;
-
-                // coming back to the chat list shows it again.
-
-                host.visibility = if (open) View.GONE else View.VISIBLE
-
-                XposedBridge.log(
-
-                    "[OfflineGlass][WeChatRecent] drawer=$open host=${
-
-                        if (open) "hidden" else "shown"
-
-                    }",
-
-                )
-
+    private fun findPanel(view: View, depth: Int): View? {
+        remaining--
+        if (view.javaClass.name == "com.tencent.mm.plugin.taskbar.ui.TaskBarContainer") return view
+        if (view is ViewGroup && depth < 40) {
+            // The desktop is a list header. Do not walk individual conversation cells.
+            for (index in 0 until desktopChildCount(view)) {
+                if (remaining <= 0) break
+                findPanel(view.getChildAt(index), depth + 1)?.let { return it }
             }
-
         }
-
+        return null
     }
 
+    companion object {
+        internal fun desktopChildCount(view: ViewGroup): Int =
+            if (view is android.widget.ListView &&
+                view.javaClass.name == "com.tencent.mm.ui.conversation.ConversationListView") {
+                (view.headerViewsCount - view.firstVisiblePosition).coerceIn(0, view.childCount)
+            } else view.childCount
 
+        internal fun isExpanded(view: View, root: View, minimumVisibleFraction: Float, bounds: Rect): Boolean =
+            visibleHeightFraction(view, root, bounds) >= minimumVisibleFraction
 
-    /**
-
-     * WeChat's chat list, when scrolled to the very top and pulled down, can
-
-     * show a "recent" surface as a full-width panel covering the upper screen.
-
-     * Detect that panel by shape: a visible full-width container whose top edge
-
-     * sits in the upper band, tall enough to be a surface rather than a row,
-
-     * and not part of the native tab row. Bleeds the hit view's class into the
-
-     * log so it can be pinned down precisely on first confirmation.
-
-     */
-
-    private fun scan(root: ViewGroup, host: View, source: ViewGroup?, density: Float): Boolean {
-
-        val screenH = root.height
-
-        val screenW = root.width
-
-        if (screenH <= 0 || screenW <= 0) return false
-
-        val topMin = (screenH * 0.20f).toInt()
-
-        val topMax = (screenH * 0.50f).toInt()
-
-        val minH = (screenH * 0.18f).toInt()
-
-        val minW = screenW - (SIDE_SLACK_DP * density).toInt()
-
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += root to 0
-
-        var visited = 0
-
-        while (stack.isNotEmpty() && visited++ < MAX_VISITED) {
-
-            val (view, depth) = stack.removeLast()
-
-            if (view === host || view.visibility != View.VISIBLE) continue
-
-            val rect = Rect()
-
-            if (view is ViewGroup && view.getGlobalVisibleRect(rect) &&
-
-                rect.width() >= minW && rect.height() >= minH &&
-
-                rect.top in topMin..topMax &&
-
-                !isDescendantOf(view, source) &&
-
-                !isDescendantOf(source ?: host, view) &&
-
-                !isDescendantOf(host, view) &&
-
-                (view.background != null || view.foreground != null || view.elevation > 0f)
-
-            ) {
-
-                android.util.Log.i(
-
-                    "LiquidTab",
-
-                    "wechat recent drawer hit ${view.javaClass.name} rect=$rect",
-
-                )
-
-                return true
-
-            }
-
-            if (view is ViewGroup && depth < MAX_DEPTH) {
-
-                for (index in 0 until view.childCount) {
-
-                    stack += view.getChildAt(index) to (depth + 1)
-
-                }
-
-            }
-
+        private fun visibleHeightFraction(view: View, root: View, bounds: Rect): Float {
+            if (!view.isShown || view.alpha <= 0.01f || root.height <= 0) return 0f
+            if (!view.getGlobalVisibleRect(bounds) || bounds.width() < root.width * 0.75f) return 0f
+            return bounds.height().toFloat() / root.height
         }
-
-        return false
-
-    }
-
-    private fun isDescendantOf(view: View, ancestor: View?): Boolean {
-        if (ancestor == null) return false
-        var current = view.parent
-        while (current is View) {
-            if (current === ancestor) return true
-            current = current.parent
-        }
-        return false
     }
 }
-

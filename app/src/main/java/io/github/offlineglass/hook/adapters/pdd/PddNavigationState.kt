@@ -2,49 +2,176 @@ package io.github.offlineglass.hook.adapters.pdd
 
 import android.graphics.Bitmap
 import android.graphics.BlendMode
-import android.graphics.BlendModeColorFilter
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.Rect
-import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.RelativeLayout
 import android.widget.TextView
 import android.os.SystemClock
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
-import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Pinduoduo's five-slot artwork, badge separation and native shell ownership. */
 internal class PddNavigationState : AppNavigationState {
-    private val itemPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val staticItems = arrayOfNulls<Bitmap>(5)
-    private val badgeItems = arrayOfNulls<Bitmap>(5)
+    private val artwork = PddTabArtwork()
     private var activeHost: GlassHostLayout? = null
     private var selectedIndex = 0
-    private var lastOpticalSelection = -1
+    private var tabs: PddTabs? = null
+    private var retryTabsAt = 0L
+    private var lastTabsSource: ViewGroup? = null
+    private val selection = PddSelection()
+    private val recheckSelection = Runnable { activeHost?.postInvalidateOnAnimation() }
+    private var shell: NativeShell? = null
+    private var lastShellProbe = 0L
+    private var lastShellSource: ViewGroup? = null
+    private var reportedShellMismatch = false
     private var mainContent: View? = null
-    private var originalMainHeight = 0
-    private var originalMainBottomMargin = 0
-    private var nativeInsetRemoved = false
+    private var originalMainBottomMargin: Int? = null
+    private var originalMainHeight: Int? = null
+    private val promotionBackdrop = PddPromotionBackdrop()
+    private val transitionOptics = PddTransitionOptics()
+    private var promotionHandoffUntil = 0L
+    private var leavingPromotion = false
     private val topActionBaseTranslations = java.util.WeakHashMap<View, Float>()
     private var topActionTarget: View? = null
     private var lastTopActionProbe = 0L
+    private val actionLocation = IntArray(2)
+    private val topActionNames = android.util.SparseArray<Boolean>()
+
+    private fun boundTabs(source: ViewGroup?): PddTabs? {
+        tabs?.takeIf { it.matches(source) }?.let { return it }
+        val now = SystemClock.uptimeMillis()
+        if (tabs == null && source === lastTabsSource && now < retryTabsAt) return null
+        lastTabsSource = source
+        clearSelectionRequest()
+        val bound = PddTabs.bind(source)
+        tabs = bound
+        if (bound == null) {
+            if (retryTabsAt == 0L) android.util.Log.w("LiquidTabPdd", "Missing or ambiguous native tab groups/index tags")
+            retryTabsAt = now + SHELL_PROBE_MS
+        } else {
+            retryTabsAt = 0L
+        }
+        return bound
+    }
+
+    override fun confirmCommittedSelection(source: ViewGroup?, slotCount: Int): Int? {
+        if (slotCount != 5) return null
+        val row = boundTabs(source) ?: return null
+        return selection.resolve(row.selected(), SystemClock.uptimeMillis())
+    }
+
+    override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
+        clearSelectionRequest()
+        val glass = host as? GlassHostLayout ?: return false
+        if (slotCount != 5 || source !== glass.adapterNavigationSource || !glass.hasWindowFocus()) return false
+        val row = boundTabs(source) ?: return false
+        val before = row.selected()
+        if (!row.click(index)) return false
+        // A native click can synchronously replace the row or open a different window.
+        if (glass.hasWindowFocus() && row.matches(glass.adapterNavigationSource)) {
+            activeHost = glass
+            selection.dispatched(before, index, SystemClock.uptimeMillis())
+            glass.postDelayed(recheckSelection, PddSelection.ACK_MS)
+        }
+        glass.postInvalidateOnAnimation()
+        return true
+    }
+
+    private fun clearSelectionRequest() {
+        activeHost?.removeCallbacks(recheckSelection)
+        selection.clear()
+    }
+
+    override fun onHostWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) clearSelectionRequest()
+    }
 
     override fun onHostFrame(host: View) {
-        activeHost = host as? GlassHostLayout
-        selectedIndex = activeHost?.adapterResolvedSelection()?.coerceIn(0, 4) ?: selectedIndex
-        if (lastOpticalSelection == PROMOTION_INDEX && selectedIndex != PROMOTION_INDEX) {
-            activeHost?.updateOpticalSurfacePipeline(false)
-            activeHost?.invalidateOpticalBackdropForAdapter()
+        val glassHost = host as? GlassHostLayout ?: return
+        activeHost = glassHost
+        val next = glassHost.adapterResolvedSelection() ?: selectedIndex
+        if (next != selectedIndex && next != PDD_PROMOTION_INDEX) transitionOptics.clear()
+        if (next != selectedIndex && (next == PDD_PROMOTION_INDEX || selectedIndex == PDD_PROMOTION_INDEX)) {
+            leavingPromotion = next != PDD_PROMOTION_INDEX
+            // Never replay the old content container after it can contain Meco.
+            if (!leavingPromotion && transitionOptics.backdrop(glassHost) == null) {
+                glassHost.invalidateOpticalSceneForAdapter()
+            }
+            val handoffMillis = if (leavingPromotion) PROMOTION_HANDOFF_MS else PROMOTION_ENTRY_MS
+            val deadline = SystemClock.uptimeMillis() + handoffMillis
+            promotionHandoffUntil = deadline
+            glassHost.postDelayed({
+                if (promotionHandoffUntil == deadline && glassHost.isAttachedToWindow) {
+                    glassHost.postInvalidateOnAnimation()
+                }
+            }, handoffMillis)
         }
-        lastOpticalSelection = selectedIndex
+        selectedIndex = next
+        suppressNativeChrome(glassHost.adapterNavigationSource)
+        if (selectedIndex == PDD_PROMOTION_INDEX) {
+            promotionBackdrop.update(glassHost, mainContent)
+            if (promotionBackdrop.scene() != null) transitionOptics.clear()
+        } else if (leavingPromotion && !promotionBackdrop.isSourceVisible() &&
+            SystemClock.uptimeMillis() >= promotionHandoffUntil
+        ) {
+            leavingPromotion = false
+            promotionBackdrop.release()
+        }
+        if (selectedIndex != PDD_PROMOTION_INDEX && !leavingPromotion) {
+            transitionOptics.prepare(glassHost) { selectedIndex == next && !leavingPromotion }
+        }
+    }
+
+    override val allowsSoftwareBackdropCapture: Boolean
+        get() = selectedIndex != PDD_PROMOTION_INDEX && !leavingPromotion
+
+    override fun retainBackdropDuringTransition(now: Long): Boolean =
+        now < promotionHandoffUntil && when {
+            selectedIndex == PDD_PROMOTION_INDEX ->
+                promotionBackdrop.scene() == null && transitionStrip() == null
+            leavingPromotion -> promotionBackdrop.isSourceVisible()
+            else -> false
+        }
+
+    override val suppliesRetainedNavigationBackdrop: Boolean
+        get() = selectedIndex == PDD_PROMOTION_INDEX ||
+            (leavingPromotion && promotionBackdrop.isSourceVisible())
+
+    override fun retainedNavigationBackdrop() = promotionBackdrop.retainedScene() ?: transitionStrip()
+
+    private fun transitionStrip() = activeHost?.takeIf {
+        selectedIndex == PDD_PROMOTION_INDEX && SystemClock.uptimeMillis() < promotionHandoffUntil
+    }?.let(transitionOptics::backdrop)
+
+    override fun onLiveBackdropRecorded(selectedIndex: Int) {
+        if (!leavingPromotion || selectedIndex == PDD_PROMOTION_INDEX ||
+            promotionBackdrop.isSourceVisible()) return
+        // The host has replaced its scene with the destination. Only now
+        // release the old WebView layer without clearing the destination.
+        leavingPromotion = false
+        promotionHandoffUntil = 0L
+        promotionBackdrop.release(sceneReplaced = true)
+    }
+
+    override fun onHostDetached() {
+        clearSelectionRequest()
+        tabs = null
+        retryTabsAt = 0L
+        lastTabsSource = null
+        lastShellSource = null
+        lastShellProbe = 0L
+        restoreTopAction()
+        transitionOptics.clear()
+        leavingPromotion = false
+        promotionHandoffUntil = 0L
+        promotionBackdrop.release()
+        restoreContentInset()
     }
 
     override fun retainNavigationWhenNativeRowHidden(selectedIndex: Int): Boolean =
@@ -52,54 +179,135 @@ internal class PddNavigationState : AppNavigationState {
 
     override fun suppressNativeChrome(source: ViewGroup?) {
         val host = activeHost ?: return
-        selectedIndex = host.adapterResolvedSelection()?.coerceIn(0, 4) ?: selectedIndex
-        if (source == null || !source.javaClass.name.endsWith(".PddTabView")) return
-        source.alpha = 0f
-        source.background = null
-        source.backgroundTintList = null
-        source.foreground = null
-        val frame = source.parent as? ViewGroup ?: return
-        if (!frame.javaClass.name.endsWith(".MainFrameContainerView")) return
-        mainContent?.takeIf { !it.isAttachedToWindow || it.parent !== frame }?.let {
-            mainContent = null; originalMainHeight = 0; originalMainBottomMargin = 0; nativeInsetRemoved = false
-        }
-        val density = host.resources.displayMetrics.density
-        for (index in 0 until frame.childCount) {
-            val sibling = frame.getChildAt(index)
-            if (sibling === source || sibling === host) continue
-            val fullWidth = sibling.width >= frame.width * .95f
-            val divider = sibling.javaClass == View::class.java && fullWidth &&
-                sibling.height in 1..(2f * density).roundToInt().coerceAtLeast(1) &&
-                sibling.top in (source.top - sibling.height)..source.bottom
-            if (divider && sibling.alpha != 0f) sibling.alpha = 0f
-            if (sibling is FrameLayout && fullWidth && sibling.height >= frame.height * .70f && mainContent == null) {
-                mainContent = sibling
-                sibling.layoutParams.let { lp ->
-                    if (lp.height > 0) originalMainHeight = lp.height
-                    originalMainBottomMargin = (lp as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0
+        if (source !== host.adapterNavigationSource) return
+        val existing = shell
+        val binding = if (existing != null && existing.matches(source)) existing else {
+            val now = SystemClock.uptimeMillis()
+            if (existing == null && lastShellSource === source && now - lastShellProbe < SHELL_PROBE_MS) return
+            lastShellSource = source
+            lastShellProbe = now
+            restoreContentInset()
+            bindNativeShell(source).also {
+                shell = it
+                mainContent = it?.content
+                if (existing?.content !== it?.content) host.invalidateOpticalBackdropForAdapter()
+                if (it == null && !reportedShellMismatch && selectedIndex == PDD_PROMOTION_INDEX) {
+                    reportedShellMismatch = true
+                    val frame = source?.parent as? ViewGroup
+                    android.util.Log.w("LiquidTabPdd", "Promotion shell did not match: tabs=${source?.childCount}" +
+                        " frame=${frame?.javaClass?.simpleName} children=" +
+                        (0 until (frame?.childCount ?: 0)).joinToString { index ->
+                            val child = frame?.getChildAt(index)
+                            val params = child?.layoutParams as? RelativeLayout.LayoutParams
+                            "${child?.javaClass?.simpleName}(w=${params?.width},h=${params?.height}," +
+                                "margin=${params?.bottomMargin},rules=${params?.rules?.contentToString()})"
+                        })
                 }
             }
+        } ?: return
+        if (binding.tabs.alpha != 0f) binding.tabs.alpha = 0f
+        if (binding.tabs.backgroundTintList != null) binding.tabs.backgroundTintList = null
+        if (binding.tabs.background != null) binding.tabs.background = null
+        if (binding.tabs.foreground != null) binding.tabs.foreground = null
+        binding.divider?.let { if (it.alpha != 0f) it.alpha = 0f }
+
+        // The native tab row is hidden for the entire lifetime of this binding.
+        // Its reserved space would expose the frame background under the floating bar.
+        val params = binding.content.layoutParams as? RelativeLayout.LayoutParams ?: return
+        val needsHeight = params.height != ViewGroup.LayoutParams.MATCH_PARENT
+        if (params.bottomMargin > 0 || needsHeight) {
+            if (params.bottomMargin > 0) {
+                originalMainBottomMargin = params.bottomMargin
+                params.bottomMargin = 0
+            }
+            if (needsHeight) {
+                originalMainHeight = params.height
+                params.height = ViewGroup.LayoutParams.MATCH_PARENT
+            }
+            binding.content.layoutParams = params
         }
-        val content = mainContent ?: return
-        val params = content.layoutParams
-        val removeInset = selectedIndex == CHAT_INDEX || selectedIndex == PROMOTION_INDEX
-        if (removeInset && !nativeInsetRemoved) {
-            if (originalMainHeight <= 0 && params.height > 0) originalMainHeight = params.height
-            params.height = ViewGroup.LayoutParams.MATCH_PARENT
-            if (params is ViewGroup.MarginLayoutParams) params.bottomMargin = 0
-            content.layoutParams = params; content.requestLayout(); frame.requestLayout(); nativeInsetRemoved = true
-        } else if (!removeInset && nativeInsetRemoved) {
-            if (originalMainHeight > 0) params.height = originalMainHeight
-            if (params is ViewGroup.MarginLayoutParams) params.bottomMargin = originalMainBottomMargin
-            content.layoutParams = params; content.requestLayout(); frame.requestLayout(); nativeInsetRemoved = false
-        }
-        host.updateOpticalSurfacePipeline(selectedIndex == PROMOTION_INDEX)
     }
 
-    override fun resolveBackdropScene(host: View): View? = mainContent
+    private fun restoreContentInset() {
+        val margin = originalMainBottomMargin
+        val height = originalMainHeight
+        if (margin == null && height == null) return
+        originalMainBottomMargin = null
+        originalMainHeight = null
+        val content = mainContent ?: return
+        val params = content.layoutParams as? RelativeLayout.LayoutParams ?: return
+        val restoreMargin = margin != null && params.bottomMargin == 0
+        val restoreHeight = height != null && params.height == ViewGroup.LayoutParams.MATCH_PARENT
+        if (!restoreMargin && !restoreHeight) return
+        if (restoreMargin && margin != null) params.bottomMargin = margin
+        if (restoreHeight && height != null) params.height = height
+        content.layoutParams = params
+    }
+
+    private data class NativeShell(
+        val frame: RelativeLayout,
+        val tabs: ViewGroup,
+        val content: FrameLayout,
+        val divider: View?,
+        val childCount: Int,
+    ) {
+        fun matches(source: ViewGroup?): Boolean =
+            source === tabs && tabs.parent === frame && frame.childCount == childCount &&
+                content.parent === frame && (divider == null || divider.parent === frame)
+    }
+
+    private fun bindNativeShell(source: ViewGroup?): NativeShell? {
+        val tabs = source as? LinearLayout ?: return null
+        val frame = tabs.parent as? RelativeLayout ?: return null
+        val tabParams = tabs.layoutParams as? RelativeLayout.LayoutParams ?: return null
+        if (tabs.orientation != LinearLayout.HORIZONTAL || tabs.childCount != 5 ||
+            tabParams.width != ViewGroup.LayoutParams.MATCH_PARENT || tabParams.height <= 0 ||
+            tabParams.getRule(RelativeLayout.ALIGN_PARENT_BOTTOM) == 0
+        ) return null
+
+        var divider: View? = null
+        var content: FrameLayout? = null
+        for (index in 0 until frame.childCount) {
+            val child = frame.getChildAt(index)
+            val params = child.layoutParams as? RelativeLayout.LayoutParams ?: continue
+            if (params.width != ViewGroup.LayoutParams.MATCH_PARENT) continue
+            if (child.javaClass == View::class.java && params.height == 1 &&
+                params.getRule(RelativeLayout.ALIGN_PARENT_BOTTOM) != 0 &&
+                params.bottomMargin in 1..tabParams.height
+            ) {
+                if (divider != null) return null
+                divider = child
+            }
+            if (child is FrameLayout &&
+                (params.height == ViewGroup.LayoutParams.MATCH_PARENT || child.height >= frame.height * .70f) &&
+                params.getRule(RelativeLayout.ALIGN_PARENT_TOP) != 0
+            ) {
+                if (content != null) return null
+                content = child
+            }
+        }
+        val scene = content ?: return null
+        return NativeShell(frame, tabs, scene, divider, frame.childCount)
+    }
+
+    override fun resolveBackdropScene(host: View): View? =
+        if (selectedIndex == PDD_PROMOTION_INDEX) promotionBackdrop.scene() else mainContent
 
     override fun enforceContentClipping() {
-        (mainContent as? ViewGroup)?.let { it.clipChildren = true; it.clipToPadding = true }
+        val content = mainContent as? ViewGroup ?: return
+        if (!content.clipChildren) content.clipChildren = true
+        if (!content.clipToPadding) content.clipToPadding = true
+    }
+
+    private fun hasTopActionName(view: View): Boolean {
+        val id = view.id
+        if (id <= 0) return false
+        topActionNames[id]?.let { return it }
+        val name = runCatching { view.resources.getResourceEntryName(id) }.getOrDefault("").lowercase()
+        val matches = name.contains("back_top") || name.contains("backtop") || name.contains("to_top")
+        if (topActionNames.size() >= 512) topActionNames.clear()
+        topActionNames.put(id, matches)
+        return matches
     }
 
     override fun adjustFloatingActions(host: View, source: ViewGroup?) {
@@ -107,45 +315,64 @@ internal class PddNavigationState : AppNavigationState {
         if (!glassHost.isAttachedToWindow || glassHost.width <= 0 || glassHost.height <= 0) return
         val root = glassHost.rootView as? ViewGroup ?: return
         val density = glassHost.resources.displayMetrics.density
-        val hostTop = IntArray(2).also(glassHost::getLocationOnScreen)[1]
+        glassHost.getLocationOnScreen(actionLocation)
+        val hostTop = actionLocation[1]
         if (hostTop <= 0) return
         val bottomGap = ((glassHost.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0)
             .coerceAtLeast((10f * density).roundToInt())
         val desiredBottom = hostTop - bottomGap
         val now = SystemClock.uptimeMillis()
-        var target = topActionTarget?.takeIf { it.isAttachedToWindow && it.isShown }
+        var target = topActionTarget?.takeIf { it.isAttachedToWindow && it.rootView === root && it.isShown }
         if (target == null && now - lastTopActionProbe >= TOP_ACTION_PROBE_MS) {
             lastTopActionProbe = now
             val minSize = (34f * density).roundToInt(); val maxSize = (112f * density).roundToInt()
-            var labelled: View? = null; var fallback: View? = null; var fallbackScore = Float.MAX_VALUE
-            val stack = ArrayDeque<Pair<View, Int>>(); stack += root to 0
-            while (stack.isNotEmpty()) {
-                val (view, depth) = stack.removeLast()
-                if (view === glassHost || view === source || !view.isShown || view.alpha <= .02f) continue
-                val label = if (view is TextView) view.text?.toString().orEmpty() else view.contentDescription?.toString().orEmpty()
-                val idName = runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("").lowercase()
-                if (label.contains("顶部") || label.contains("回顶部") || idName.contains("back_top") || idName.contains("backtop") || idName.contains("to_top")) {
-                    var current: View? = view; var best = view
-                    repeat(7) {
-                        val candidate = current ?: return@repeat
+            var labelled: View? = null
+            var fallback: View? = null
+            var multipleLabels = false
+            var multipleFallbacks = false
+            var remaining = 2048
+            fun visit(view: View, depth: Int) {
+                if (--remaining < 0 || view === glassHost || view === source ||
+                    !view.isShown || view.alpha <= .02f) return
+                val label = if (view is TextView) view.text else view.contentDescription
+                if (label?.contains("顶部") == true || hasTopActionName(view)) {
+                    var current: View? = view
+                    var best = view
+                    var clickable: View? = null
+                    for (step in 0 until 7) {
+                        val candidate = current ?: break
                         if (candidate.width in minSize..maxSize && candidate.height in minSize..maxSize) {
-                            best = candidate; if (candidate.isClickable) labelled = candidate
+                            best = candidate
+                            if (candidate.isClickable) clickable = candidate
                         }
                         current = candidate.parent as? View
                     }
-                    if (labelled == null) labelled = best
+                    val match = clickable ?: best
+                    if (labelled != null && labelled !== match) multipleLabels = true
+                    labelled = match
                 }
-                if (view.width in minSize..maxSize && view.height in minSize..maxSize && view.isClickable) {
-                    val location = IntArray(2).also(view::getLocationOnScreen)
-                    val bottom = location[1] + view.height
-                    if (location[0] + view.width * .5f >= root.width * .72f && bottom > desiredBottom && location[1] < hostTop + glassHost.height) {
-                        val score = kotlin.math.abs(view.width - view.height) + kotlin.math.abs(bottom - hostTop) * .1f
-                        if (score < fallbackScore) { fallbackScore = score; fallback = view }
+                if (labelled == null && view.width in minSize..maxSize &&
+                    view.height in minSize..maxSize && view.isClickable) {
+                    view.getLocationOnScreen(actionLocation)
+                    val bottom = actionLocation[1] + view.height
+                    if (actionLocation[0] + view.width * .5f >= root.width * .72f &&
+                        bottom > desiredBottom && actionLocation[1] < hostTop + glassHost.height) {
+                        if (fallback != null) multipleFallbacks = true
+                        fallback = view
                     }
                 }
-                if (view is ViewGroup && depth < 16) for (index in view.childCount - 1 downTo 0) stack += view.getChildAt(index) to depth + 1
+                if (view is ViewGroup && depth < 16) for (index in 0 until view.childCount) {
+                    if (remaining < 0 || multipleLabels) return
+                    visit(view.getChildAt(index), depth + 1)
+                }
             }
-            target = labelled ?: fallback
+            visit(root, 0)
+            target = when {
+                remaining < 0 || multipleLabels -> null
+                labelled != null -> labelled
+                multipleFallbacks -> null
+                else -> fallback
+            }
             if (topActionTarget !== target) {
                 topActionTarget?.let { old -> topActionBaseTranslations[old]?.let { old.translationY = it } }
                 topActionTarget = target
@@ -153,133 +380,51 @@ internal class PddNavigationState : AppNavigationState {
         }
         target?.let { action ->
             val base = topActionBaseTranslations.getOrPut(action) { action.translationY }
-            val location = IntArray(2).also(action::getLocationOnScreen)
-            val currentBottom = location[1] + action.height
-            action.translationY = base - (currentBottom - desiredBottom).coerceAtLeast(0)
+            action.getLocationOnScreen(actionLocation)
+            val currentBottom = actionLocation[1] + action.height
+            val adjusted = topActionTranslation(base, action.translationY, currentBottom, desiredBottom)
+            if (action.translationY != adjusted) action.translationY = adjusted
         }
     }
 
     override fun captureNavigation(source: ViewGroup, target: Bitmap): Boolean {
-        val container = findSlotContainer(source) ?: return false
-        for (index in 0 until 5) {
-            val child = container.getChildAt(index)
-            if (child.visibility != View.VISIBLE || child.width <= 0 || child.height <= 0) continue
-            val raw = Bitmap.createBitmap(child.width, child.height, Bitmap.Config.ARGB_8888)
-            Canvas(raw).apply {
-                drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
-                child.draw(this)
-            }
-            val bounds = opaqueBounds(raw) ?: run { raw.recycle(); continue }
-            val cropped = Bitmap.createBitmap(raw, bounds.left, bounds.top, bounds.width(), bounds.height())
-            val badge = if (index == CHAT_INDEX) extractBadge(cropped) else null
-            val item = if (badge != null) removeBadge(cropped, badge).also { cropped.recycle() } else cropped
-            staticItems[index]?.takeUnless(Bitmap::isRecycled)?.recycle()
-            badgeItems[index]?.takeUnless(Bitmap::isRecycled)?.recycle()
-            staticItems[index] = item
-            badgeItems[index] = badge
-            raw.recycle()
-        }
+        val row = boundTabs(source) ?: return false
+        artwork.capture(row)
         Canvas(target).drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
         return true
     }
 
-    override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
-        if (frame.slotCount != 5 || frame.width <= 0 || frame.height <= 0) return
-        val maxWidth = frame.slotWidth * .86f
-        val maxHeight = 49f * frame.density
-        val color = if (frame.darkGlass) Color.rgb(238, 238, 242) else Color.rgb(38, 38, 40)
-        val horizontalPadding = 4f * frame.density
-        frame.enabledIndices.forEachIndexed { visualIndex, index ->
-            val bitmap = staticItems[index]?.takeUnless(Bitmap::isRecycled) ?: return@forEachIndexed
-            val scale = min(maxWidth / bitmap.width, maxHeight / bitmap.height) *
-                frame.iconScale * CONTENT_SCALE * frame.extraScale
-            val drawWidth = bitmap.width * scale
-            val drawHeight = bitmap.height * scale
-            val centerX = horizontalPadding + (visualIndex + .5f) * frame.slotWidth
-            val centerY = frame.height / 2f
-            val destination = RectF(centerX - drawWidth / 2f, centerY - drawHeight / 2f,
-                centerX + drawWidth / 2f, centerY + drawHeight / 2f)
-            itemPaint.colorFilter = if (index == frame.selectedIndex) null
-                else BlendModeColorFilter(color, BlendMode.SRC_IN)
-            itemPaint.alpha = if (index == frame.selectedIndex) 255 else 248
-            canvas.drawBitmap(bitmap, null, destination, itemPaint)
-            badgeItems[index]?.takeUnless(Bitmap::isRecycled)?.let {
-                itemPaint.colorFilter = null
-                itemPaint.alpha = 255
-                canvas.drawBitmap(it, null, destination, itemPaint)
-            }
-        }
-        itemPaint.colorFilter = null
-        itemPaint.alpha = 255
-    }
+    override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) = artwork.draw(canvas, frame)
 
     override fun dispose() {
-        staticItems.forEachIndexed { index, bitmap -> bitmap?.takeUnless(Bitmap::isRecycled)?.recycle(); staticItems[index] = null }
-        badgeItems.forEachIndexed { index, bitmap -> bitmap?.takeUnless(Bitmap::isRecycled)?.recycle(); badgeItems[index] = null }
+        clearSelectionRequest()
+        tabs = null
+        transitionOptics.clear()
+        artwork.clear()
+        promotionBackdrop.release()
         activeHost = null
-        lastOpticalSelection = -1
+        restoreContentInset()
+        shell = null
+        lastTabsSource = null
+        lastShellSource = null
+        topActionNames.clear()
+        restoreTopAction()
+        mainContent = null
+    }
+
+    private fun restoreTopAction() {
         topActionBaseTranslations.forEach { (view, base) -> view.translationY = base }
-        topActionBaseTranslations.clear(); topActionTarget = null; mainContent = null
+        topActionBaseTranslations.clear()
+        topActionTarget = null
+        lastTopActionProbe = 0L
     }
 
-    private fun findSlotContainer(root: ViewGroup): ViewGroup? {
-        val stack = ArrayDeque<Pair<ViewGroup, Int>>(); stack += root to 0
-        while (stack.isNotEmpty()) {
-            val (group, depth) = stack.removeLast()
-            if (group.childCount == 5 && (0 until 5).all { group.getChildAt(it).width > 0 && group.getChildAt(it).height > 0 }) return group
-            if (depth < 5) for (index in 0 until group.childCount) (group.getChildAt(index) as? ViewGroup)?.let { stack += it to depth + 1 }
-        }
-        return null
-    }
-
-    private fun opaqueBounds(bitmap: Bitmap): Rect? {
-        val pixels = IntArray(bitmap.width * bitmap.height)
-        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        var left = bitmap.width; var top = bitmap.height; var right = -1; var bottom = -1
-        pixels.forEachIndexed { i, color -> if (Color.alpha(color) > 8) {
-            val x = i % bitmap.width; val y = i / bitmap.width
-            left = min(left, x); top = min(top, y); right = max(right, x); bottom = max(bottom, y)
-        } }
-        return if (right >= left && bottom >= top) Rect(left, top, right + 1, bottom + 1) else null
-    }
-
-    private fun extractBadge(item: Bitmap): Bitmap? {
-        val scanBottom = (item.height * .62f).roundToInt().coerceIn(1, item.height)
-        val pixels = IntArray(item.width * scanBottom)
-        item.getPixels(pixels, 0, item.width, 0, 0, item.width, scanBottom)
-        var left = item.width; var top = scanBottom; var right = -1; var bottom = -1
-        for (y in 0 until scanBottom) for (x in 0 until item.width) {
-            val c = pixels[y * item.width + x]; val r = Color.red(c); val g = Color.green(c); val b = Color.blue(c)
-            if (Color.alpha(c) >= 80 && r >= 175 && r > g * 1.28f && r > b * 1.20f) {
-                left = min(left, x); top = min(top, y); right = max(right, x); bottom = max(bottom, y)
-            }
-        }
-        if (right < left || bottom < top) return null
-        val rect = Rect((left - 1).coerceAtLeast(0), (top - 1).coerceAtLeast(0),
-            (right + 2).coerceAtMost(item.width), (bottom + 2).coerceAtMost(item.height))
-        return Bitmap.createBitmap(item.width, item.height, Bitmap.Config.ARGB_8888).also { badge ->
-            Canvas(badge).apply {
-                clipPath(Path().apply { addRoundRect(RectF(rect), rect.height() * .5f, rect.height() * .5f, Path.Direction.CW) })
-                drawBitmap(item, 0f, 0f, null)
-            }
-        }
-    }
-
-    private fun removeBadge(item: Bitmap, badge: Bitmap): Bitmap {
-        val result = item.copy(Bitmap.Config.ARGB_8888, true)
-        val items = IntArray(item.width * item.height); val badges = IntArray(items.size)
-        result.getPixels(items, 0, item.width, 0, 0, item.width, item.height)
-        badge.getPixels(badges, 0, item.width, 0, 0, item.width, item.height)
-        for (index in items.indices) if (Color.alpha(badges[index]) > 0) items[index] = Color.TRANSPARENT
-        result.setPixels(items, 0, item.width, 0, 0, item.width, item.height)
-        return result
-    }
 
     private companion object {
         const val HOME_INDEX = 0
-        const val CHAT_INDEX = 3
-        const val PROMOTION_INDEX = 2
-        const val CONTENT_SCALE = .80f
         const val TOP_ACTION_PROBE_MS = 120L
+        const val SHELL_PROBE_MS = 160L
+        const val PROMOTION_HANDOFF_MS = 420L
+        const val PROMOTION_ENTRY_MS = 1_200L
     }
 }

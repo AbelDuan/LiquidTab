@@ -15,7 +15,6 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
-import android.view.PixelCopy
 import io.github.offlineglass.hook.adapters.AppVideoBackdrop
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.rendering.NativeBackdropBlur
@@ -55,7 +54,21 @@ internal class DouyinVideoSampler(
     private var currentHost: View? = null
     private var pageAllowed = false
     private var blocked = false
-    private val captureWakeup = Runnable { requestCurrent() }
+    private var wakeupPending = false
+    private val captureWakeup = Runnable {
+        wakeupPending = false
+        requestCurrent()
+    }
+
+    private fun cancelWakeup() {
+        if (!wakeupPending) return
+        mainHandler.removeCallbacks(captureWakeup)
+        wakeupPending = false
+    }
+
+    private fun scheduleWakeup(delay: Long) {
+        if (!wakeupPending) wakeupPending = mainHandler.postDelayed(captureWakeup, delay)
+    }
     private var captureGeneration = 0L
     private var nativeTextureActive = false
     private var lastFrameGeometryLog = 0L
@@ -70,7 +83,12 @@ internal class DouyinVideoSampler(
     // Accessed only on the capture worker.
     private var captureApi: CaptureApi? = null
 
-    fun request(host: View, allowed: Boolean, samplingBlocked: Boolean) {
+    private var captureRise = 0
+    fun request(host: View, allowed: Boolean, samplingBlocked: Boolean, extraTop: Int = 0) {
+        if (extraTop != captureRise) {
+            captureRise = extraTop
+            lastDouyinVideoScanAt = 0L
+        }
         DouyinPlayerTextureHooks.drainDiagnostics(log)
         currentHost = host
         pageAllowed = allowed
@@ -95,6 +113,15 @@ internal class DouyinVideoSampler(
         // probe slot when its surface is still usable, otherwise walk forward.
         if (now - lastDouyinVideoScanAt < DOUYIN_VIDEO_FIND_INTERVAL_MS) {
             selectDouyinVideoProbe()?.let { return it }
+            // A list page has no player: cache that negative result too.
+            // Previously an empty candidate list forced a full scan every frame.
+            // Native textures are checked before this method; holder callbacks
+            // still invalidate the interval immediately when a player changes.
+            val texture = douyinVideoTextureView
+            if (douyinVideoCandidates.isEmpty() && (texture == null ||
+                    texture.isAttachedToWindow && texture.isShown && texture.isAvailable)) {
+                return null
+            }
             // A swipe can detach the old SurfaceView before the one for the
             // next item is attached. Do not wait out the one-second scan window.
             lastDouyinVideoScanAt = 0L
@@ -169,7 +196,7 @@ internal class DouyinVideoSampler(
                     val loc = IntArray(2).also(surface::getLocationInWindow)
                     overlapsDouyinHost(
                         loc[0], loc[1], loc[0] + surface.width, loc[1] + surface.height,
-                        hostLeft[0], hostLeft[1], hostRight, hostBottom,
+                        hostLeft[0], hostLeft[1] - captureRise, hostRight, hostBottom,
                     )
                 }.thenByDescending { it.width.toLong() * it.height.toLong() },
             )
@@ -321,7 +348,8 @@ internal class DouyinVideoSampler(
 
         // Registered native player textures are part of the ordinary live GPU
         // scene. Capturing them would reintroduce the readback latency.
-        if (DouyinPlayerTextureHooks.activeTexture(host) != null) {
+        if (DouyinPlayerTextureHooks.activeTexture(host) != null ||
+            DouyinPlayerTextureHooks.nativeSceneVisible(host)) {
             if (!nativeTextureActive) {
                 nativeTextureActive = true
                 captureGeneration++
@@ -329,7 +357,7 @@ internal class DouyinVideoSampler(
                 backdrop = null
                 douyinVideoDiag("path=native-texture GPU scene; capture suspended")
             }
-            mainHandler.removeCallbacks(captureWakeup)
+            cancelWakeup()
             return
         }
         if (nativeTextureActive) {
@@ -366,11 +394,10 @@ internal class DouyinVideoSampler(
 
         val remaining = DOUYIN_VIDEO_COPY_INTERVAL_MS - (now - lastDouyinVideoCopy)
         if (remaining > 0L) {
-            mainHandler.removeCallbacks(captureWakeup)
-            mainHandler.postDelayed(captureWakeup, remaining)
+            scheduleWakeup(remaining)
             return
         }
-        mainHandler.removeCallbacks(captureWakeup)
+        cancelWakeup()
 
         lastDouyinVideoCopy = now
 
@@ -436,134 +463,9 @@ internal class DouyinVideoSampler(
 
         if (bufferWidth <= 0 || bufferHeight <= 0) return
 
-        // PixelCopy cannot read this player's buffer on the current ROM
-        // (ERROR_SOURCE_NO_DATA). Capture the actual SurfaceControl layer
-        // instead; this includes the decoder's live compositor buffer without
-        // creating another window or touching the control-lift layout.
-        if (requestDouyinSurfaceControlFrame(surfaceView, now)) return
-
-        val targetWidth = max(1, bufferWidth)
-
-        val targetHeight = max(1, bufferHeight)
-
-        val target = douyinVideoScratch
-
-            ?.takeIf { !it.isRecycled && it.width == targetWidth && it.height == targetHeight }
-
-            ?: Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-
-        douyinVideoScratch = null
-
-        douyinVideoCopyInFlight = true
-
-        douyinVideoCopyStartedAt = now
-
-        runCatching {
-
-            PixelCopy.request(
-
-                surfaceView,
-
-                null,
-
-                target,
-
-                { result ->
-
-                    douyinVideoCopyInFlight = false
-
-                    douyinVideoCopyStartedAt = 0L
-
-                    if (result == PixelCopy.SUCCESS && currentHost?.isAttachedToWindow == true &&
-
-                        pageAllowed
-
-                    ) {
-
-                        if (douyinCopySuccessEpoch++ % 20 == 0) {
-
-            douyinVideoDiag(
-                                "copy ok=${target.width}x${target.height} " +
-                                    "surface=${douyinVideoSurfaceWidth}x${douyinVideoSurfaceHeight} " +
-                                    "at=${douyinVideoSurfaceLeft},${douyinVideoSurfaceTop}",
-                            )
-                        }
-
-                        val previous = backdrop
-
-                        backdrop = target
-                        douyinVideoSurfaceLeft = surfaceLocation[0]
-                        douyinVideoSurfaceTop = surfaceLocation[1]
-                        douyinVideoSurfaceWidth = surfaceView.width
-                        douyinVideoSurfaceHeight = surfaceView.height
-
-                        if (previous !== target) {
-
-                            douyinVideoScratch?.takeUnless(Bitmap::isRecycled)?.recycle()
-
-                            douyinVideoScratch = previous
-
-                        }
-
-                        // The display-rate pump in onDraw repaints the glass with
-
-                        // the freshest backdrop; postInvalidateOnAnimation keeps the
-
-                        // transition immediate even while that pump is throttled.
-
-                        currentHost?.postInvalidateOnAnimation()
-
-                    } else {
-                        if (result == PixelCopy.ERROR_SOURCE_INVALID ||
-                            result == PixelCopy.ERROR_SOURCE_NO_DATA
-                        ) {
-                            douyinVideoProbeFails++
-                            if (douyinVideoProbeFails >= 2 && douyinVideoCandidates.size > 1) {
-                                advanceDouyinVideoProbe("copy code=$result")
-                            }
-                        }
-                        if (douyinCopyFailEpoch++ % 5 == 0) {
-            douyinVideoDiag(
-                                "copy fail code=$result idx=$douyinVideoProbeIndex " +
-                                    "cls=${surfaceView.javaClass.simpleName} " +
-                                    "${surfaceView.width}x${surfaceView.height}",
-                            )
-                        }
-
-                        resetDouyinVideoProbe("copy code=$result")
-
-                        if (target !== backdrop) {
-
-                            douyinVideoScratch?.takeUnless(Bitmap::isRecycled)?.recycle()
-
-                            douyinVideoScratch = target
-
-                        }
-
-                    }
-
-                },
-                mainHandler,
-            )
-
-        }.onFailure { t ->
-
-            douyinVideoDiag("copy sync fail: ${t::class.java.simpleName}: ${t.message}")
-
-            douyinVideoCopyInFlight = false
-
-            douyinVideoCopyStartedAt = 0L
-
-            if (target !== backdrop) {
-
-                douyinVideoScratch?.takeUnless(Bitmap::isRecycled)?.recycle()
-
-                douyinVideoScratch = target
-
-            }
-
+        if (!requestDouyinSurfaceControlFrame(surfaceView, now)) {
+            sampleDouyinVideoTextureViewFrame()
         }
-
     }
 
     private var douyinOpticalDrawEpoch = -1
@@ -587,7 +489,7 @@ internal class DouyinVideoSampler(
         val padding = kotlin.math.ceil(NativeBackdropBlur.padding(radius, 24f * density)).toInt() + 2
         val crop = Rect(
             maxOf(0, hostLocation[0] - padding - location[0]),
-            maxOf(0, hostLocation[1] - padding - location[1]),
+            maxOf(0, hostLocation[1] - captureRise - padding - location[1]),
             minOf(sourceWidth, hostLocation[0] + host.width + padding - location[0]),
             minOf(sourceHeight, hostLocation[1] + host.height + padding - location[1]),
         )
@@ -690,7 +592,7 @@ internal class DouyinVideoSampler(
                             frame?.recycle()
                             douyinVideoDiag("async capture failed status=$status ${failure.orEmpty()}")
                             resetDouyinVideoProbe("async status=$status")
-                            mainHandler.postDelayed(captureWakeup, 16L)
+                            scheduleWakeup(16L)
                         }
                     }
                 }
@@ -712,7 +614,7 @@ internal class DouyinVideoSampler(
                     douyinVideoCopyStartedAt = 0L
                     douyinVideoDiag("async submit failed ${error.javaClass.simpleName}: ${error.message}")
                     resetDouyinVideoProbe("submit failure")
-                    mainHandler.postDelayed(captureWakeup, 16L)
+                    scheduleWakeup(16L)
                 }
             }
         }
@@ -814,7 +716,7 @@ internal class DouyinVideoSampler(
 
     fun dispose() {
         captureGeneration++
-        mainHandler.removeCallbacks(captureWakeup)
+        cancelWakeup()
         currentHost = null
         pageAllowed = false
         douyinVideoHolderWatched?.holder?.removeCallback(douyinVideoHolderCallback)

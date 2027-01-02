@@ -1,15 +1,18 @@
 package io.github.offlineglass.hook.adapters.wechat
 
 import android.app.Activity
-import android.graphics.Rect
-import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
-import de.robv.android.xposed.XposedBridge
 
 internal class WeChatMiniProgramDetector {
-    private var lastWeChatPanelSignature = ""
+    private var titleAnchor = java.lang.ref.WeakReference<TextView>(null)
+    private var contentAnchor = java.lang.ref.WeakReference<TextView>(null)
+    private var lastMissRoot = java.lang.ref.WeakReference<View>(null)
+    private var nextProbeAt = 0L
+    private val titleBounds = android.graphics.Rect()
+    private val contentBounds = android.graphics.Rect()
+
     private companion object {
         const val WECHAT_BOUNCE_VIEW_CLASS = "com.tencent.mm.ui.widget.pulldown.MMWeUIBounceView"
         const val WECHAT_MINI_PANEL_RECENT_LABEL = "\u6700\u8fd1"
@@ -29,102 +32,53 @@ internal class WeChatMiniProgramDetector {
 
         }
 
-        var hasRecentTitle = false
-
-        var hasMiniProgramContent = false
-
-        val bounceStates = ArrayList<String>()
-
-        val panelClasses = linkedSetOf<String>()
-
-        var visited = 0
-
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += content to 0
-
-        while (stack.isNotEmpty() && visited++ < WECHAT_MINI_PANEL_MAX_VIEW_COUNT) {
-
-            val (candidate, depth) = stack.removeLast()
-
-            if (candidate.visibility != View.VISIBLE || candidate.alpha <= 0.01f) continue
-
-            if (candidate.javaClass.name == WECHAT_BOUNCE_VIEW_CLASS) {
-
-                val rect = Rect()
-
-                candidate.getGlobalVisibleRect(rect)
-
-                bounceStates += "y=${candidate.y.toInt()},ty=${candidate.translationY.toInt()}," +
-
-                    "sy=${candidate.scrollY},h=${candidate.height},r=${rect.top}:${rect.bottom}," +
-
-                    "c=${(candidate as? ViewGroup)?.childCount ?: -1}"
-
+        val cachedTitle = titleAnchor.get()
+        val cachedContent = contentAnchor.get()
+        if (cachedTitle != null && cachedContent != null &&
+            cachedTitle.rootView === content.rootView && cachedContent.rootView === content.rootView &&
+            cachedTitle.isShown && cachedContent.isShown && cachedTitle.alpha > .01f && cachedContent.alpha > .01f &&
+            cachedTitle.text.toString().trim() == WECHAT_MINI_PANEL_RECENT_LABEL &&
+            WECHAT_MINI_PANEL_CONTENT_LABELS.any { cachedContent.text.contains(it) } &&
+            cachedTitle.getGlobalVisibleRect(titleBounds) && cachedContent.getGlobalVisibleRect(contentBounds)) return true
+        val now = android.os.SystemClock.uptimeMillis()
+        if (lastMissRoot.get() === content && now < nextProbeAt) return false
+        remaining = WECHAT_MINI_PANEL_MAX_VIEW_COUNT
+        try {
+            scan(content, 0)
+            if (foundTitle != null && foundContent != null) {
+                nextProbeAt = 0L
+                titleAnchor = java.lang.ref.WeakReference(foundTitle)
+                contentAnchor = java.lang.ref.WeakReference(foundContent)
+                return true
             }
-
-            val className = candidate.javaClass.name
-
-            if (className.contains("appbrand", ignoreCase = true) ||
-
-                className.contains("pulldown", ignoreCase = true) ||
-
-                className.contains("bounce", ignoreCase = true) ||
-
-                className.contains("recent", ignoreCase = true)
-
-            ) {
-
-                panelClasses += className
-
-            }
-
-            if (candidate is TextView) {
-
-                val label = candidate.text?.toString()?.trim().orEmpty()
-
-                if (label == WECHAT_MINI_PANEL_RECENT_LABEL) hasRecentTitle = true
-
-                if (WECHAT_MINI_PANEL_CONTENT_LABELS.any { marker -> label.contains(marker) }) {
-
-                    hasMiniProgramContent = true
-
-                }
-
-                if (hasRecentTitle && hasMiniProgramContent) {
-
-                    return true
-
-                }
-
-            }
-
-            if (candidate is ViewGroup && depth < WECHAT_MINI_PANEL_MAX_DEPTH) {
-
-                for (index in candidate.childCount - 1 downTo 0) {
-
-                    stack += candidate.getChildAt(index) to (depth + 1)
-
-                }
-
-            }
-
+        } finally {
+            foundTitle = null
+            foundContent = null
         }
-
-        val signature = bounceStates.joinToString("|") + ";classes=" + panelClasses.joinToString(",")
-
-        if (signature != lastWeChatPanelSignature) {
-
-            lastWeChatPanelSignature = signature
-
-            Log.i(DIAGNOSTIC_TAG, "wechat-bounce=$signature")
-
-            XposedBridge.log("[$DIAGNOSTIC_TAG] wechat-bounce=$signature")
-
-        }
-
+        if (lastMissRoot.get() !== content) lastMissRoot = java.lang.ref.WeakReference(content)
+        nextProbeAt = now + 48L
         return false
 
     }
-}
 
+    private var remaining = 0
+    private var foundTitle: TextView? = null
+    private var foundContent: TextView? = null
+
+    private fun scan(candidate: View, depth: Int) {
+        remaining--
+        if (candidate.visibility != View.VISIBLE || candidate.alpha <= 0.01f) return
+        if (candidate is TextView) {
+            val label = candidate.text?.toString()?.trim().orEmpty()
+            if (label == WECHAT_MINI_PANEL_RECENT_LABEL) foundTitle = candidate
+            if (WECHAT_MINI_PANEL_CONTENT_LABELS.any { label.contains(it) }) foundContent = candidate
+        }
+        if (candidate !is ViewGroup || depth >= WECHAT_MINI_PANEL_MAX_DEPTH) return
+        // The mini-app desktop belongs to the list header, outside conversation rows.
+        val count = WeChatRecentDrawerDetector.desktopChildCount(candidate)
+        for (index in 0 until count) {
+            if (remaining <= 0 || (foundTitle != null && foundContent != null)) break
+            scan(candidate.getChildAt(index), depth + 1)
+        }
+    }
+}

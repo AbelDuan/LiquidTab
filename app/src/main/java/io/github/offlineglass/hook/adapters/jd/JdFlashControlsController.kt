@@ -14,6 +14,7 @@ internal class JdFlashControlsController(private val finder: JdChromeFinder) {
     var cart: WeakReference<View>? = null
     var nextFindAt = 0L
     private val baseTranslations = WeakHashMap<View, Float>()
+    private val location = IntArray(2)
 
     fun clearForNewProducts(now: Long, backoffMs: Long) {
         banner = null
@@ -22,6 +23,7 @@ internal class JdFlashControlsController(private val finder: JdChromeFinder) {
     }
 
     fun lift(root: ViewGroup, rootHeight: Int, host: View) {
+        if ((host as? io.github.offlineglass.hook.GlassHostLayout)?.adapterSelectedIndex != 0) return
         val rootWidth = root.width
         if (rootWidth <= 0 || rootHeight <= 0) return
         var liveBanner = banner?.get()
@@ -46,32 +48,34 @@ internal class JdFlashControlsController(private val finder: JdChromeFinder) {
     }
 
     fun correct(root: ViewGroup?, host: View) {
+        if ((host as? io.github.offlineglass.hook.GlassHostLayout)?.adapterSelectedIndex != 0) return
         val scene = root ?: return
         if (scene.height <= 0 || host.width <= 0 || host.height <= 0) return
-        val hostLocation = IntArray(2).also(host::getLocationInWindow)
-        val safeBottom = hostLocation[1] - CHECKOUT_BOTTOM_GAP_PX
+        host.getLocationInWindow(location)
+        val safeBottom = location[1] - CHECKOUT_BOTTOM_GAP_PX
         val liveBanner = banner?.get()
         var bannerTop = Int.MIN_VALUE
         if (liveBanner != null && liveBanner.isAttachedToWindow && liveBanner.parent != null) {
-            val location = IntArray(2).also(liveBanner::getLocationInWindow)
+            liveBanner.getLocationInWindow(location)
             val delta = location[1] + liveBanner.height - safeBottom
             if (abs(delta) > 1) {
                 baseTranslations.putIfAbsent(liveBanner, liveBanner.translationY)
                 liveBanner.translationY -= delta.toFloat()
-                Log.i("JdGlassDiag", "JdFlash translate banner ${liveBanner.javaClass.simpleName} " +
+                if (Log.isLoggable("JdGlassDiag", Log.DEBUG)) Log.d("JdGlassDiag", "JdFlash translate banner ${liveBanner.javaClass.simpleName} " +
                     "h=${liveBanner.height} fromBottom=${location[1] + liveBanner.height} target=$safeBottom delta=$delta")
+                liveBanner.getLocationInWindow(location)
             }
-            bannerTop = IntArray(2).also(liveBanner::getLocationInWindow)[1]
+            bannerTop = location[1]
         }
         val liveCart = cart?.get() ?: return
         if (!liveCart.isAttachedToWindow || liveCart.parent == null) return
         val targetBottom = if (bannerTop != Int.MIN_VALUE) bannerTop - BACK_TO_TOP_GAP_PX else safeBottom
-        val location = IntArray(2).also(liveCart::getLocationInWindow)
+        liveCart.getLocationInWindow(location)
         val delta = location[1] + liveCart.height - targetBottom
         if (abs(delta) > 1) {
             baseTranslations.putIfAbsent(liveCart, liveCart.translationY)
             liveCart.translationY -= delta.toFloat()
-            Log.i("JdGlassDiag", "JdFlash translate cart ${liveCart.javaClass.simpleName} " +
+            if (Log.isLoggable("JdGlassDiag", Log.DEBUG)) Log.d("JdGlassDiag", "JdFlash translate cart ${liveCart.javaClass.simpleName} " +
                 "h=${liveCart.height} fromBottom=${location[1] + liveCart.height} target=$targetBottom delta=$delta")
         }
     }

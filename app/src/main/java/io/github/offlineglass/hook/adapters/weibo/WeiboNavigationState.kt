@@ -12,13 +12,17 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.TextView
-import de.robv.android.xposed.XposedBridge
+import io.github.offlineglass.hook.compat.XposedBridge
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
+import io.github.offlineglass.hook.adapters.NavigationLabelLocalization
+import io.github.offlineglass.hook.adapters.localizeNavigationLabel
 import io.github.offlineglass.hook.GlassHostLayout
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -28,11 +32,35 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
     internal val rewardBaseTranslations = java.util.WeakHashMap<View, Float>()
     internal var rewardTarget: View? = null
     internal var lastRewardProbe = 0L
+    internal val rewardPoint = IntArray(2)
+    private var rewardObserver: ViewTreeObserver? = null
+    private val rewardLayout = ViewTreeObserver.OnGlobalLayoutListener {
+        // Newly inflated reward cards should be positioned before their first draw.
+        if (rewardTarget == null) lastRewardProbe = 0L
+    }
+
+    private fun watchRewardLayout(host: View) {
+        val observer = host.viewTreeObserver
+        if (rewardObserver === observer) return
+        forgetRewardLayout()
+        if (observer.isAlive) {
+            observer.addOnGlobalLayoutListener(rewardLayout)
+            rewardObserver = observer
+        }
+    }
+
+    private fun forgetRewardLayout() {
+        rewardObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(rewardLayout)
+        rewardObserver = null
+        lastRewardProbe = 0L
+    }
     internal var videoHideTime = 0L
     internal var messageHideTime = 0L
     internal var messagePeekUntil = 0L
+    internal val messageSafety = WeiboMessageSafety()
     private var activeHost: GlassHostLayout? = null
     private var receiverRegistered = false
+    private var retryReceiverAt = 0L
     private val tabReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent?.action == TAB_CHANGED_ACTION) activeHost?.postInvalidateOnAnimation()
@@ -49,6 +77,12 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val badgeTexts = arrayOfNulls<String>(5)
+    private val badgeSourcePosition = IntArray(2)
+    private val badgePosition = IntArray(2)
+    private val iconContentBounds = java.util.IdentityHashMap<Bitmap, Rect>()
+    private val moduleAssets by lazy(LazyThreadSafetyMode.NONE) {
+        runCatching { context.createPackageContext(MODULE_PACKAGE, Context.CONTEXT_IGNORE_SECURITY).assets }.getOrNull()
+    }
     private val normalLight by lazy(LazyThreadSafetyMode.NONE) { NORMAL_LIGHT.map(::loadBitmap) }
     private val selectedLight by lazy(LazyThreadSafetyMode.NONE) { SELECTED_LIGHT.map(::loadBitmap) }
     private val normalDark by lazy(LazyThreadSafetyMode.NONE) { NORMAL_DARK.map(::loadBitmap) }
@@ -60,33 +94,75 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
         surfaceColor: () -> Int,
     ) {
         activeHost = host as? GlassHostLayout
-        if (!receiverRegistered) runCatching {
-            context.registerReceiver(tabReceiver, IntentFilter(TAB_CHANGED_ACTION))
+        if (!enabled || !host.isAttachedToWindow) {
+            releaseReceiver()
+            return
+        }
+        if (receiverRegistered || android.os.SystemClock.uptimeMillis() < retryReceiverAt) return
+        runCatching {
+            val filter = IntentFilter(TAB_CHANGED_ACTION)
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(tabReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else context.registerReceiver(tabReceiver, filter)
             receiverRegistered = true
+        }.onFailure {
+            retryReceiverAt = android.os.SystemClock.uptimeMillis() + 30_000L
         }
     }
 
-    override fun dispose() {
+    private fun releaseReceiver() {
+        forgetRewardLayout()
         if (receiverRegistered) runCatching { context.unregisterReceiver(tabReceiver) }
+        receiverRegistered = false
+        retryReceiverAt = 0L
+    }
+
+    override fun dispose() {
+        edgeGradient.clear()
+        WeiboHomeTopBar.dispose(activeHost)
+        messageSafety.dispose()
+        releaseReceiver()
         rewardBaseTranslations.forEach { (view, base) -> if (view.isAttachedToWindow) view.translationY = base }
         rewardBaseTranslations.clear(); rewardTarget = null
-        receiverRegistered = false; activeHost = null
+        activeHost = null
     }
+
+    private val edgeGradient = WeiboBottomGradient()
+    override fun onHostFrame(host: View) {
+        val glassHost = host as? GlassHostLayout ?: return
+        glassHost.opticalSurfaceViewForAdapter?.let { if (it.isForceDarkAllowed) it.setForceDarkAllowed(false) }
+        activeHost = glassHost
+        edgeGradient.update(glassHost, glassHost.config.enabled && !glassHost.config.bottomGradientBlurEnabled, glassHost.isDarkGlass())
+        WeiboHomeTopBar.observe(glassHost)
+        messageSafety.update(glassHost)
+        if (messageSafety.active) glassHost.resetMessageScrollStopState()
+    }
+
+    override fun onHostDetached() {
+        releaseReceiver()
+        messageSafety.dispose()
+        edgeGradient.clear()
+        WeiboHomeTopBar.dispose(activeHost)
+    }
+
+    override fun pageRequiresScrollStopHide(selectedIndex: Int) = false
 
     override fun captureNavigation(source: ViewGroup, target: Bitmap): Boolean {
         if (source.width <= 0 || source.height <= 0) return false
         badgeTexts.indices.forEach { badgeTexts[it] = null }
-        val sourceLocation = IntArray(2).also(source::getLocationOnScreen)
+        val sourceLocation = badgeSourcePosition.also(source::getLocationOnScreen)
         val stack = ArrayDeque<View>(); stack += source
         val density = context.resources.displayMetrics.density
+        val maxWidth = (54f * density).roundToInt()
+        val maxHeight = (42f * density).roundToInt()
         while (stack.isNotEmpty()) {
             val view = stack.removeLast()
             if (view is ViewGroup) for (index in 0 until view.childCount) stack += view.getChildAt(index)
             if (view !== source && view is TextView && view.visibility == View.VISIBLE &&
-                view.width in 1..(54f * density).roundToInt() && view.height in 1..(42f * density).roundToInt()) {
+                view.width in 1..maxWidth && view.height in 1..maxHeight) {
                 val badge = view.text?.toString()?.trim().orEmpty()
                 if (badge.matches(BADGE_PATTERN)) {
-                    val location = IntArray(2).also(view::getLocationOnScreen)
+                    val location = badgePosition.also(view::getLocationOnScreen)
                     val x = location[0] - sourceLocation[0] + view.width / 2f
                     val y = location[1] - sourceLocation[1] + view.height / 2f
                     if (x in 0f..source.width.toFloat() && y in 0f..source.height.toFloat()) {
@@ -105,39 +181,33 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
     }
 
     override fun adjustFloatingActions(host: View, source: ViewGroup?) {
-        (host as? GlassHostLayout)?.adjustWeiboFloatingReward()
+        if (host !is GlassHostLayout || !host.isAttachedToWindow || !host.config.enabled) return
+        watchRewardLayout(host)
+        host.adjustWeiboFloatingReward()
     }
 
     override fun refreshNavigationSource(host: View) =
         (host as? GlassHostLayout)?.refreshWeiboNavigationSource() == true
 
-    override fun resolveAutoDarkMode(host: View): Boolean? =
-        (host as? GlassHostLayout)?.adapterContentOrSystemDark()
 
     override fun pageAllowsNavigation(root: View?): Boolean? =
         activeHost?.weiboPageAllowsNavigation()
+
+    override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?): Boolean? {
+        activeHost = host
+        return host.weiboPageAllowsNavigation()
+    }
 
     override fun handleSystemBack(host: View): Boolean {
         val glassHost = host as? GlassHostLayout ?: return false
         return when (WeiboAdapter.currentTab) {
             1 -> {
                 val previous = WeiboAdapter.lastNonVideoTab
-                runCatching {
-                    glassHost.findWeiboTabHost()?.javaClass
-                        ?.getMethod("setCurrentTab", Int::class.javaPrimitiveType)
-                        ?.invoke(glassHost.findWeiboTabHost(), previous)
-                }
+                glassHost.findWeiboTabHost()?.currentTab = previous
                 videoHideTime = 0L
                 glassHost.snapToNavigationIndex(previous)
                 WeiboAdapter.currentTab = previous
                 glassHost.post { refreshNavigationSource(glassHost) }
-                true
-            }
-            3 -> {
-                messageHideTime = 0L
-                messagePeekUntil = android.os.SystemClock.uptimeMillis() + 1_500L
-                glassHost.resetMessageScrollStopState()
-                glassHost.postInvalidateOnAnimation()
                 true
             }
             else -> false
@@ -151,17 +221,49 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
         }
     }
 
+    override fun resolveSelectedIndex(source: ViewGroup?, slotCount: Int): Int? =
+        activeHost?.findWeiboTabHost()?.currentTab?.takeIf { it in 0 until slotCount }
+
     override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
         val glassHost = host as? GlassHostLayout ?: return false
         refreshNavigationSource(glassHost)
         val tabHost = glassHost.findWeiboTabHost() ?: return false
         return runCatching {
-            tabHost.javaClass.getMethod("setCurrentTab", Int::class.javaPrimitiveType)
-                .invoke(tabHost, index)
+            tabHost.currentTab = index
+            if (tabHost.currentTab != index) return false
             WeiboAdapter.currentTab = index
             glassHost.postInvalidateOnAnimation()
             true
         }.getOrDefault(false)
+    }
+
+    private val iconBox = RectF()
+    private val textBounds = Rect()
+    private val darkIconTint by lazy(LazyThreadSafetyMode.NONE) { BlendModeColorFilter(Color.WHITE, BlendMode.SRC_IN) }
+
+    // Only bitmap glyphs, labels and badge strings enter the two ink display lists.
+    // Glasmio still composites the moving lens and the live scene every frame.
+    private var inkBadges: Array<String?>? = null
+    private var inkConfig: Any? = null
+    private var inkLanguage = NavigationLabelLocalization.language
+    private var inkSelection = -1
+    private var inkDensity = 0f
+    private var inkScaledDensity = 0f
+
+    override fun glasmioArtworkKey(): Any? {
+        val panel = activeHost ?: return null
+        val metrics = context.resources.displayMetrics
+        if (inkConfig !== panel.config || inkSelection != panel.adapterSelectedIndex ||
+            inkDensity != metrics.density || inkScaledDensity != metrics.scaledDensity ||
+            inkLanguage != NavigationLabelLocalization.language || inkBadges?.contentEquals(badgeTexts) != true) {
+            inkLanguage = NavigationLabelLocalization.language
+            inkConfig = panel.config
+            inkSelection = panel.adapterSelectedIndex
+            inkDensity = metrics.density
+            inkScaledDensity = metrics.scaledDensity
+            inkBadges = badgeTexts.copyOf()
+        }
+        return inkBadges
     }
 
     override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
@@ -174,20 +276,41 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
         val itemScale = frame.iconScale * frame.extraScale
         labelPaint.textSize = 11f * frame.scaledDensity
         badgeTextPaint.textSize = 9f * frame.scaledDensity
+        var contentTop = Float.POSITIVE_INFINITY
+        var contentBottom = Float.NEGATIVE_INFINITY
+        for (pass in 0..1) for (bitmap in if (pass == 0) icons else selectedIcons) {
+            if (bitmap == null) continue
+            val bounds = contentBounds(bitmap)
+            val top = ICON_CENTER_Y_DP * frame.density + (bounds.top.toFloat() / bitmap.height - .5f) * iconSize
+            val bottom = ICON_CENTER_Y_DP * frame.density + (bounds.bottom.toFloat() / bitmap.height - .5f) * iconSize
+            contentTop = minOf(contentTop, top)
+            contentBottom = maxOf(contentBottom, bottom)
+        }
+        if (!frame.iconOnly) frame.enabledIndices.forEach { index ->
+            val text = frame.localizeNavigationLabel(LABELS[index])
+            labelPaint.getTextBounds(text, 0, text.length, textBounds)
+            contentTop = minOf(contentTop, LABEL_BASELINE_DP * frame.density + textBounds.top)
+            contentBottom = maxOf(contentBottom, LABEL_BASELINE_DP * frame.density + textBounds.bottom)
+        }
+        val centerOffset = if (contentTop.isFinite() && contentBottom.isFinite())
+            WeiboGeometry.centerOffset(frame.height.toFloat(), contentTop, contentBottom) else 0f
         frame.enabledIndices.forEachIndexed { visualIndex, index ->
             val selected = index == frame.selectedIndex
-            val bitmap = (if (selected) selectedIcons else icons).getOrNull(index) ?: return@forEachIndexed
+            val bitmap = (if (selected) selectedIcons else icons).getOrNull(index)
             val centerX = horizontalPadding + (visualIndex + .5f) * frame.slotWidth
             canvas.save(); canvas.scale(itemScale, itemScale, centerX, frame.height / 2f)
+            canvas.translate(0f, centerOffset)
             iconPaint.alpha = if (selected) 255 else 238
-            iconPaint.colorFilter = if (frame.darkGlass && !selected)
-                BlendModeColorFilter(Color.WHITE, BlendMode.SRC_IN) else null
+            iconPaint.colorFilter = if (frame.darkGlass && !selected) darkIconTint else null
             val centerY = ICON_CENTER_Y_DP * frame.density
-            canvas.drawBitmap(bitmap, null, RectF(centerX - iconSize / 2f, centerY - iconSize / 2f,
-                centerX + iconSize / 2f, centerY + iconSize / 2f), iconPaint)
+            if (bitmap != null) {
+                iconBox.set(centerX - iconSize / 2f, centerY - iconSize / 2f,
+                    centerX + iconSize / 2f, centerY + iconSize / 2f)
+                canvas.drawBitmap(bitmap, null, iconBox, iconPaint)
+            }
             labelPaint.color = if (selected) ACCENT_COLOR else normalColor
             labelPaint.alpha = if (selected) 255 else 238
-            canvas.drawText(LABELS[index], centerX, LABEL_BASELINE_DP * frame.density, labelPaint)
+            if (!frame.iconOnly) canvas.drawText(frame.localizeNavigationLabel(LABELS[index]), centerX, LABEL_BASELINE_DP * frame.density, labelPaint)
             badgeTexts.getOrNull(index)?.takeUnless(String::isNullOrBlank)?.let { badge ->
                 val bx = centerX + 13f * frame.density; val by = 13f * frame.density
                 canvas.drawCircle(bx, by, (if (badge.length <= 1) 8f else 10f) * frame.density, badgePaint)
@@ -199,14 +322,30 @@ internal class WeiboNavigationState(private val context: Context) : AppNavigatio
         iconPaint.alpha = 255; iconPaint.colorFilter = null; labelPaint.alpha = 255
     }
 
+    private fun contentBounds(bitmap: Bitmap): Rect = iconContentBounds.getOrPut(bitmap) {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        fun occupied(y: Int): Boolean {
+            val start = y * bitmap.width
+            for (i in start until start + bitmap.width) if (Color.alpha(pixels[i]) > 8) return true
+            return false
+        }
+        var top = 0
+        while (top < bitmap.height && !occupied(top)) top++
+        var bottom = bitmap.height
+        while (bottom > top + 1 && !occupied(bottom - 1)) bottom--
+        if (bottom > top) Rect(0, top, bitmap.width, bottom) else Rect(0, 0, bitmap.width, bitmap.height)
+    }
+
     private fun loadBitmap(fileName: String): Bitmap? {
         val path = "weibo/$fileName"
         runCatching {
-            context.createPackageContext(MODULE_PACKAGE, Context.CONTEXT_IGNORE_SECURITY).assets
-                .open(path).use(BitmapFactory::decodeStream)
+            moduleAssets?.open(path)?.use(BitmapFactory::decodeStream)
         }.getOrNull()?.let { return it }
         return runCatching { javaClass.classLoader?.getResourceAsStream(path)?.use(BitmapFactory::decodeStream) }
-            .onFailure { XposedBridge.log("[LiquidTab][WeiboIcons] $fileName: $it") }.getOrNull()
+            .getOrNull() ?: WeiboEmbeddedIcons.decode(fileName).also { bitmap ->
+                if (bitmap == null) XposedBridge.log("[LiquidTab][WeiboIcons] Unable to decode $fileName")
+            }
     }
 
     private companion object {

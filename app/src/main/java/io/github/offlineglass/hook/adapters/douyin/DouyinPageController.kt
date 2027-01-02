@@ -25,13 +25,131 @@ import kotlin.math.roundToInt
 
 /** Douyin-only page geometry and control avoidance. */
 internal class DouyinPageController(private val context: Context) {
+    private val releaseViewportLift: (View) -> Unit = { layer ->
+        douyinMarginTargets.remove(layer)
+        DouyinControlMarginGuard.release(layer)
+    }
+    private val listPages = DouyinListPages.Layout(context.classLoader)
+    private val messageViewport = DouyinMessageViewport(context.classLoader)
+    private data class CouponOffset(val original: Float, var applied: Float)
+    private val grouponCouponOffsets = WeakHashMap<View, CouponOffset>()
+    private val grouponCouponPosition = IntArray(2)
+    private val grouponBarPosition = IntArray(2)
     private val feedCornerMasks = DouyinFeedCornerMasks()
+    private val fastForwardHint = DouyinFastForwardHint()
+    val fastForwardActive get() = fastForwardHint.active
     // Classification only: refreshed every layout-maintenance pass so newly
     // attached players and page changes never inherit an old negative result.
     private val videoContainerProbe = java.util.IdentityHashMap<View, Boolean>()
+    private val photoContainerProbe = java.util.IdentityHashMap<View, Boolean>()
+    private val groupBuyContainerProbe = java.util.IdentityHashMap<View, Boolean>()
+    private val resourceNames = android.util.SparseArray<String>()
+    private val liveMaskProbes = java.util.WeakHashMap<View, Boolean>()
+    private val liveMaskProbeLog = StringBuilder()
+    private val rootScan = ViewDepthStack()
+    private val pageScan = ViewDepthStack()
+    private val roleByDepth = arrayOfNulls<String>(DOUYIN_LAYOUT_MAX_DEPTH + 1)
+    /** Reuses traversal storage and its cursor instead of allocating a Pair per view. */
+    private class ViewDepthStack {
+        private var views = arrayOfNulls<View>(128)
+        private var depths = IntArray(128)
+        private var count = 0
+        private val cursor = Cursor()
+        class Cursor {
+            var view: View? = null
+            var depth = 0
+            operator fun component1(): View = view!!
+            operator fun component2(): Int = depth
+        }
+        fun push(view: View, depth: Int) {
+            if (count == views.size) { views = views.copyOf(count * 2); depths = depths.copyOf(count * 2) }
+            views[count] = view; depths[count] = depth; count++
+        }
+        fun isNotEmpty(): Boolean = count != 0
+        fun removeLast(): Cursor {
+            count--; cursor.view = views[count]; cursor.depth = depths[count]; views[count] = null
+            return cursor
+        }
+        fun clear() { views.fill(null, 0, count); count = 0; cursor.view = null }
+    }
     private val density = context.resources.displayMetrics.density
     private var currentRoot: ViewGroup? = null
     private var currentBarHeightPx = 0
+    private val videoControlAnchors = java.util.WeakHashMap<View, Int>()
+    private val barPosition = IntArray(2)
+    private val barRootPosition = IntArray(2)
+    private var actionLift = 0
+    private var lastActionOwner = -1
+    private var listCoveredFeed = false
+    private val photoBounds = Rect()
+
+    fun observeFeedHandoff(root: View, covered: Boolean, partial: Boolean) {
+        if (partial || (listCoveredFeed && !covered))
+            DouyinFeedViewport.refreshDuringHandoff(root, releaseViewportLift)
+        if (covered != listCoveredFeed) {
+            listCoveredFeed = covered
+            douyinLastLayoutAdjustAt = 0L
+        }
+    }
+    private val motion = DouyinControlMotion()
+    private val seekTouch = DouyinSeekTouch(motion)
+    val activeTrack: SeekBar? get() = seekTouch.activeTrack
+    private var expandedBarGeometry: ExpandedBarGeometry? = null
+
+    private data class ExpandedBarGeometry(
+        val rootWidth: Int,
+        val configuredHeight: Int,
+        val classicNavigation: Boolean,
+        val topFromBottom: Int,
+        val bottomGap: Int,
+    )
+    private var progressGapReported = false
+    private val progressTrackPosition = IntArray(2)
+    @Volatile private var diagnosticsEnabled = false
+    init {
+        context.applicationContext?.let { app ->
+            val page = WeakReference(this)
+            io.github.offlineglass.hook.HookConfigReader.onStartupWorker {
+                val enabled = app.getExternalFilesDir(null)?.resolve("dy_diagnostics")?.exists() == true
+                page.get()?.diagnosticsEnabled = enabled
+            }
+        }
+    }
+    private var messageInputRef = WeakReference<View>(null)
+    private val messageInputRect = Rect()
+    private var nextMessageInputProbe = 0L
+    private val messageInputId by lazy(LazyThreadSafetyMode.NONE) {
+        context.resources.getIdentifier("msg_et", "id", context.packageName)
+    }
+    fun messageComposerVisible(root: View?): Boolean {
+        root ?: return false
+        if (DouyinChatInsets.active(root)) return true
+        if (messageInputId == 0) return false
+        var input = messageInputRef.get()
+        if (input == null || !input.isAttachedToWindow || input.rootView !== root) {
+            val now = SystemClock.uptimeMillis()
+            if (now < nextMessageInputProbe) return false
+            nextMessageInputProbe = now + 200L
+            input = root.findViewById<View>(messageInputId) as? android.widget.EditText
+            messageInputRef = WeakReference(input)
+        }
+        return input != null && input.isShown && input.alpha > 0.01f &&
+            input.getGlobalVisibleRect(messageInputRect) && !messageInputRect.isEmpty
+    }
+    fun requiresNativeNavigationFit(root: View, composerVisible: Boolean = messageComposerVisible(root)) =
+        (composerVisible && !DouyinChatInsets.keepsNavigationEdge(root)) ||
+            DouyinCommentLayoutHooks.requiresNativeNavigationFit(root)
+    fun profilePageActive(): Boolean = otherProfilePageActive()
+    private fun otherProfilePageActive(): Boolean = DouyinProfilePages.isVisible(currentRoot)
+    private fun isUnderProfileContent(view: View): Boolean {
+        if (DouyinProfilePages.contains(view)) return true
+        var node: View? = view
+        while (node != null) {
+            if (node.javaClass.simpleName == "ProfileViewPager") return true
+            node = node.parent as? View
+        }
+        return false
+    }
     private var classicNavigationLift = false
     private val douyinVideoDiagBuffer = StringBuilder(1024)
     private var lastDouyinVideoDiagFlushAt = 0L
@@ -47,6 +165,7 @@ internal class DouyinPageController(private val context: Context) {
     val shopPageActive: Boolean get() = douyinShopPageActive
     private var douyinSpecialPageLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var douyinCouponPageRef: WeakReference<View>? = null
+    private var feedChromeAmbiguous = false
     private var douyinLocationCommentRef: WeakReference<ViewGroup>? = null
     private var douyinGroupBuyBackToTopRef: WeakReference<View>? = null
     private var douyinGroupBuyBackToTopBaseTranslation = 0f
@@ -58,16 +177,13 @@ internal class DouyinPageController(private val context: Context) {
 
 private var douyinCachedOverlayRef: WeakReference<View>? = null
 
-private var douyinCachedProgressRef: WeakReference<View>? = null
 
 private var douyinCachedChipRef: WeakReference<View>? = null
-private val douyinPaddingInsetLock = HashMap<View, Int>()
+private val douyinPaddingInsetLock = WeakHashMap<View, Int>()
 
 
 
-private val douyinMarginTargets = HashMap<View, Int>()
-private val douyinMessageBaselineTops = java.util.WeakHashMap<View, Int>()
-private val douyinMessageListMotion = java.util.WeakHashMap<View, Pair<Int, Long>>()
+private val douyinMarginTargets = WeakHashMap<View, Int>()
 
 
 
@@ -94,7 +210,16 @@ private val douyinAdvertisementCache = java.util.WeakHashMap<View, Pair<Long, Bo
 
     private var lastDouyinDiagFileAt = 0L
 
-    fun update(host: View, barHeightPx: Int) {
+    fun updateMessageViewport(host: GlassHostLayout) {
+        val root = host.rootView as? ViewGroup ?: return
+        if (root.height > 0 && host.height > 0 && !messageComposerVisible(root)) {
+            messageViewport.update(root, host.adapterSelectedIndex, host.height)
+        }
+    }
+
+    fun bindMessageHandoff(host: GlassHostLayout) = DouyinChatInsets.markMainNavigation(host, messageViewport)
+
+    fun update(host: View, barHeightPx: Int, expandedRise: Int, rowTop: Int, actionOwner: Int) {
         currentBarHeightPx = barHeightPx
         val classicNavigation = (host as? GlassHostLayout)?.config?.classicNavigation == true
         if (classicNavigationLift != classicNavigation) {
@@ -112,9 +237,26 @@ private val douyinAdvertisementCache = java.util.WeakHashMap<View, Pair<Long, Bo
         // root view instead — the feed geometry must not depend on a view that
         // only ever exists off-screen.
         val root = host.rootView as? ViewGroup ?: return
+        if (currentRoot !== root) {
+            seekTouch.clear()
+            motion.clear()
+            expandedBarGeometry = null
+            messageViewport.restore()
+            fastForwardHint.restore()
+        }
         currentRoot = root
 
         if (root.width <= 0 || root.height <= 0) return
+        // A cached visible secondary profile owns its native layout. Keep the
+        // cheap visibility check alive for immediate return animations, but
+        // avoid rediscovering the entire profile grid on every draw.
+        if (otherProfilePageActive()) {
+            fastForwardHint.restore()
+            context.findActivity()?.let { activity ->
+                DouyinCommentLayoutHooks.updateNavigationAppearance(activity, root)
+            }
+            return
+        }
 
         // Douyin may restore its navigation-bar inset while changing feed tabs.
 
@@ -122,16 +264,75 @@ private val douyinAdvertisementCache = java.util.WeakHashMap<View, Pair<Long, Bo
 
         // whether the liquid host itself is temporarily visible.
 
-        context.findActivity()?.let(GlassInstaller::ensureNavigationBarImmersion)
+        val composerVisible = messageComposerVisible(root)
+        context.findActivity()?.let { activity ->
+            if (composerVisible) DouyinChatInsets.watch(activity)
+            GlassInstaller.setNavigationBarImmersion(activity, !requiresNativeNavigationFit(root, composerVisible))
+            DouyinCommentLayoutHooks.updateNavigationAppearance(activity, root)
+        }
+        if (composerVisible) {
+            fastForwardHint.restore()
+            return
+        }
 
         val now = SystemClock.uptimeMillis()
-
-        if (now - douyinLastLayoutAdjustAt < DOUYIN_LAYOUT_ADJUST_INTERVAL_MS) return
+        val panel = host as? GlassHostLayout
+        val reservationChanged = actionLift != expandedRise || actionOwner != lastActionOwner
+        lastActionOwner = actionOwner
+        actionLift = expandedRise
+        val geometry = expandedBarGeometry
+        val layout = if (panel?.usesFeedCollapseGeometry == true) panel.animatedNavigationLayout() else null
+        val progress = layout?.collapseProgress ?: 0f
+        val animating = progress > 0f && progress < 1f
+        if (panel != null && panel.barVisibilityTarget && !panel.barVisibilityAnimating) {
+            val height = host.height.toFloat()
+            var top = layout?.let { it.mainBottomY(height) - (it.mainHeight ?: height) } ?: 0f
+            if (layout != null && layout.actionSize > 0f) top = minOf(top, layout.actionBottomY(height) - layout.actionSize)
+            if (expandedRise > 0) top = minOf(top, rowTop.toFloat())
+            val gap = (geometry?.bottomGap ?: 0) / 2
+            motion.move(root, expandedRise + top + progress * (gap - 3f * density))
+        }
+        // Motion uses the bar clock above. Only discovery needs a traversal.
+        val stable = motion.hasTargets && geometry?.rootWidth == root.width &&
+            geometry.configuredHeight == barHeightPx && geometry.classicNavigation == classicNavigation &&
+            !fastForwardActive && !douyinShopPageActive
+        val interval = when {
+            stable && animating -> 240L
+            stable && expandedRise > 0 -> 96L
+            else -> DOUYIN_LAYOUT_ADJUST_INTERVAL_MS
+        }
+        if (!reservationChanged && now - douyinLastLayoutAdjustAt < interval) return
 
         douyinLastLayoutAdjustAt = now
         videoContainerProbe.clear()
+        photoContainerProbe.clear()
+        groupBuyContainerProbe.clear()
+        listPages.update(root) { view ->
+            val previous = douyinMarginTargets.remove(view)
+            DouyinControlMarginGuard.release(view)
+            val params = view.layoutParams as? ViewGroup.MarginLayoutParams
+            if (previous != null && params?.bottomMargin == previous) {
+                params.bottomMargin = 0
+                view.layoutParams = params
+            }
+        }
 
 
+
+        val mall = listPages.activeMallRoot
+        douyinShopPageActive = mall != null
+        adjustDouyinShopBackToTop(root, mall, (root.height - barHeightPx).coerceAtLeast(0))
+        if (mall != null) {
+            fastForwardHint.restore()
+            return
+        }
+
+        listPages.activeGrouponRoot?.let { group ->
+            fastForwardHint.restore()
+            douyinShopPageActive = false
+            updateGrouponOverlay(group, root, host, now)
+            return
+        }
 
         var bottomSpace = douyinBottomSpace?.get()?.takeIf { it.isAttachedToWindow }
 
@@ -158,118 +359,61 @@ private val douyinAdvertisementCache = java.util.WeakHashMap<View, Pair<Long, Bo
 
             .coerceAtLeast(0)
 
-        adjustDouyinShopBackToTop(root, clearanceTop)
 
         val douyinPagerCandidates = ArrayList<View>()
 
         var progressControl: View? = null
+        var multipleProgressControls = false
+        val fastForwardEnabled = (host as? GlassHostLayout)?.config?.enabled == true
+        var speedFooter: ViewGroup? = null
+        var multipleSpeedFooters = false
+        // Reuse this pass for subpage discovery instead of walking the same
+        // (potentially thousands of list item) views separately for each page.
+        var groupBuySelected = false
+        var groupBuyBackToTop: View? = null
+        var feedChrome: View? = null
+        var multipleFeedChrome = false
+        val chromeVisible = Rect()
 
         var visited = 0
 
-        val stack = ArrayDeque<Pair<View, Int>>()
+        val stack = rootScan
+        stack.clear()
+        stack.push(root, 0)
 
-        stack += root to 0
-
-        douyinShopPageActive = false
-        val rootScreen = IntArray(2).also(root::getLocationOnScreen)
 
         while (stack.isNotEmpty() && visited++ < DOUYIN_LAYOUT_MAX_VIEWS) {
 
             val (view, depth) = stack.removeLast()
+            // The comment sheet has its own pager, search header and inset policy.
+            // Feed viewport and control heuristics must never enter that subtree.
+            if (view is GlassHostLayout || view is io.github.offlineglass.hook.adapters.AdapterOwnedOverlay ||
+                DouyinCommentLayoutHooks.isSheet(view) || listPages.isGrouponViewport(view)) continue
+            // The traversal is depth-first. Inherit the nearest fragment role
+            // once instead of walking back up the tree for every descendant.
+            roleByDepth[depth] = DouyinListPages.directRole(view) ?: if (depth > 0) roleByDepth[depth-1] else null
 
             val idName = viewResourceEntryName(view)
-
-
-            if (douyinIsFeaturedFeedRoot(view)) {
-                (view.parent as? ViewGroup)?.let { parent ->
-                    if (parent.paddingBottom != 0) {
-                        parent.setPadding(parent.paddingLeft, parent.paddingTop,
-                            parent.paddingRight, 0)
-                    }
-                    if (parent.clipToPadding) parent.clipToPadding = false
-                }
-                val params = view.layoutParams as? ViewGroup.MarginLayoutParams
-                if (params != null &&
-                    (params.bottomMargin != 0 || params.height != ViewGroup.LayoutParams.MATCH_PARENT)
-                ) {
-                    params.bottomMargin = 0
-                    params.height = ViewGroup.LayoutParams.MATCH_PARENT
-                    view.layoutParams = params
-                    view.requestLayout()
-                }
-                douyinMarginTargets.remove(view)
-                // The Featured feed keeps its own pre-tab-bar height after the outer
-                // page has grown. Extend only its refresh/list chain; card children
-                // and the seek bar must retain their original layout.
-                val featuredIds = setOf("dly", "diw", "dk2", "dk1")
-                var featuredParent: ViewGroup = view as ViewGroup
-                for (featuredId in featuredIds) {
-                    val child = (0 until featuredParent.childCount)
-                        .map(featuredParent::getChildAt)
-                        .firstOrNull { viewResourceEntryName(it) == featuredId }
-                        ?: break
-                    if (featuredParent.paddingBottom != 0) {
-                        featuredParent.setPadding(featuredParent.paddingLeft,
-                            featuredParent.paddingTop, featuredParent.paddingRight, 0)
-                    }
-                    if (featuredParent.clipToPadding) featuredParent.clipToPadding = false
-                    val childParams = child.layoutParams as? ViewGroup.MarginLayoutParams
-                    if (childParams != null && (childParams.bottomMargin != 0 ||
-                            childParams.height != ViewGroup.LayoutParams.MATCH_PARENT)) {
-                        childParams.bottomMargin = 0
-                        childParams.height = ViewGroup.LayoutParams.MATCH_PARENT
-                        child.layoutParams = childParams
-                        child.requestLayout()
-                    }
-                    featuredParent = child as? ViewGroup ?: break
+            if (fastForwardEnabled && idName == "bottom_layout") {
+                fastForwardHint.match(view, root)?.let { footer ->
+                    if (speedFooter != null) multipleSpeedFooters = true
+                    speedFooter = footer
                 }
             }
-
-            if (idName == "s+i" &&
-                view.javaClass.simpleName == "SkyLightTouchEventFrameLayout") {
-                (view.parent as? ViewGroup)?.let { parent ->
-                    if (parent.paddingBottom != 0) {
-                        parent.setPadding(parent.paddingLeft, parent.paddingTop,
-                            parent.paddingRight, 0)
-                    }
-                    if (parent.clipToPadding) parent.clipToPadding = false
-                }
-                val params = view.layoutParams as? ViewGroup.MarginLayoutParams
-                if (params != null &&
-                    (params.bottomMargin != 0 || params.height != ViewGroup.LayoutParams.MATCH_PARENT)
-                ) {
-                    params.bottomMargin = 0
-                    params.height = ViewGroup.LayoutParams.MATCH_PARENT
-                    view.layoutParams = params
-                    view.requestLayout()
-                }
-                douyinMarginTargets.remove(view)
+            DouyinFeedViewport.fillFromPage(view, releaseViewportLift)
+            if (roleByDepth[depth] == "homepage_groupon") {
+                groupBuySelected = true
+                if (view.isShown && view.isClickable &&
+                    view.contentDescription?.toString()?.contains("回到顶部") == true)
+                    groupBuyBackToTop = view
             }
 
-            if ((idName == "s3m" || idName == "i=-") &&
-                !douyinIsUnderLocalPage(view)) {
-                val params = view.layoutParams as? ViewGroup.MarginLayoutParams
-                if (params != null &&
-                    (params.bottomMargin != 0 || params.height != ViewGroup.LayoutParams.MATCH_PARENT)
-                ) {
-                    params.bottomMargin = 0
-                    params.height = ViewGroup.LayoutParams.MATCH_PARENT
-                    view.layoutParams = params
-                    view.requestLayout()
-                }
-                douyinMarginTargets.remove(view)
-            }
 
-            if (idName == "pmr" && view.isShown && view.width >= root.width * 0.85f) {
-                val shopScreen = IntArray(2).also(view::getLocationOnScreen)
-                if (kotlin.math.abs(shopScreen[0] - rootScreen[0]) < root.width * 0.5f) {
-                    douyinShopPageActive = true
-                }
-            }
-
-            if (view.javaClass.simpleName == "0wNK" && view.isShown &&
-                view.width >= root.width * 0.85f) {
-                douyinCouponPageRef = WeakReference(view)
+            if (view.width >= root.width * 0.85f && view.isShown &&
+                DouyinFeedChromeBinding.matches(view) && view.getGlobalVisibleRect(chromeVisible) &&
+                chromeVisible.height() >= root.height * .5f && chromeVisible.width() >= root.width * .85f) {
+                if (feedChrome != null && feedChrome !== view) multipleFeedChrome = true
+                else feedChrome = view
             }
 
             if (idName == DOUYIN_BOTTOM_SPACE_ID) {
@@ -297,58 +441,26 @@ private val douyinAdvertisementCache = java.util.WeakHashMap<View, Pair<Long, Bo
 
             val overlayRoot = douyinIsVideoControlsRoot(view)
 
-            val progressId = idName == DOUYIN_PROGRESS_ID ||
-
-                idName == DOUYIN_PROGRESS_ID_ALT ||
-
-                idName in DOUYIN_PROGRESS_NAME_SET
-
             if (overlayRoot && view.isAttachedToWindow) {
-
                 controlsRoots[view] = view
-
             }
-
-val progressLikeClass = !progressId && view.javaClass.name.let { name ->
-
-    (name.contains("Progress") || name.contains("SeekBar") ||
-
-        name.contains("Scrubber")) && view.width > 0 &&
-
-    view.height <= (40f * density).toInt() && view.width >= root.width * 0.25f
-
-}
-if ((progressId || view is SeekBar || progressLikeClass) && view.isAttachedToWindow) {
-
-                // Douyin fades the progress line out shortly after playback
-
-                // starts; force it back so it stays visible.
-
-                if (view.visibility != View.VISIBLE) view.visibility = View.VISIBLE
-
-                if (view.alpha != 1f) view.alpha = 1f
-
-                val stableParent = view.parent as? View
-
-                val progressTarget = stableParent ?: view
-
-                controlsRoots[progressTarget] = view
-
-                progressControl = progressTarget
-
+            if (view is SeekBar && view.javaClass.name == DOUYIN_PROGRESS_TRACK && view.isAttachedToWindow) {
+                val owner = view.parent as? ViewGroup
+                if (owner?.javaClass?.name == DOUYIN_PROGRESS_OWNER) {
+                    if (view.visibility != View.VISIBLE) view.visibility = View.VISIBLE
+                    if (view.alpha != 1f) view.alpha = 1f
+                    val previous = progressControl
+                    if (previous == null || (!previous.isShown && owner.isShown)) {
+                        controlsRoots[owner] = view
+                        progressControl = owner
+                    } else if (previous.isShown && owner.isShown) {
+                        multipleProgressControls = true
+                    }
+                }
             }
-
-            val label = when (view) {
-
-                is TextView -> view.text?.toString()
-
-                else -> view.contentDescription?.toString()
-
-            }.orEmpty()
-
-val relatedHit = DOUYIN_RELATED_SEARCH_TEXT.any { label.contains(it) }
-
-if (relatedHit && view.isAttachedToWindow) {
+            val label = if (view is TextView) view.text else view.contentDescription
+            if (!label.isNullOrEmpty() && view.isAttachedToWindow &&
+                DOUYIN_RELATED_SEARCH_TEXT.any { label.contains(it) }) {
 
                 // Include the pill/background rather than moving only its text.
 
@@ -375,13 +487,38 @@ if (relatedHit && view.isAttachedToWindow) {
 
             if (view is ViewGroup && depth < DOUYIN_LAYOUT_MAX_DEPTH) {
 
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
+                for (index in 0 until view.childCount) stack.push(view.getChildAt(index), depth + 1)
 
             }
 
         }
 
 
+
+        if (multipleFeedChrome != feedChromeAmbiguous) {
+            feedChromeAmbiguous = multipleFeedChrome
+            if (multipleFeedChrome) Log.w("OfflineGlassDouyin", "native feed chrome ambiguous; geometry adjustment paused")
+        }
+        douyinCouponPageRef = if (multipleFeedChrome) null else feedChrome?.let(::WeakReference)
+
+        if (otherProfilePageActive()) {
+            // Header data can arrive after a generic overlay was classified.
+            // Undo only margins this controller owns, before retaining the
+            // profile's native layout and skipping feed maintenance.
+            val owned = douyinMarginTargets.entries.iterator()
+            while (owned.hasNext()) {
+                val (view, lift) = owned.next()
+                if (!DouyinProfilePages.contains(view)) continue
+                DouyinControlMarginGuard.release(view)
+                val params = view.layoutParams as? ViewGroup.MarginLayoutParams
+                if (params?.bottomMargin == lift) {
+                    params.bottomMargin = 0
+                    view.layoutParams = params
+                }
+                owned.remove()
+            }
+            return
+        }
 
         bottomSpace?.let { spacer ->
 
@@ -460,6 +597,7 @@ if (relatedHit && view.isAttachedToWindow) {
 
 
         for (feed in pagerSet) {
+            if (DouyinCommentLayoutHooks.owns(feed) || isUnderProfileContent(feed)) continue
 
 
 
@@ -490,8 +628,6 @@ if (relatedHit && view.isAttachedToWindow) {
                     params.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
                     params.height = ViewGroup.LayoutParams.MATCH_PARENT
                     feed.layoutParams = params
-                    feed.requestLayout()
-                    (feed.parent as? View)?.requestLayout()
                 }
 
 
@@ -505,7 +641,6 @@ if (relatedHit && view.isAttachedToWindow) {
                     params.bottomMargin = 0
                     params.height = ViewGroup.LayoutParams.MATCH_PARENT
                     feed.layoutParams = params
-                    feed.requestLayout()
                 }
 
 
@@ -522,6 +657,8 @@ if (relatedHit && view.isAttachedToWindow) {
             if (pageHost != null) {
                 for (index in 0 until pageHost.childCount) {
                     val page = pageHost.getChildAt(index)
+                    if (isUnderProfileContent(page)) continue
+                    if (DouyinListPages.role(page) == "homepage_groupon") continue
                     if (!page.isAttachedToWindow || page.width < root.width * 0.85f ||
                         douyinPageLooksLikeAdvertisement(page) ||
                         douyinPageContainsCouponRoot(page)
@@ -539,7 +676,6 @@ if (relatedHit && view.isAttachedToWindow) {
                         }
                         if (changed) {
                             page.layoutParams = pageParams
-                            page.requestLayout()
                         }
                     }
                     extendDouyinPhotoContentToBottom(page, root)
@@ -554,10 +690,10 @@ if (relatedHit && view.isAttachedToWindow) {
 
         douyinExpandedPagers.retainAll(aliveCodes)
 
+        fastForwardHint.update(speedFooter.takeUnless { multipleSpeedFooters }, root)
         adjustDouyinCouponPage(root, clearanceTop)
-        adjustDouyinGroupBuyPage(root)
-        adjustDouyinMessagePage(root)
-        adjustDouyinLocationCommentGap(root)
+        adjustDouyinGroupBuyPage(root, groupBuySelected, groupBuyBackToTop)
+        // Compound comments are handled in their own window by DouyinCommentLayoutHooks.
 
         // Resource names on the per-video controls root are obfuscated and
         // rotate between Douyin releases. When i7/ja no longer exists, locate
@@ -567,6 +703,11 @@ if (relatedHit && view.isAttachedToWindow) {
                 val pageHost = feed as? ViewGroup ?: continue
                 for (index in 0 until pageHost.childCount) {
                     val page = pageHost.getChildAt(index)
+                    // These list pages have their own fill-to-bottom rules and
+                    // no video overlay to lift. Do not run the nested geometry
+                    // fallback over their cards on every maintenance pass.
+                    if (DouyinListPages.role(page) == "homepage_groupon" ||
+                        messageViewport.contains(page)) continue
                     // Nested pagers inside a controls root do not own a
                     // second lift. In early layout they can otherwise cache
                     // only the footer (cne), leaving sibling controls behind.
@@ -621,11 +762,50 @@ if (relatedHit && view.isAttachedToWindow) {
 
 
 
-        // ---- Video controls: the per-page overlay root (i7) carries the
+        // ---- Video controls: the per-page overlay root carries the
         // caption, action column and related-search pill inside each video
         // page. Raising it by margin lifts every control while keeping the
         // page-relative position fixed, so swiping slides the controls
         // together with the video exactly like the native feed.
+
+        val panelParent = panel?.parent as? View
+        val commentVisible = DouyinCommentLayoutHooks.visibleSheet(root) != null
+        val preserveLift = commentVisible || panel?.barVisibilityAnimating == true ||
+            panel?.barVisibilityTarget == false
+        if (panel != null && !preserveLift && panel.isShown && panel.isLaidOut &&
+            !host.isLayoutRequested && host.height > 0 && panelParent != null
+        ) {
+            panelParent.getLocationOnScreen(barPosition)
+            root.getLocationOnScreen(barRootPosition)
+            // The layout edge excludes the host's animated scale and translation.
+            val top = barPosition[1] - barRootPosition[1] + host.top - panelParent.scrollY
+            expandedBarGeometry = ExpandedBarGeometry(
+                root.width, barHeightPx, classicNavigationLift, root.height - top,
+                (root.height - top - host.height).coerceAtLeast(0),
+            )
+        }
+        val expandedBar = expandedBarGeometry?.takeIf {
+            it.rootWidth == root.width &&
+                it.configuredHeight == barHeightPx && it.classicNavigation == classicNavigationLift
+        }
+        val expandedBarTop = (expandedBar?.let { root.height - it.topFromBottom } ?: clearanceTop) - actionLift
+        val holdExistingLift = preserveLift && expandedBar != null
+        val progressRoot = progressControl.takeUnless { multipleProgressControls }
+        val track = (progressRoot?.let(controlsRoots::get) as? SeekBar)
+            ?.takeIf { it.parent === progressRoot && it.height > 0 }
+        val safeGap = (DOUYIN_CONTROL_SAFE_GAP_DP * density).roundToInt()
+        val normalProgressLift = ((21f + 10f - DOUYIN_CONTROL_SAFE_GAP_DP) * density).roundToInt() + actionLift
+        val classicProgressLift = (DOUYIN_PROGRESS_EXTRA_LIFT_DP * density).roundToInt() + actionLift
+        val progressTrackBottom = when {
+            expandedBar != null -> expandedBarTop - expandedBar.bottomGap / 2
+            classicNavigationLift -> clearanceTop - safeGap - classicProgressLift -
+                (if (track != null) progressRoot.height - track.bottom else 0)
+            track != null -> clearanceTop - safeGap - normalProgressLift
+            else -> clearanceTop - safeGap
+        }
+        val videoControlBottom = progressTrackBottom - (DOUYIN_CONTROL_ABOVE_PROGRESS_DP * density).roundToInt()
+        val videoControlExtra = expandedBarTop - safeGap - videoControlBottom
+        motion.beginBinding()
 
         for (target in controlsRoots.keys) {
             val name = viewResourceEntryName(target)
@@ -646,12 +826,13 @@ if (relatedHit && view.isAttachedToWindow) {
                 !douyinContainsFullWidthPhoto(target, root) &&
                 !douyinContainsGroupBuyContent(target)
             ) {
+                if (!holdExistingLift) updateVideoControlAnchor(target, videoControlBottom)
                 liftDouyinControlByMargin(
                     target,
                     root,
-                    clearanceTop,
-                    ((DOUYIN_CONTROLS_EXTRA_LIFT_DP +
-                        if (classicNavigationLift) DOUYIN_CLASSIC_CONTROLS_EXTRA_DP else 0f) * density).roundToInt(),
+                    expandedBarTop,
+                    videoControlExtra,
+                    holdExistingLift = holdExistingLift,
                 )
             }
         }
@@ -659,30 +840,38 @@ if (relatedHit && view.isAttachedToWindow) {
         // ---- Progress bar: fixed overlay layer above the tab bar; margin
         // lift is self-stable because it is computed from live positions.
 
-        var progress: View? = douyinCachedProgressRef?.get()?.takeIf { it.isAttachedToWindow }
-
-        if (progress == null && progressControl != null) {
-            progress = progressControl
-            douyinCachedProgressRef = WeakReference(progress)
-        }
-
-        if (progress != null) {
-            val progressRoot = progress!!
-            // wb9 is the visible track inside the full-height DProSeekBar.
-            // Anchor the track, rather than the invisible wrapper's bottom.
-            val track = (progressRoot as? ViewGroup)?.let { group ->
-                (0 until group.childCount).asSequence().map(group::getChildAt)
-                    .firstOrNull { it.javaClass.simpleName == "ProSeekBarView" && it.height > 0 }
-            }
-            val extra = if (classicNavigationLift) {
-                (DOUYIN_PROGRESS_EXTRA_LIFT_DP * density).roundToInt()
+        if (progressRoot != null) {
+            val extra = if (expandedBar != null) {
+                val bottomGap = expandedBar.bottomGap
+                val drawableBottom = track?.progressDrawable?.bounds?.takeUnless { it.isEmpty }?.bottom
+                val trackInkBottom = if (track != null && drawableBottom != null) {
+                    (track.paddingTop + drawableBottom).coerceIn(0, track.height)
+                } else null
+                val trackBottom = if (track != null && trackInkBottom != null) {
+                    if (!progressGapReported) {
+                        track.getLocationOnScreen(progressTrackPosition)
+                        root.getLocationOnScreen(barRootPosition)
+                        val visibleGap = barRootPosition[1] + expandedBarTop - progressTrackPosition[1] - trackInkBottom
+                        if (kotlin.math.abs(visibleGap - bottomGap / 2) <= 1) {
+                            progressGapReported = true
+                            Log.i("LiquidTab", "Douyin progress gap=$visibleGap bottomGap=$bottomGap")
+                        }
+                    }
+                    track.top + trackInkBottom
+                } else track?.bottom ?: progressRoot.height
+                clearanceTop - safeGap - progressTrackBottom - (progressRoot.height - trackBottom)
+            } else if (classicNavigationLift) {
+                classicProgressLift
             } else if (track != null) {
                 // Existing floating bar top is clearanceTop - 21dp (also
                 // used by coupon avoidance). Keep the visible track 10dp above.
-                ((21f + 10f - DOUYIN_CONTROL_SAFE_GAP_DP) * density).roundToInt() -
-                    (progressRoot.height - track.bottom)
+                normalProgressLift - (progressRoot.height - track.bottom)
             } else 0
-            liftDouyinControlByMargin(progressRoot, root, clearanceTop, extra)
+            if (!holdExistingLift) updateVideoControlAnchor(progressRoot, progressTrackBottom)
+            liftDouyinControlByMargin(
+                progressRoot, root, clearanceTop, extra,
+                lockLift = expandedBar == null, holdExistingLift = holdExistingLift,
+            )
         }
 
         // ---- Related-search pill: independent container lifted by margin.
@@ -695,8 +884,7 @@ if (relatedHit && view.isAttachedToWindow) {
             for (target in relatedSearchChips) {
                 if (target === progressControl) continue
                 if (douyinContainsGroupBuyContent(target)) continue
-                val name = viewResourceEntryName(target)
-                if (name == DOUYIN_CONTROLS_ROOT_ID || name == DOUYIN_CONTROLS_ROOT_ID_ALT) continue
+                if (douyinIsVideoControlsRoot(target)) continue
                 chip = target
                 douyinCachedChipRef = WeakReference(target)
                 break
@@ -706,12 +894,17 @@ if (relatedHit && view.isAttachedToWindow) {
         // A structural controls root is already raised above with its extra
         // clearance. Never apply the independent-pill lift to that same View.
         if (chip != null && douyinPageControlsCache.values.none { it === chip }) {
-            liftDouyinControlByMargin(chip!!, root, clearanceTop)
+            if (!holdExistingLift) updateVideoControlAnchor(chip, videoControlBottom)
+            liftDouyinControlByMargin(
+                chip, root, expandedBarTop, videoControlExtra, holdExistingLift = holdExistingLift,
+            )
         }
 
+        motion.finishBinding()
+        seekTouch.bind(track, now)
         val diagNow = SystemClock.uptimeMillis()
 
-        if (diagNow - lastDouyinDiagLogAt >= 2000L) {
+        if (diagnosticsEnabled && diagNow - lastDouyinDiagLogAt >= 2000L) {
 
             lastDouyinDiagLogAt = diagNow
 
@@ -738,7 +931,7 @@ if (relatedHit && view.isAttachedToWindow) {
 
         }
 
-        douyinWriteDiagDump(root, pager, controlsRoots.keys, progressControl, controlsRoots, clearanceTop)
+        if (diagnosticsEnabled) douyinWriteDiagDump(root, pager, controlsRoots.keys, progressControl, controlsRoots, clearanceTop)
 
         // Video Surface read-back was removed as unstable; the glass now carries
 
@@ -758,73 +951,75 @@ if (relatedHit && view.isAttachedToWindow) {
             val ttl = if (advertisement) 750L else 250L
             if (now - checkedAt < ttl) return advertisement
         }
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += page to 0
+        val stack = pageScan
+        stack.clear()
+        stack.push(page, 0)
         var visited = 0
         while (stack.isNotEmpty() && visited++ < 1200) {
             val (view, depth) = stack.removeLast()
-            val labels = arrayOf(
-                (view as? TextView)?.text?.toString().orEmpty().trim(),
-                view.contentDescription?.toString().orEmpty().trim(),
-            )
-            if (labels.any { label ->
-                    label == "广告" || label.startsWith("广告·") ||
-                        label.startsWith("广告 ") ||
-                        (label.length <= 24 && label.contains("广告")) ||
-                        label.equals("Ad", ignoreCase = true) ||
-                        label.contains("Sponsored", ignoreCase = true) ||
-                        label.contains("赞助")
-                }) {
-                douyinAdvertisementCache[page] = now to true
-                return true
-            }
-            // This Douyin build hosts the ad action row under u11/u10. The
-            // marker is supplementary to the visible advertisement label.
-            if (viewResourceEntryName(view) == "u11" && view is ViewGroup &&
-                (0 until view.childCount).any { index ->
-                    viewResourceEntryName(view.getChildAt(index)) == "u10"
-                }) {
+            if (adLabel((view as? TextView)?.text) || adLabel(view.contentDescription)) {
+                stack.clear()
                 douyinAdvertisementCache[page] = now to true
                 return true
             }
             if (view is ViewGroup && depth < 20) {
                 for (index in 0 until view.childCount) {
-                    stack += view.getChildAt(index) to (depth + 1)
+                    stack.push(view.getChildAt(index), depth + 1)
                 }
             }
         }
-        douyinAdvertisementCache[page] = now to false
-        return false
+        val unknown = stack.isNotEmpty()
+        stack.clear()
+        douyinAdvertisementCache[page] = now to unknown
+        return unknown
+    }
+
+    private fun adLabel(value: CharSequence?): Boolean {
+        if (value.isNullOrEmpty()) return false
+        val label = value.trim()
+        return label.startsWith("广告·") || label.startsWith("广告 ") ||
+            (label.length <= 24 && label.contains("广告")) || label.contentEquals("Ad", ignoreCase = true) ||
+            label.contains("Sponsored", ignoreCase = true) || label.contains("赞助")
     }
 
     private fun extendDouyinPhotoContentToBottom(page: View, root: ViewGroup) {
         val hasVideoSurface = douyinContainerHostsVideoSurface(page, root)
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += page to 0
+        val stack = pageScan
+        stack.clear()
+        stack.push(page, 0)
         var visited = 0
-        var largestImage: ImageView? = null
-        var imagePostContent: ImageView? = null
-        var largestArea = 0L
+        var candidate: ImageView? = null
         while (stack.isNotEmpty() && visited++ < 320) {
             val (view, depth) = stack.removeLast()
-            if (view is ImageView && view.isAttachedToWindow && view.isShown &&
-                view.width >= root.width * 0.72f && view.height >= root.height * 0.35f
+            if (view is ImageView && view.isAttachedToWindow && view.isShown && view.alpha > .01f &&
+                view.width >= root.width * .72f && view.height >= root.height * .35f &&
+                view.getGlobalVisibleRect(photoBounds) && photoBounds.width() >= root.width * .72f &&
+                photoBounds.height() >= root.height * .35f
             ) {
-                if (viewResourceEntryName(view) == "mia") imagePostContent = view
-                val area = view.width.toLong() * view.height.toLong()
-                if (area > largestArea) {
-                    largestArea = area
-                    largestImage = view
+                // A photo carousel can share its holder with a paused player. Require
+                // ownership by the visible carousel before preferring a still image.
+                var parent = view.parent as? View
+                var carousel = false
+                while (parent != null && parent !== page) {
+                    if (parent.javaClass.simpleName == "FeedPhotosGestureDispatchLayout") carousel = true
+                    parent = parent.parent as? View
+                }
+                if (!hasVideoSurface || carousel) {
+                    if (candidate != null) {
+                        stack.clear()
+                        return
+                    }
+                    candidate = view
                 }
             }
-            if (view is ViewGroup && depth < 9) {
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
+            if (view is ViewGroup && depth < 12 && view.visibility == View.VISIBLE) {
+                for (index in 0 until view.childCount) stack.push(view.getChildAt(index), depth + 1)
             }
         }
-        // Some image posts also contain an inactive SurfaceView. The current
-        // Douyin image-post artwork is `mia`; its presence takes precedence
-        // over the Surface when choosing which content should reach the edge.
-        val image = imagePostContent ?: (if (!hasVideoSurface) largestImage else null) ?: return
+        val incomplete = stack.isNotEmpty()
+        stack.clear()
+        if (incomplete) return
+        val image = candidate ?: return
         val rootLocation = IntArray(2).also(root::getLocationOnScreen)
         var current: View? = image
         while (current != null && current !== page) {
@@ -835,12 +1030,11 @@ if (relatedHit && view.isAttachedToWindow) {
                 val desiredHeight = root.height - top
                 val params = current.layoutParams as? ViewGroup.MarginLayoutParams
                 if (params != null && desiredHeight > current.height + (12f * density).roundToInt() &&
-                    desiredHeight > 0) {
+                    desiredHeight > 0 && (params.height != desiredHeight || params.bottomMargin != 0)) {
                     params.bottomMargin = 0
                     params.height = desiredHeight
                     douyinMarginTargets.remove(current)
                     current.layoutParams = params
-                    current.requestLayout()
                 }
             }
             current = current.parent as? View
@@ -851,6 +1045,10 @@ if (relatedHit && view.isAttachedToWindow) {
     }
 
     private fun douyinContainsFullWidthPhoto(container: View, root: View): Boolean {
+        photoContainerProbe[container]?.let { return it }
+        return douyinContainsFullWidthPhotoUncached(container, root).also { photoContainerProbe[container] = it }
+    }
+    private fun douyinContainsFullWidthPhotoUncached(container: View, root: View): Boolean {
         val stack = ArrayDeque<Pair<View, Int>>()
         stack += container to 0
         var visited = 0
@@ -870,57 +1068,21 @@ if (relatedHit && view.isAttachedToWindow) {
         view.javaClass.simpleName == "MonitorScrollFrameLayout"
 
     private fun douyinIsVideoControlsRoot(view: View): Boolean {
-        val name = viewResourceEntryName(view)
-        if (name == DOUYIN_CONTROLS_ROOT_ID || name == DOUYIN_CONTROLS_ROOT_ID_ALT) return true
-        // 40.6.0 runtime records identify i6 as the actual controls root.
-        // Its loading children (e.g. i-6) must never become a second lift owner.
         val parent = view.parent as? View ?: return false
-        if (name == "i-6" && view.javaClass.simpleName == "MeasureOnceCheckDrawChildRelativeLayout" &&
-            viewResourceEntryName(parent) == "i6" &&
-            parent.javaClass.simpleName == "PenetrateTouchRelativeLayout") {
-            val frame = parent.parent as? View ?: return false
-            return frame.javaClass.simpleName == "MonitorScrollFrameLayout" &&
-                (frame.parent as? View)?.javaClass?.simpleName == "VideoViewHolderRootView"
-        }
-        return name == "i6" && view.javaClass.simpleName == "PenetrateTouchRelativeLayout" &&
-            parent.javaClass.simpleName == "MonitorScrollFrameLayout" &&
-            (parent.parent as? View)?.javaClass?.simpleName == "VideoViewHolderRootView"
+        val controls = if (view.javaClass.simpleName == "MeasureOnceCheckDrawChildRelativeLayout") parent else view
+        val frame = controls.parent as? View ?: return false
+        return controls.javaClass.simpleName == "PenetrateTouchRelativeLayout" &&
+            frame.javaClass.simpleName == "MonitorScrollFrameLayout" &&
+            (frame.parent as? View)?.javaClass?.simpleName == "VideoViewHolderRootView"
     }
 
-    private fun douyinIsFeaturedFeedRoot(view: View): Boolean {
-        val parent = view.parent as? View ?: return false
-        return viewResourceEntryName(view) == "dir" &&
-            viewResourceEntryName(parent) == "i=+" &&
-            view.width >= (currentRoot?.width ?: 0) * 0.8f &&
-                view.height >= (currentRoot?.height ?: 0) * 0.5f
-    }
+    private fun douyinIsFeaturedFeedRoot(view: View): Boolean =
+        DouyinListPages.role(view) == "homepage_mediumvideo"
 
     private fun douyinIsUnderFeaturedFeedRoot(view: View): Boolean {
         var current: View? = view
         while (current != null) {
             if (douyinIsFeaturedFeedRoot(current)) return true
-            current = current.parent as? View
-        }
-        return false
-    }
-
-    private fun douyinIsUnderMessagePage(view: View): Boolean {
-        var current: View? = view
-        var hasMessageHost = false
-        while (current != null) {
-            when (viewResourceEntryName(current)) {
-                "p0+" -> hasMessageHost = true
-                "wt4" -> if (hasMessageHost) return true
-            }
-            current = current.parent as? View
-        }
-        return false
-    }
-
-    private fun douyinIsUnderLocalPage(view: View): Boolean {
-        var current: View? = view
-        while (current != null) {
-            if (current.javaClass.simpleName == "NearbySkyLightTouchEventFrameLayout") return true
             current = current.parent as? View
         }
         return false
@@ -941,23 +1103,30 @@ if (relatedHit && view.isAttachedToWindow) {
 
     private fun adjustDouyinShopBackToTop(
         root: ViewGroup,
+        mall: View?,
         clearanceTop: Int,
-        forceSearch: Boolean = false,
+
     ) {
         fun inShopContainer(view: View): Boolean {
             var current: View? = view
             while (current != null && current !== root) {
-                if (viewResourceEntryName(current) == "pmr") return true
+                if (current === mall) return true
                 current = current.parent as? View
             }
             return false
         }
 
         val previous = douyinShopBackToTopRef?.get()
+        if (mall == null) {
+            if (previous?.isAttachedToWindow == true) previous.translationY = douyinShopBackToTopBaseTranslation
+            douyinShopBackToTopRef = null
+            douyinShopBackToTopLastSearchAt = 0L
+            return
+        }
         var button = previous?.takeIf { it.isAttachedToWindow && it.isShown &&
             inShopContainer(it) }
         val now = SystemClock.uptimeMillis()
-        if (button == null && !forceSearch && now - douyinShopBackToTopLastSearchAt < 400L) {
+        if (button == null && now - douyinShopBackToTopLastSearchAt < 400L) {
             if (previous != null && previous.isAttachedToWindow) {
                 previous.translationY = douyinShopBackToTopBaseTranslation
             }
@@ -967,11 +1136,12 @@ if (relatedHit && view.isAttachedToWindow) {
         if (button == null) {
             douyinShopBackToTopLastSearchAt = now
             val stack = ArrayDeque<Pair<View, Int>>()
-            stack += root to 0
+            stack += mall to 0
             var visited = 0
-            while (stack.isNotEmpty() && visited++ < DOUYIN_LAYOUT_MAX_VIEWS) {
+            while (stack.isNotEmpty() && visited++ < 512) {
                 val (view, depth) = stack.removeLast()
-                if (view.isShown && view.contentDescription?.toString()?.contains("返回顶部") == true &&
+                if (!view.isShown || listPages.isRecycler(view) || view is android.webkit.WebView) continue
+                if (view.contentDescription?.toString()?.contains("返回顶部") == true &&
                     view.width < root.width * 0.2f && inShopContainer(view)
                 ) {
                     button = view.parent as? View ?: view
@@ -1020,41 +1190,71 @@ if (relatedHit && view.isAttachedToWindow) {
     }
 
     private fun douyinContainsGroupBuyContent(container: View): Boolean {
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += container to 0
-        var visited = 0
-        while (stack.isNotEmpty() && visited++ < 350) {
-            val (view, depth) = stack.removeLast()
-            if (viewResourceEntryName(view) == "ehh") return true
-            if (view is ViewGroup && depth < 12) {
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
+        groupBuyContainerProbe[container]?.let { return it }
+        return douyinContainsGroupBuyContentUncached(container).also { groupBuyContainerProbe[container] = it }
+    }
+    private fun douyinContainsGroupBuyContentUncached(container: View): Boolean =
+        DouyinListPages.contains(container)
+
+    val grouponPageActive: Boolean get() = listPages.activeGrouponRoot != null
+    private var grouponOverlayRoot = WeakReference<View>(null)
+    private var grouponCoupon = WeakReference<View>(null)
+    private var grouponBackButton = WeakReference<View>(null)
+    private var grouponOverlayProbeAt = Long.MIN_VALUE
+
+    private fun updateGrouponOverlay(group: View, root: ViewGroup, host: View, now: Long) {
+        if (grouponOverlayRoot.get() !== group || now - grouponOverlayProbeAt >= 250L) {
+            grouponOverlayProbeAt = now
+            grouponOverlayRoot = WeakReference(group)
+            var coupon: View? = null
+            var ambiguousCoupon = false
+            var button: View? = null
+            val stack = rootScan
+            stack.clear()
+            stack.push(group, 0)
+            var visited = 0
+            while (stack.isNotEmpty() && visited++ < 512) {
+                val (view, depth) = stack.removeLast()
+                if (!view.isShown || listPages.isRecycler(view)) continue
+                if (isGrouponCoupon(view)) {
+                    if (coupon == null) coupon = view else ambiguousCoupon = true
+                    continue
+                }
+                if (view.isClickable && view.contentDescription?.toString()?.contains("回到顶部") == true) {
+                    button = view
+                }
+                if (view is ViewGroup && depth < 24) {
+                    for (index in 0 until view.childCount) stack.push(view.getChildAt(index), depth + 1)
+                }
             }
+            stack.clear()
+            grouponCoupon = WeakReference(coupon.takeUnless { ambiguousCoupon })
+            grouponBackButton = WeakReference(button)
         }
-        return false
+        adjustDouyinGroupBuyPage(root, true, grouponBackButton.get()?.takeIf { it.isAttachedToWindow && it.isShown })
+        val coupon = grouponCoupon.get()?.takeIf { it.isAttachedToWindow && it.isShown && isGrouponCoupon(it) } ?: return
+        if (!host.isLaidOut || host.height <= 0 || coupon.height <= 0) return
+        val previous = grouponCouponOffsets[coupon]
+        val native = if (previous != null && previous.applied == coupon.translationY) previous.original else coupon.translationY
+        coupon.getLocationOnScreen(grouponCouponPosition)
+        host.getLocationOnScreen(grouponBarPosition)
+        val nativeBottom = grouponCouponPosition[1] + coupon.height - (coupon.translationY - native)
+        val desired = native + (grouponBarPosition[1] - 8f * density - nativeBottom).coerceAtMost(0f)
+        if (kotlin.math.abs(desired - coupon.translationY) > 1f) {
+            grouponCouponOffsets[coupon] = CouponOffset(native, desired)
+            coupon.translationY = desired
+        }
     }
 
-    private fun adjustDouyinGroupBuyPage(root: ViewGroup) {
-        var selected = false
-        var content: View? = null
-        var backToTop: View? = null
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += root to 0
-        var visited = 0
-        while (stack.isNotEmpty() && visited++ < DOUYIN_LAYOUT_MAX_VIEWS) {
-            val (view, depth) = stack.removeLast()
-            if (view.contentDescription?.toString()?.contains("已选中，团购") == true) {
-                selected = true
-            }
-            if (viewResourceEntryName(view) == "ehh" && view.isShown &&
-                view.width >= root.width * 0.9f) content = view
-            if (viewResourceEntryName(view) == "jwn" && view.isShown && view.isClickable &&
-                view.width in 1..(root.width * 0.2f).toInt()) {
-                backToTop = view
-            }
-            if (view is ViewGroup && depth < DOUYIN_LAYOUT_MAX_DEPTH) {
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
-            }
-        }
+    private fun isGrouponCoupon(view: View): Boolean =
+        view.javaClass.name == "com.bytedance.locallife.groupon.bizmodule.popup.grouponcommonfloat.GrouponCommonFloatAnnieXView" &&
+            (view.parent as? View)?.javaClass?.name == "com.bytedance.locallife.groupon.bizmodule.popup.feeddialog.NearbyCommonDialogContainer"
+
+    private fun adjustDouyinGroupBuyPage(
+        root: ViewGroup,
+        selected: Boolean,
+        backToTop: View?,
+    ) {
         if (!selected) {
             douyinGroupBuyClipParentRef?.get()?.takeIf { it.isAttachedToWindow }?.let { parent ->
                 if (parent.paddingBottom != douyinGroupBuyClipParentBottomPadding) {
@@ -1093,238 +1293,11 @@ if (relatedHit && view.isAttachedToWindow) {
                 button.translationY = targetTranslation
             }
         }
-        val groupBuy = content ?: return
-        (groupBuy.parent as? ViewGroup)?.let { parent ->
-            val previousParent = douyinGroupBuyClipParentRef?.get()
-            if (parent !== previousParent) {
-                douyinGroupBuyClipParentRef = WeakReference(parent)
-                douyinGroupBuyClipParentBottomPadding = parent.paddingBottom
-                douyinGroupBuyClipParentClipToPadding = parent.clipToPadding
-            }
-            if (parent.paddingBottom != 0) {
-                parent.setPadding(parent.paddingLeft, parent.paddingTop, parent.paddingRight, 0)
-            }
-            if (parent.clipToPadding) parent.clipToPadding = false
-        }
-        val rootPos = IntArray(2).also(root::getLocationOnScreen)
-        val contentPos = IntArray(2).also(groupBuy::getLocationOnScreen)
-        val oldBottom = contentPos[1] - rootPos[1] + groupBuy.height
-        if (oldBottom >= root.height - (8f * density).roundToInt()) return
-
-        fun fillToBottom(view: View) {
-            val params = view.layoutParams as? ViewGroup.MarginLayoutParams ?: return
-            val pos = IntArray(2).also(view::getLocationOnScreen)
-            val desired = root.height - (pos[1] - rootPos[1])
-            if (desired > 0 && (params.height != desired || params.bottomMargin != 0)) {
-                params.height = desired
-                params.bottomMargin = 0
-                douyinMarginTargets.remove(view)
-                view.layoutParams = params
-                view.requestLayout()
-            }
-        }
-
-        // The current group-buy page has two reserved native-tab gaps: its
-        // outer frame ends at 2334px and the actual list ends at 2175px.
-        // Expand the page frame and every full-width list layer sharing the
-        // latter edge, without touching video controls or the progress bar.
-        val outer = groupBuy.parent as? View
-        if (outer != null && outer.width >= root.width * 0.9f) fillToBottom(outer)
-        val descendants = ArrayDeque<Pair<View, Int>>()
-        descendants += groupBuy to 0
-        var count = 0
-        while (descendants.isNotEmpty() && count++ < 500) {
-            val (view, depth) = descendants.removeLast()
-            val pos = IntArray(2).also(view::getLocationOnScreen)
-            val bottom = pos[1] - rootPos[1] + view.height
-            if (view.width >= root.width * 0.9f && view.height >= root.height * 0.25f &&
-                kotlin.math.abs(bottom - oldBottom) <= (3f * density).roundToInt()) {
-                fillToBottom(view)
-            }
-            if (view is ViewGroup && depth < 12) {
-                for (index in 0 until view.childCount) descendants += view.getChildAt(index) to (depth + 1)
-            }
-        }
-    }
-
-    private fun adjustDouyinMessagePage(root: ViewGroup) {
-        var messageTitle: View? = null
-        var messageList: View? = null
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += root to 0
-        var visited = 0
-        while (stack.isNotEmpty() && visited++ < DOUYIN_LAYOUT_MAX_VIEWS) {
-            val (view, depth) = stack.removeLast()
-            when (viewResourceEntryName(view)) {
-                "tv_title" -> if (view is android.widget.TextView &&
-                    view.text?.toString() == "消息" && view.isShown) messageTitle = view
-                "zny" -> if (view.isShown && view.width >= root.width * 0.9f &&
-                    view.height >= root.height * 0.4f) messageList = view
-            }
-            if (view is ViewGroup && depth < DOUYIN_LAYOUT_MAX_DEPTH) {
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
-            }
-        }
-        val list = messageList ?: return
-        val title = messageTitle ?: return
-        fun underMessageHost(view: View): Boolean {
-            var current: View? = view
-            while (current != null && current !== root) {
-                if (viewResourceEntryName(current) == "p0+") return true
-                current = current.parent as? View
-            }
-            return false
-        }
-        if (!underMessageHost(title) || !underMessageHost(list)) return
-        val rootPos = IntArray(2).also(root::getLocationOnScreen)
-        val firstRow = (list as? ViewGroup)?.getChildAt(0)
-        if (firstRow != null) {
-            val rowTop = IntArray(2).also(firstRow::getLocationOnScreen)[1] - rootPos[1]
-            val previous = douyinMessageListMotion[list]
-            val now = SystemClock.uptimeMillis()
-            if (previous == null || kotlin.math.abs(previous.first - rowTop) >
-                (2f * density).roundToInt()) {
-                douyinMessageListMotion[list] = rowTop to now
-                if (previous != null) return
-            } else if (now - previous.second < 180L) {
-                return
-            }
-        }
-        val chain = ArrayList<View>(6)
-        var current: View? = list
-        while (current != null && viewResourceEntryName(current) != "p0+") {
-            val parent = current.parent as? ViewGroup ?: break
-            if (current.width >= root.width * 0.9f) {
-                val position = IntArray(2).also(current::getLocationOnScreen)
-                val currentTop = position[1] - rootPos[1]
-                val baselineTop = douyinMessageBaselineTops.getOrPut(current) { currentTop }
-                // Pull-to-refresh moves this chain temporarily. Let Douyin own
-                // those frames instead of changing its height every pre-draw.
-                if (kotlin.math.abs(currentTop - baselineTop) >
-                    (3f * density).roundToInt()) return
-                chain += current
-            }
-            current = parent
-        }
-        for (view in chain) {
-            val parent = view.parent as? ViewGroup ?: continue
-            val baselineTop = douyinMessageBaselineTops[view] ?: continue
-                val desiredHeight = root.height - baselineTop
-                val params = view.layoutParams as? ViewGroup.MarginLayoutParams
-                if (params != null && desiredHeight > 0 &&
-                    (params.height != desiredHeight || params.bottomMargin != 0)) {
-                    params.height = desiredHeight
-                    params.bottomMargin = 0
-                    view.layoutParams = params
-                    view.requestLayout()
-                }
-                if (parent.paddingBottom != 0) {
-                    parent.setPadding(parent.paddingLeft, parent.paddingTop, parent.paddingRight, 0)
-                }
-                if (parent.clipToPadding) parent.clipToPadding = false
-        }
-    }
-
-    private fun adjustDouyinLocationCommentGap(root: ViewGroup) {
-        fun isLocationComment(content: ViewGroup): Boolean {
-            if (viewResourceEntryName(content) != "q68") return false
-            var parent: View? = content.parent as? View
-            while (parent != null) {
-                if (parent.javaClass.simpleName == "CommentNestedLayout" &&
-                    viewResourceEntryName(parent) == "root_layout") return true
-                parent = parent.parent as? View
-            }
-            return false
-        }
-        fun children(content: ViewGroup): Triple<View, View, View>? {
-            var card: View? = null
-            var tabs: View? = null
-            var pager: View? = null
-            for (i in 0 until content.childCount) {
-                val child = content.getChildAt(i)
-                when (viewResourceEntryName(child)) {
-                    "fqc" -> card = child
-                    "fr_" -> tabs = child
-                    "x7f" -> pager = child
-                }
-            }
-            return if (card != null && tabs != null && pager != null) Triple(card, tabs, pager)
-                else null
-        }
-        val rootPos = IntArray(2).also(root::getLocationOnScreen)
-        var content = douyinLocationCommentRef?.get()?.takeIf { candidate ->
-            candidate.isAttachedToWindow && candidate.isShown &&
-                isLocationComment(candidate) && children(candidate) != null &&
-                IntArray(2).also(candidate::getLocationOnScreen)[1] - rootPos[1] < root.height
-        }
-        if (content == null) {
-            val stack = ArrayDeque<Pair<View, Int>>()
-            stack += root to 0
-            var visited = 0
-            while (stack.isNotEmpty() && visited++ < DOUYIN_LAYOUT_MAX_VIEWS) {
-                val (view, depth) = stack.removeLast()
-                if (view is ViewGroup && view.isShown && isLocationComment(view) &&
-                    children(view) != null &&
-                    IntArray(2).also(view::getLocationOnScreen)[1] - rootPos[1] < root.height) {
-                    content = view
-                    douyinLocationCommentRef = WeakReference(view)
-                    break
-                }
-                if (view is ViewGroup && depth < DOUYIN_LAYOUT_MAX_DEPTH) {
-                    for (i in 0 until view.childCount) stack += view.getChildAt(i) to (depth + 1)
-                }
-            }
-        }
-        val (card, tabs, _) = children(content ?: return) ?: return
-        val params = card.layoutParams as? ViewGroup.MarginLayoutParams ?: return
-        val cardTop = IntArray(2).also(card::getLocationOnScreen)[1]
-        var visibleContentBottom = 0
-        val descendants = ArrayDeque<Pair<View, Int>>()
-        descendants += card to 0
-        var examined = 0
-        while (descendants.isNotEmpty() && examined++ < 120) {
-            val (child, depth) = descendants.removeLast()
-            if (child !== card && child.isShown && child.width > 0 && child.height > 0) {
-                val meaningful = when (child) {
-                    is android.widget.TextView -> !child.text.isNullOrBlank()
-                    is android.widget.ImageView -> child.drawable != null
-                    else -> false
-                }
-                if (meaningful) {
-                    val bottom = IntArray(2).also(child::getLocationOnScreen)[1] + child.height
-                    visibleContentBottom = maxOf(visibleContentBottom, bottom)
-                }
-            }
-            if (child is ViewGroup && depth < 8) {
-                for (i in 0 until child.childCount) descendants += child.getChildAt(i) to (depth + 1)
-            }
-        }
-        val normalGap = (24f * density).roundToInt()
-        val excessiveGap = (96f * density).roundToInt()
-        if (visibleContentBottom > cardTop &&
-            cardTop + card.height - visibleContentBottom > excessiveGap) {
-            val desiredHeight = visibleContentBottom - cardTop + normalGap
-            params.height = desiredHeight
-            card.layoutParams = params
-            card.requestLayout()
-            douyinVideoDiag("location comment card ${card.height} -> $desiredHeight")
-            return
-        }
-        val cardBottom = IntArray(2).also(card::getLocationOnScreen)[1] + card.height
-        val tabsTop = IntArray(2).also(tabs::getLocationOnScreen)[1]
-        val gap = tabsTop - cardBottom
-        if (gap > excessiveGap && params.bottomMargin > excessiveGap) {
-            params.bottomMargin = normalGap
-            card.layoutParams = params
-            card.requestLayout()
-            douyinVideoDiag("location comment gap $gap -> $normalGap")
-        }
     }
 
     private fun adjustDouyinCouponPage(
         root: ViewGroup,
         clearanceTop: Int,
-        forceSearch: Boolean = false,
     ) {
         val rootLocation = IntArray(2).also(root::getLocationOnScreen)
         var coupon = douyinCouponPageRef?.get()?.takeIf { view ->
@@ -1332,23 +1305,6 @@ if (relatedHit && view.isAttachedToWindow) {
                 IntArray(2).also(view::getLocationOnScreen).let { location ->
                     kotlin.math.abs(location[0] - rootLocation[0]) < root.width * 0.5f
                 }
-        }
-        if (coupon == null && forceSearch) {
-            val stack = ArrayDeque<Pair<View, Int>>()
-            stack += root to 0
-            var visited = 0
-            while (stack.isNotEmpty() && visited++ < DOUYIN_LAYOUT_MAX_VIEWS) {
-                val (view, depth) = stack.removeLast()
-                if (view.javaClass.simpleName == "0wNK" && view.isShown &&
-                    view.width >= root.width * 0.85f) {
-                    coupon = view
-                    douyinCouponPageRef = WeakReference(view)
-                    break
-                }
-                if (view is ViewGroup && depth < 24) {
-                    for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
-                }
-            }
         }
         val page = coupon ?: return
         val pageLocation = IntArray(2).also(page::getLocationOnScreen)
@@ -1470,9 +1426,7 @@ if (relatedHit && view.isAttachedToWindow) {
                 sb.append("  ov ").append(line(o, "")).append(" anc=[").append(ancestry(o)).append("]\n")
             }
             sb.append("==end==\n")
-            val dir = context.getExternalFilesDir(null)
-                ?: return
-            java.io.File(dir, "dy_dump.txt").writeText(sb.toString())
+            writePageReport(context, "dy_dump.txt", sb.toString())
         } catch (t: Throwable) {
         }
     }
@@ -1484,6 +1438,7 @@ if (relatedHit && view.isAttachedToWindow) {
      * when the ROM clips the logcat main buffer.
      */
     private fun douyinVideoDiag(msg: String) {
+        if (!diagnosticsEnabled) return
         val now = SystemClock.uptimeMillis()
         try {
             if (douyinVideoDiagBuffer.length > 16_384) {
@@ -1493,8 +1448,7 @@ if (relatedHit && view.isAttachedToWindow) {
             douyinVideoDiagBuffer.append(now).append(' ').append(msg).append('\n')
             if (now - lastDouyinVideoDiagFlushAt >= DOUYIN_VIDEO_DIAG_FLUSH_MS) {
                 lastDouyinVideoDiagFlushAt = now
-                val dir = context.getExternalFilesDir(null) ?: return
-                java.io.File(dir, "dy_video_diag.txt").writeText(douyinVideoDiagBuffer.toString())
+                writePageReport(context, "dy_video_diag.txt", douyinVideoDiagBuffer.toString())
             }
         } catch (t: Throwable) {
         }
@@ -1690,15 +1644,20 @@ if (relatedHit && view.isAttachedToWindow) {
 
      *  margin, which keeps the target self-stable frame to frame. */
 
+    private fun updateVideoControlAnchor(view: View, top: Int) {
+        if (videoControlAnchors.put(view, top) != top) douyinMarginTargets.remove(view)
+    }
+
     private fun liftDouyinControlByMargin(
         view: View,
         root: View,
         clearanceTop: Int,
         extraLiftPx: Int = 0,
         lockLift: Boolean = true,
+        holdExistingLift: Boolean = false,
     ) {
 
-        if (            (douyinIsUnderFeaturedFeedRoot(view) || douyinIsUnderMessagePage(view))) {
+        if (DouyinCommentLayoutHooks.owns(view) || DouyinFeedViewport.owns(view) || DouyinListPages.contains(view) || isUnderProfileContent(view) || douyinIsUnderFeaturedFeedRoot(view) || messageViewport.contains(view)) {
             DouyinControlMarginGuard.release(view)
             val previousLift = douyinMarginTargets.remove(view)
             val params = view.layoutParams as? ViewGroup.MarginLayoutParams
@@ -1712,14 +1671,22 @@ if (relatedHit && view.isAttachedToWindow) {
 
 
         if (!view.isAttachedToWindow || view.width <= 0 || view.height <= 0 ||
-            (                (viewResourceEntryName(view) in setOf("s3m", "i=-") ||
-                    douyinIsFeaturedFeedRoot(view) ||
-                    douyinIsLocalEmptyContent(view)))
+            douyinIsFeaturedFeedRoot(view) || douyinIsLocalEmptyContent(view)
         ) return
 
 
 
         val lp = view.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        val offset = motion.bind(view)
+        if (holdExistingLift) {
+            douyinMarginTargets[view]?.let { margin ->
+                if (lp.bottomMargin != margin) {
+                    lp.bottomMargin = margin
+                    view.requestLayout()
+                }
+                return
+            }
+        }
 
 
 
@@ -1742,8 +1709,7 @@ if (relatedHit && view.isAttachedToWindow) {
         // while the page scrolls, so the controls ride the video smoothly
         // instead of stepping down at every lock release mid-swipe.
         val pageOffset = douyinVideoPageOffset(view, rootPos)
-        val ownedVideoControls = view !== douyinCachedProgressRef?.get() &&
-            !douyinIsProgressContainer(view) && (douyinIsVideoControlsRoot(view) ||
+        val ownedVideoControls = !douyinIsProgressContainer(view) && (douyinIsVideoControlsRoot(view) ||
                 douyinPageControlsCache.values.any { it === view })
 
 
@@ -1756,15 +1722,15 @@ if (relatedHit && view.isAttachedToWindow) {
             // edge instead of the current (already-margined) position.
             val parentBottom = (view.parent as? View)?.let { p ->
                 val ploc = IntArray(2).also { p.getLocationOnScreen(it) }
-                ploc[1] - rootPos[1] + p.height
+                ploc[1] - rootPos[1] + p.height - (offset - motion.ownShift(view)).roundToInt()
             }
             (parentBottom ?: (pos[1] - rootPos[1] + view.height - lp.bottomMargin)) - pageOffset
         } else {
             // Bottom-anchored, fixed-height controls move up by their margin.
             // Add it back to recover the unlifted edge; subtracting it causes
-            // a 0 -> lift -> 0 oscillation. Keep the progress path unchanged.
-            val marginCorrection = if (ownedVideoControls) lp.bottomMargin else -lp.bottomMargin
-            pos[1] - rootPos[1] + view.height + marginCorrection - pageOffset
+            // a 0 -> lift -> 0 oscillation. Measured progress uses the same anchor.
+            val marginCorrection = if (ownedVideoControls || !lockLift) lp.bottomMargin else -lp.bottomMargin
+            pos[1] - rootPos[1] + view.height + marginCorrection - pageOffset - offset.roundToInt()
         }
 
 
@@ -1785,7 +1751,7 @@ if (relatedHit && view.isAttachedToWindow) {
 
         // settled must be recomputed every frame until the control lifts.
 
-        if (locked != null && locked > 0 &&
+        if (lockLift && locked != null && locked > 0 &&
 
             kotlin.math.abs(target - locked) < (24f * density).toInt()
 
@@ -2184,6 +2150,7 @@ if (relatedHit && view.isAttachedToWindow) {
 
 
                 view.javaClass.simpleName != "MainBottomTabContainer"
+                && !isUnderProfileContent(view)
 
 
 
@@ -2276,9 +2243,7 @@ if (relatedHit && view.isAttachedToWindow) {
             name.contains("Scrubber", ignoreCase = true)
         ) return true
 
-        val idName = viewResourceEntryName(view)
-        return idName == DOUYIN_PROGRESS_ID || idName == DOUYIN_PROGRESS_ID_ALT ||
-            idName in DOUYIN_PROGRESS_NAME_SET
+        return false
     }
 
 
@@ -2612,6 +2577,10 @@ if (relatedHit && view.isAttachedToWindow) {
         while (stack.isNotEmpty() && visited++ < DOUYIN_LAYOUT_MAX_VIEWS) {
 
             val view = stack.removeLast()
+            // Native live TextureRenderView is not KeepSurfaceTextureView.
+            // Missing it made its video container look like a controls layer,
+            // so lift maintenance could grow the live area repeatedly.
+            if (view is TextureView && DouyinPlayerTextureHooks.isPlayerTexture(view)) return true
 
             if ((view is SurfaceView || view is TextureView &&
                     view.javaClass.name == "com.ss.android.ugc.playerkit.videoview.KeepSurfaceTextureView") &&
@@ -2711,18 +2680,37 @@ if (relatedHit && view.isAttachedToWindow) {
 
 
     fun dispose() {
+        rootScan.clear()
+        pageScan.clear()
+        seekTouch.clear()
+        motion.clear()
+        currentRoot?.let { adjustDouyinShopBackToTop(it, null, 0) }
+        douyinShopPageActive = false
+        grouponCouponOffsets.forEach { (view, offset) ->
+            if (view.translationY == offset.applied) view.translationY = offset.original
+        }
+        grouponCouponOffsets.clear()
+        listPages.dispose()
+        messageViewport.restore()
         douyinMarginTargets.keys.forEach(DouyinControlMarginGuard::release)
         videoContainerProbe.clear()
         feedCornerMasks.dispose()
+        fastForwardHint.restore()
         douyinSpecialPageLayoutListener?.let { listener ->
             runCatching { (douyinFeedPager?.get()?.rootView as? View)?.viewTreeObserver?.removeOnGlobalLayoutListener(listener) }
         }
         douyinSpecialPageLayoutListener = null
     }
 
-    private fun viewResourceEntryName(view: View): String? = runCatching {
-        if (view.id == View.NO_ID) null else view.resources.getResourceEntryName(view.id)
-    }.getOrNull()
+    private fun viewResourceEntryName(view: View): String? {
+        val id = view.id
+        if (id == View.NO_ID || id == 0) return null
+        resourceNames[id]?.let { return it.takeIf(String::isNotEmpty) }
+        val name = runCatching { view.resources.getResourceEntryName(id) }.getOrNull()
+        // A resource name is immutable; cache missing/generated IDs as well.
+        if (resourceNames.size() < 4096) resourceNames.put(id, name ?: "")
+        return name
+    }
 
     private fun Context.findActivity(): Activity? {
         var current: Context? = this
@@ -2742,18 +2730,15 @@ if (relatedHit && view.isAttachedToWindow) {
         const val DOUYIN_LAYOUT_MAX_DEPTH = 24
         const val DOUYIN_BOTTOM_SPACE_ID = "bottom_space"
         const val DOUYIN_FEED_PAGER_ID = "viewpager"
-        const val DOUYIN_CONTROLS_ROOT_ID = "i7"
-        const val DOUYIN_CONTROLS_ROOT_ID_ALT = "ja"
-        const val DOUYIN_PROGRESS_ID = "wje"
-        const val DOUYIN_PROGRESS_ID_ALT = "xw_"
-        const val DOUYIN_CONTROLS_EXTRA_LIFT_DP = 40f
-        const val DOUYIN_CLASSIC_CONTROLS_EXTRA_DP = 16f
+        const val DOUYIN_PROGRESS_TRACK = "com.ss.android.ugc.aweme.o.seekbar.views.seekbar.ProSeekBarView"
+        const val DOUYIN_PROGRESS_OWNER = "com.ss.android.ugc.aweme.o.seekbar.DProSeekBar"
         const val DOUYIN_PROGRESS_EXTRA_LIFT_DP = 10f
         const val DOUYIN_CONTROL_SAFE_GAP_DP = 3f
+        const val DOUYIN_CONTROL_ABOVE_PROGRESS_DP = 4f
         const val DOUYIN_PADDING_EXTRA_LIFT_DP = 60f
         const val DOUYIN_VIDEO_DIAG_FLUSH_MS = 2_000L
         const val DOUYIN_EDGE_TOLERANCE_PX = 4
-        val DOUYIN_PROGRESS_NAME_SET = setOf("cez", "v5j", "progress_bar")
         val DOUYIN_RELATED_SEARCH_TEXT = setOf("相关搜索", "推荐搜索", "大家都在搜", "搜一搜")
     }
 }
+

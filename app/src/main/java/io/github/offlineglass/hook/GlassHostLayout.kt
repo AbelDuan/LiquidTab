@@ -1,5 +1,11 @@
 package io.github.offlineglass.hook
 
+import io.github.offlineglass.hook.adapters.xhs.glasmio.GlasmioColdRequest
+import io.github.offlineglass.rendering.setFloatUniformExact
+import io.github.offlineglass.hook.setBottomBarSquircle as buildCanonicalSquircle
+import io.github.offlineglass.hook.adapters.setGlasmioContour
+import io.github.offlineglass.rendering.InsetIndicatorOutline
+
 
 import android.animation.Animator
 
@@ -79,7 +85,6 @@ import java.lang.ref.WeakReference
 
 import android.os.Handler
 
-import android.os.HandlerThread
 
 import android.os.Build
 
@@ -95,7 +100,6 @@ import android.view.Choreographer
 
 import android.view.MotionEvent
 
-import android.view.PixelCopy
 
 import android.view.Surface
 import android.view.SurfaceControl
@@ -103,14 +107,15 @@ import android.view.SurfaceControl
 import android.view.SurfaceHolder
 
 import android.view.SurfaceView
+import io.github.offlineglass.hook.glasmio.SurfaceSafeScene
 
-import android.view.TextureView
 
 import android.view.View
 
 import android.view.ViewGroup
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
+import io.github.offlineglass.hook.adapters.NavigationLabelLocalization
 import io.github.offlineglass.hook.adapters.TargetAdapterRegistry
 import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 
@@ -140,12 +145,13 @@ import androidx.graphics.shapes.CornerRounding
 import androidx.graphics.shapes.RoundedPolygon
 
 import androidx.graphics.shapes.toPath
+import androidx.graphics.shapes.transformed
 
-import de.robv.android.xposed.XposedBridge
+import io.github.offlineglass.hook.compat.XposedBridge
 
-import de.robv.android.xposed.XposedHelpers
+import io.github.offlineglass.hook.compat.XposedHelpers
 
-import de.robv.android.xposed.XC_MethodHook
+import io.github.offlineglass.hook.compat.XC_MethodHook
 
 import io.github.offlineglass.config.GlassConfig
 
@@ -185,13 +191,80 @@ import kotlin.math.sqrt
 
  */
 
-internal fun Path.setBottomBarSquircle(rect: RectF, radius: Float, smoothing: Float = 0.5f) {
+private val extendedCornerPaths = android.util.LruCache<List<Float>, Path>(12)
+
+private inline fun <T> traceOutlineStage(enabled: Boolean, name: String, block: () -> T): T {
+    if (!enabled) return block()
+    android.os.Trace.beginSection(name)
+    return try { block() } finally { android.os.Trace.endSection() }
+}
+
+internal class SquircleReference {
+    private var side = Float.NaN
+    private var radius = Float.NaN
+    private var polygon: RoundedPolygon? = null
+    private val bounds = RectF()
+    private val matrix = android.graphics.Matrix()
+
+    fun transformed(size: Float, cornerRadius: Float, rect: RectF): RoundedPolygon {
+        val existing = polygon
+        val inner = if (existing != null && side == size && radius == cornerRadius) existing else {
+            val next = RoundedPolygon(
+                vertices = floatArrayOf(0f, 0f, size, 0f, size, size, 0f, size),
+                rounding = CornerRounding(cornerRadius, 1f),
+                centerX = size / 2f, centerY = size / 2f,
+            )
+            next.toPath().computeBounds(bounds, true)
+            side = size
+            radius = cornerRadius
+            polygon = next
+            next
+        }
+        matrix.setRectToRect(bounds, rect, android.graphics.Matrix.ScaleToFit.FILL)
+        return inner.transformed(matrix)
+    }
+}
+
+/** Diagnostic only: can fixed corner order replace measured cubic matching? */
+internal fun checkFixedOutlinePairing(rect: RectF, radius: Float): String {
+    val side = min(rect.width(), rect.height())
+    val r = radius.coerceIn(0f, side / 2f)
+    val source = RoundedPolygon(
+        vertices = floatArrayOf(rect.left, rect.top, rect.right, rect.top,
+            rect.right, rect.bottom, rect.left, rect.bottom),
+        rounding = CornerRounding(r, 1f), centerX = rect.centerX(), centerY = rect.centerY(),
+    )
+    val target = SquircleReference().transformed(side, r, rect)
+    val progress = (-io.github.offlineglass.rendering.BottomBarIndicatorStyle.CURVE - 1f).coerceIn(0f, 1f)
+    val expected = androidx.graphics.shapes.Morph(source, target).asCubics(progress)
+    if (source.cubics.size != target.cubics.size || source.cubics.size != expected.size)
+        return "segments:${source.cubics.size}/${target.cubics.size}->${expected.size}"
+    fun coordinates(c: androidx.graphics.shapes.Cubic) = floatArrayOf(
+        c.anchor0X, c.anchor0Y, c.control0X, c.control0Y,
+        c.control1X, c.control1Y, c.anchor1X, c.anchor1Y,
+    )
+    for (shift in target.cubics.indices) {
+        if (expected.indices.all { i ->
+            val a = coordinates(source.cubics[i])
+            val b = coordinates(target.cubics[(i + shift) % expected.size])
+            val e = coordinates(expected[i])
+            a.indices.all { j -> (a[j] + (b[j] - a[j]) * progress).toBits() == e[j].toBits() }
+        }) return "equal"
+    }
+    return "controlPoints"
+}
+
+internal fun Path.setBottomBarSquircle(
+    rect: RectF, radius: Float, smoothing: Float = 0.5f, reference: SquircleReference? = null,
+    useSharedCache: Boolean = true,
+    traceStages: Boolean = false,
+) {
 
     reset()
 
     if (rect.isEmpty) return
 
-    val strength = smoothing.coerceIn(-1f, 1f)
+    val strength = smoothing.coerceIn(-2f, 1f)
 
     val cornerRadius = max(0f, radius).coerceAtMost(min(rect.width(), rect.height()) * 0.5f)
 
@@ -204,6 +277,11 @@ internal fun Path.setBottomBarSquircle(rect: RectF, radius: Float, smoothing: Fl
     }
 
     if (strength < 0f) {
+        val extendedKey = if (strength < -1f && useSharedCache)
+            listOf(rect.left, rect.top, rect.right, rect.bottom, cornerRadius, strength) else null
+        extendedKey?.let { key ->
+            extendedCornerPaths.get(key)?.let { cached -> set(cached); return }
+        }
 
         // AndroidX graphics-shapes keeps the rectangle bounds fixed and builds
 
@@ -213,7 +291,8 @@ internal fun Path.setBottomBarSquircle(rect: RectF, radius: Float, smoothing: Fl
 
         // single cubic control point (that creates pinched, non-G2 corners).
 
-        RoundedPolygon(
+        val measure = traceStages && io.github.offlineglass.BuildConfig.DEBUG && android.os.Trace.isEnabled()
+        val continuous = traceOutlineStage(measure, "LiquidTab.Outline.Source") { RoundedPolygon(
 
             vertices = floatArrayOf(
 
@@ -227,13 +306,43 @@ internal fun Path.setBottomBarSquircle(rect: RectF, radius: Float, smoothing: Fl
 
             ),
 
-            rounding = CornerRounding(cornerRadius, -strength),
+            rounding = CornerRounding(cornerRadius, (-strength).coerceAtMost(1f)),
 
             centerX = rect.centerX(),
 
             centerY = rect.centerY(),
 
-        ).toPath(this)
+        ) }
+        if (strength < -1f) {
+            // Continue toward a smooth elliptical contour with the SAME four
+            // rounded corners. A bevel target collapses to six pointed vertices
+            // at a half-height radius and must never be used for this lens.
+            val side = min(rect.width(), rect.height())
+            val target = traceOutlineStage(measure, "LiquidTab.Outline.Target") {
+            reference?.transformed(side, cornerRadius, rect) ?: run {
+            val inner = RoundedPolygon(
+                vertices = floatArrayOf(0f, 0f, side, 0f, side, side, 0f, side),
+                rounding = CornerRounding(cornerRadius, 1f),
+                centerX = side / 2f, centerY = side / 2f,
+            )
+            val innerBounds = RectF()
+            inner.toPath().computeBounds(innerBounds, true)
+            val boundsMatrix = android.graphics.Matrix().apply {
+                setRectToRect(innerBounds, rect, android.graphics.Matrix.ScaleToFit.FILL)
+            }
+            inner.transformed(boundsMatrix)
+            }
+            }
+            val morph = traceOutlineStage(measure, "LiquidTab.Outline.Match") {
+                androidx.graphics.shapes.Morph(continuous, target)
+            }
+            traceOutlineStage(measure, "LiquidTab.Outline.Write") {
+                morph.toPath(progress = (-strength - 1f).coerceIn(0f, 1f), path = this)
+            }
+            extendedKey?.let { extendedCornerPaths.put(it, Path(this)) }
+        } else {
+            continuous.toPath(this)
+        }
 
         return
 
@@ -374,10 +483,20 @@ internal object BloomTiltTracker {
     private var smoothY = 0f
 
     private var initialized = false
+    // Refraction needs a faster response than the decorative bloom highlight.
+    var refractionX = 0f
+        private set
+    var refractionY = 0f
+        private set
+    var refractionZ = 0f
+        private set
+    private var lastRefractionZ = 0f
 
     private var lastDirX = 0f
 
     private var lastDirY = -1f
+    private var lastRefractionX = 0f
+    private var lastRefractionY = 0f
 
 
 
@@ -430,12 +549,16 @@ internal object BloomTiltTracker {
                 val gx = -rotationMatrix[6]
 
                 val gy = -rotationMatrix[7]
+                val gz = -rotationMatrix[8]
 
                 if (!initialized) {
 
                     smoothX = gx
 
                     smoothY = gy
+                    refractionX = gx
+                    refractionY = gy
+                    refractionZ = gz
 
                     initialized = true
 
@@ -444,6 +567,9 @@ internal object BloomTiltTracker {
                     smoothX += (gx - smoothX) * SMOOTHING
 
                     smoothY += (gy - smoothY) * SMOOTHING
+                    refractionX += (gx - refractionX) * 0.55f
+                    refractionY += (gy - refractionY) * 0.55f
+                    refractionZ += (gz - refractionZ) * 0.55f
 
                 }
 
@@ -517,11 +643,21 @@ internal object BloomTiltTracker {
 
         val deltaSq = (dirX - lastDirX) * (dirX - lastDirX) + (dirY - lastDirY) * (dirY - lastDirY)
 
-        if (deltaSq < INVALIDATE_DELTA_SQ) return
+        val directionChanged = deltaSq >= INVALIDATE_DELTA_SQ
+        // Reuse the one already-running GAME-rate sensor, but invalidate at a
+        // finer angular step so slow hand tilts do not look quantized.
+        val refractionChanged = (refractionX - lastRefractionX) * (refractionX - lastRefractionX) +
+            (refractionY - lastRefractionY) * (refractionY - lastRefractionY) +
+            (refractionZ - lastRefractionZ) * (refractionZ - lastRefractionZ) >= 0.00000625f
+        if (!directionChanged && !refractionChanged) return
+        io.github.offlineglass.rendering.PostureCompose.update()
+        if (refractionChanged) {
+            lastRefractionX = refractionX; lastRefractionY = refractionY; lastRefractionZ = refractionZ
+        }
 
-        lastDirX = dirX
+        if (directionChanged) lastDirX = dirX
 
-        lastDirY = dirY
+        if (directionChanged) lastDirY = dirY
 
         for (client in clients) {
 
@@ -529,7 +665,10 @@ internal object BloomTiltTracker {
 
             if (view.isAttachedToWindow && view.isShown && view.windowVisibility == View.VISIBLE) {
 
-                view.postInvalidateOnAnimation()
+                if (directionChanged || (refractionChanged &&
+                    ((view is GlassHostLayout && view.tiltRefractionEnabled) ||
+                        io.github.offlineglass.rendering.PostureGlass.isTracking(view))))
+                    view.postInvalidateOnAnimation()
 
             }
 
@@ -553,7 +692,7 @@ internal object BloomTiltTracker {
 
  */
 
-class GlassHostLayout(
+class GlassHostLayout internal constructor(
 
     context: Context,
 
@@ -572,12 +711,83 @@ class GlassHostLayout(
 
     sliderEnabled: Boolean = true,
 
+    // Independent native accessories can reuse the renderer without running
+    // their application's main-navigation controller.
+    adapterOverride: io.github.offlineglass.hook.adapters.TargetAdapter? = null,
+
+    // Only the verified main-navigation installer opts in. Reused material
+    // hosts (top bars, players, dialogs) retain immediate native actions.
+    private val primaryNavigationHost: Boolean = false,
+
+    private val ownsNavigationEdge: Boolean = false,
+    private val managesWindowNavigationInsets: Boolean = true,
+    private val adjustsBottomBarMargins: Boolean = false,
+    // A separately hosted target receives its own package's settings from
+    // the window owner; the window context belongs to the manager.
+    private val externalNavigationConfig: Boolean = false,
+    topChannel: Boolean = false,
+
 ) : FrameLayout(context) {
     private val targetAdapter by lazy(LazyThreadSafetyMode.NONE) {
-        TargetAdapterRegistry.forPackage(context.packageName)
+        adapterOverride ?: TargetAdapterRegistry.forPackage(context.packageName)
+    }
+    private val followsBottomBarMaterial = adapterOverride == null || externalNavigationConfig
+    @Volatile private var topBarTabs: io.github.offlineglass.hook.topbar.TopBarTabLayout? = null
+    internal fun updateTopBarTabs(layout: io.github.offlineglass.hook.topbar.TopBarTabLayout?) {
+        val old = topBarTabs
+        if (old === layout || old != null && layout != null && old.sameSlots(layout)) return
+        topBarTabs = layout
+        invalidate()
+    }
+    internal val channelDrag = if (topChannel) io.github.offlineglass.hook.topbar.GlasmioChannelDrag(this) else null
+    private fun channelLayout() = activeTopBarTabs()
+        ?: appNavigationState?.glasmioChannelLayout()?.takeIf { it.size == slotCount }
+    private fun activeTopBarTabs() = topBarTabs?.takeIf { it.size == slotCount }
+    private val boundedContourShaders = if (targetAdapter?.useBoundedContourSearch == true)
+        java.util.WeakHashMap<RuntimeShader, Long>() else null
+    private val boundedContourBounds = if (boundedContourShaders != null)
+        io.github.offlineglass.rendering.ContourSearchBounds() else null
+    private var boundedContourRevision = 0L
+    private val configuredIndicatorInteractionPolicy = targetAdapter?.indicatorInteractionPolicy
+        ?: io.github.offlineglass.rendering.IndicatorInteractionPolicy.EXPANDING
+    private val indicatorInteractionPolicy
+        get() = if (followsBottomBarMaterial && !config.liquidGlassEnabled)
+            io.github.offlineglass.rendering.IndicatorInteractionPolicy.FIXED_SIZE
+        else configuredIndicatorInteractionPolicy
+    private val exactGeometryWork by lazy {
+        if (targetAdapter?.reuseExactOpticalWork == true)
+            io.github.offlineglass.rendering.ExactOpticalGeometryCache() else null
+    }
+    private val exactBloomWork by lazy {
+        if (targetAdapter?.reuseExactOpticalWork == true)
+            java.util.IdentityHashMap<RuntimeShader, io.github.offlineglass.rendering.ExactOpticalUniformCache>() else null
+    }
+    // Member extension routes every host path through the same opt-in cache.
+    // The canonical top-level builder and all other adapters remain unchanged.
+    private fun Path.setBottomBarSquircle(rect: RectF, radius: Float, smoothing: Float = 0.5f) {
+        if (targetAdapter?.useGlasmioContour == true) return setGlasmioContour(rect, radius)
+        val cache = exactGeometryWork
+        if (cache == null) buildCanonicalSquircle(rect, radius, smoothing)
+        else cache.copyInto(this, rect, radius, smoothing)
     }
     internal val appNavigationState: AppNavigationState? by lazy(LazyThreadSafetyMode.NONE) {
         targetAdapter?.createNavigationState(context, this)
+    }
+    private val firstVisitPageSwitch by lazy(LazyThreadSafetyMode.NONE) {
+        targetAdapter?.takeIf { primaryNavigationHost }?.let { owner ->
+            io.github.offlineglass.rendering.FirstVisitPageSwitch(
+                this, owner, { isBarVisualStateAnimating() },
+                { actual ->
+                    if (actual != null && actual in 0 until slotCount && !isNavigationEntryDisabled(actual)) {
+                        selectedIndex = actual
+                        dragTarget = visualPositionForNavigationIndex(actual)
+                        if (!syncGlasmioSelectionPosition()) positionSpring.animateTo(dragTarget)
+                    }
+                    postInvalidateOnAnimation()
+                },
+                createPresentation = { appNavigationState?.firstVisitPresentation(this) },
+            )
+        }
     }
     private val appNativeChromeController by lazy(LazyThreadSafetyMode.NONE) {
         targetAdapter?.createNativeChromeController()
@@ -595,10 +805,338 @@ class GlassHostLayout(
 
     /** Keep Weibo on the live window backdrop instead of a retained row bitmap. */
 
+    private fun adapterSurfaceOpacity(color: Int): Int {
+        targetAdapter?.absoluteBarOpacity(config)?.let {
+            return (color and 0xffffff) or ((255f * it.coerceIn(0f, 1f)).roundToInt() shl 24)
+        }
+        if (config.shortVideoBarCustom && targetAdapter?.key?.substringBefore('-') == "spotify" && Color.alpha(color) != 0) {
+            val alpha = (255f * config.shortVideoBarOpacity * pageTintFraction()).roundToInt().coerceIn(0, 255)
+            return (color and 0xffffff) or (alpha shl 24)
+        }
+        val base = config.withSurfaceOpacity(color)
+        val scale = (targetAdapter?.surfaceOpacityScale(config)?.coerceIn(0f, 1f) ?: 1f) * pageTintFraction()
+        if (scale == 1f) return base
+        return (base and 0x00ffffff) or ((Color.alpha(base) * scale).roundToInt().coerceIn(0, 255) shl 24)
+    }
+
+    private val isXhsBottomBar: Boolean
+        get() = adjustsBottomBarMargins && followsBottomBarMaterial && targetAdapter?.key == "xhs"
+    internal val isGlasmioNavigation: Boolean get() = config.glassmioEnabled && isXhsBottomBar
+    internal var xhsChannelGlass = false
+    internal var xhsTopAction: View? = null
+    private val isXhsTopGlass get() = xhsChannelGlass || xhsTopAction != null
+
+    internal fun dispatchXhsButton(event: MotionEvent): Boolean =
+        xhsTopAction != null && useGlasmio && glasmio?.view?.dispatchTouchEvent(event) == true
+    private val useGlasmio: Boolean get() = isGlasmioNavigation ||
+        (isXhsTopGlass && config.glassmioEnabled && config.liquidGlassEnabled && !config.solidBarEnabled)
+    // The material is known before attachment, when sharedGlass is still null.
+    private val usesSharedGlasmio: Boolean get() = !useGlasmio && config.glassmioEnabled &&
+        config.liquidGlassEnabled && !config.solidBarEnabled &&
+        !io.github.offlineglass.config.GlassMaterialMode.usesIndependentSettings(context.packageName)
+    private var glasmio: io.github.offlineglass.hook.adapters.xhs.XhsGlasmio? = null
+
+    private var sharedGlass: io.github.offlineglass.hook.glasmio.GlasmioPanel? = null
+    private var sharedInitialSelectionRead = false
+    private var sharedPanelVisible = true
+    private var sharedSceneUsesRetainedNode = false
+    // Only the outer Compose capture may be reused. Its Android input is
+    // recorded again before paint, including the current crop and backing.
+    private var sharedDirectScene = false
+    internal fun hasLiveSharedInput(): Boolean =
+        sharedDirectScene && sharedSceneUsesRetainedNode && sharedGlass != null &&
+            liveBackdropActive && liveBackdropSignature != Long.MIN_VALUE &&
+            !hasSplitVideoScene && lastSharedVideo == null && !recheckAttachedScene &&
+            !isLayoutRequested && isAttachedToWindow && liveBackdropNode.hasDisplayList() &&
+            appNavigationState?.hasVideoScene != true && appNavigationState?.glasmioTextureRoot(this) == null
+    private var recheckAttachedScene = false
+    private var sharedTabTouch = false
+    internal val glasmioColdRequest = androidx.compose.runtime.mutableStateOf<GlasmioColdRequest?>(null)
+    private var requestedGlasmioTab: Int? = null
+    private val expireGlasmioRequest = Runnable {
+        requestedGlasmioTab = null
+        invalidate()
+    }
+    private var glasmioFirstContent: io.github.offlineglass.hook.glasmio.GlasmioFirstContent? = null
+    private var recordingGlasmioTabs = false
+    private var glasmioArtworkLayout: io.github.offlineglass.hook.adapters.AdapterBarLayout? = null
+    private var separateGlasmioLabels = false
+    // Labels shift the recorded artwork upward by half the label line plus spacing.
+    internal fun glasmioBadgeTopLimit(): Float =
+        if (!recordingGlasmioTabs) Float.NEGATIVE_INFINITY
+        else 6f * density + (if (separateGlasmioLabels) height * .125f else 0f)
+
+    private val textureWindow = IntArray(2)
+    private val barWindow = IntArray(2)
+    internal fun onGlasmioTextureFrame() {
+        if (isShown && windowVisibility == View.VISIBLE) sharedGlass?.refreshTexture()
+    }
+    private var glasmioArtworkAccent = 0
+    internal val sharedNavigation get() = sliderEnabled && slotCount > 1 &&
+        (primaryNavigationHost || adjustsBottomBarMargins || followsBottomBarMaterial) && activeTopBarTabs() == null
+    // Navigation owns its own spring. Channel lenses can still read indicatorPosition.
+    private val glasmioOwnsSelection get() = channelDrag == null &&
+        (isGlasmioNavigation || (usesSharedGlasmio && sharedNavigation))
+
+    // Some strips own selection in the adapter instead of the host's
+    // navigation snapshot. Read their confirmed page for feedback and reselect.
+    private fun channelSelection(): Int {
+        if (!nativeSelectionReliable && channelDrag != null) {
+            appNavigationState?.resolveSelectedIndex(navigationSource, slotCount)?.let {
+                if (it in 0 until slotCount && it !in nonSelectableIndices) return it
+            }
+        }
+        return selectedIndex
+    }
+
+    private fun channelLens(restingTint: androidx.compose.ui.graphics.Color? = null):
+        io.github.offlineglass.hook.adapters.xhs.ChannelLens {
+        val drag = channelDrag
+        val pad = 4f * density
+        val slot = ((width - 2 * pad) / slotCount).coerceAtLeast(1f)
+        val first = if (slotCount > 1 && 0 in nonSelectableIndices) 1 else 0
+        val index = channelSelection().coerceIn(first, slotCount - 1)
+        val center = pad + ((if (drag == null) indicatorPosition else index.toFloat()) + .5f) * slot
+        val tabs = activeTopBarTabs()
+        val adaptive = tabs?.indicator(center, slot, width, pad)
+        val rect = appNavigationState?.indicatorHorizontalGeometry(
+            adaptive?.first ?: center, adaptive?.second ?: slot) ?: adaptive
+        val boundary = if (first == 0) 0f else channelLayout()?.edge(first, width, pad) ?: (pad + slot)
+        val tracking = drag?.held == true
+        return io.github.offlineglass.hook.adapters.xhs.ChannelLens(
+            if (tracking) drag.center else rect?.first ?: center,
+            if (tracking) drag.width else rect?.second ?: slot,
+            if (drag == null) pressProgress else if (tracking) 1f else 0f,
+            restingTint = restingTint,
+            sequence = if (accessoryShape == null) drag?.sequence else null,
+            menuEdge = if (accessoryShape == null) boundary else 0f,
+            heightPx = (height - 2 * pad).coerceAtLeast(1f), contour = accessoryShape)
+    }
+
+    private var labelSource: List<String> = emptyList()
+    private var labelLanguage: io.github.offlineglass.config.ManagerLanguage? = null
+    private var localizedLabels: List<String> = emptyList()
+    private fun sharedLabels(indices: List<Int>): List<String> {
+        val titles = appNavigationState?.glasmioTabLabels ?: targetAdapter?.glasmioTabLabels ?: return emptyList()
+        for (i in indices.indices) {
+            val index = indices[i]
+            if (index !in nonSelectableIndices && titles.getOrNull(index).isNullOrBlank()) return emptyList()
+        }
+        if (!config.localizeNavigationLabels) return titles
+        val language = NavigationLabelLocalization.language
+        if (labelLanguage != language || labelSource != titles) {
+            // Some native menus reuse and mutate their title list in place.
+            labelSource = titles.toList()
+            labelLanguage = language
+            val key = targetAdapter?.key.orEmpty()
+            localizedLabels = labelSource.map { NavigationLabelLocalization.localize(key, it) }
+        }
+        return localizedLabels
+    }
+
+    private fun updateSharedGlass(panel: io.github.offlineglass.hook.glasmio.GlasmioPanel) {
+        if (width <= 0 || height <= 0) return
+        // Seed the first composition from the same native selection and motion
+        // gates as dispatchDraw. Later changes keep their usual animated path.
+        if (!panel.hostModelReady && !selectionInitialized && nativeSelectionReliable &&
+            sharedNavigation && isShown && captureListener != null) {
+            syncNativeSelectionForDraw()
+            sharedInitialSelectionRead = true
+        }
+        val dark = isDarkGlass()
+        panel.setTheme(dark)
+        panel.pageTint = pageTintFraction()
+        if (sliderEnabled && slotCount > 1) {
+            val scale = (targetAdapter?.restingIndicatorTintScale(config) ?: 1f).coerceIn(0f, 1f)
+            panel.restingTint = androidx.compose.ui.graphics.Color(indicatorFill(dark, selectedNavigationAccent(), .10f * scale))
+        }
+        if (sharedNavigation) {
+            val layout = adapterBarLayout()
+            val color = layout?.actionFillColor?.let {
+                if (layout.actionFillUsesOnlySurfaceOpacity) it else androidx.core.graphics.ColorUtils.blendARGB(
+                    it, Color.WHITE, .25f * (appNavigationState?.actionButtonPressProgress() ?: 0f))
+            }
+            val indices = enabledNavigationIndices(layout)
+            if (indices.isEmpty()) {
+                panel.button()
+                return panel.prepareMaterial()
+            }
+            val selection = requestedGlasmioTab?.takeIf { it in indices } ?: selectedIndex
+            val iconOnly = config.iconOnly || config.bottomBarIconOnly
+            val labels = if (iconOnly) emptyList() else sharedLabels(indices)
+            separateGlasmioLabels = labels.isNotEmpty()
+            val sourceLayout = if (layout != null && layout.collapseProgress != 0f)
+                baseAdapterBarLayout() else layout?.actionTransitionSource ?: layout
+            val artworkInHostCoordinates = targetAdapter?.glasmioHostArtwork == true
+            glasmioArtworkLayout = if (artworkInHostCoordinates) null else sourceLayout
+            panel.normalTint = appNavigationState?.glasmioArtworkNormal(selectedIndex, dark)?.let { androidx.compose.ui.graphics.Color(it) }
+            glasmioArtworkAccent = appNavigationState?.glasmioArtworkAccent(selectedIndex, dark)
+                ?: selectedNavigationAccent()
+            panel.navigation(layout, sourceLayout, indices, nonSelectableIndices, selection, labels,
+                glasmioArtworkAccent,
+                config.iconOnly || config.bottomBarIconOnly, color,
+                (if (targetAdapter?.usesShortVideoTint == true || config.spotifyBarOpacity != 1f) 1f else targetAdapter?.surfaceOpacityScale(config) ?: 1f) *
+                    pageTintFraction(), navigationColors, artworkInHostCoordinates)
+        } else if (sliderEnabled && slotCount > 1) {
+            panel.channel(channelLens(panel.restingTint))
+        } else {
+            val layout = adapterBarLayout()
+            val bounds = layout?.takeIf { it.mainWidth > 0f }?.let {
+                val bottom = it.mainBottomY(height.toFloat())
+                RectF(it.mainLeft, bottom - (it.mainHeight ?: height.toFloat()), it.mainRight, bottom)
+            }
+            val halfExtent = if (bounds != null) min(bounds.width(), bounds.height()) * .5f
+                else min(width, height) * .5f
+            val radius = outerCornerRadiusPx().coerceIn(0f, halfExtent)
+            panel.button(bounds, radius.takeIf { it < halfExtent }, config.cornerSmoothing,
+                if (bounds == null) glasmioSurfaceShape else glasmioMenuShape)
+        }
+        panel.prepareMaterial()
+    }
+
+    private fun recordGlasmioTabs(canvas: Canvas, baseArtwork: RenderNode?) {
+        val accent = baseArtwork != null
+        recordingGlasmioTabs = true
+        drawingHiddenNavigationForOptics = accent && targetAdapter?.usesNavigationOpticalMix == true
+        try {
+            // Replay this pair's original commands without rasterizing the row.
+            // QQ and optical mixes project different artwork in the two passes.
+            fun drawSource() {
+                if (baseArtwork != null && !drawingHiddenNavigationForOptics &&
+                    context.packageName != QQ_PACKAGE && baseArtwork.hasDisplayList()
+                ) canvas.drawRenderNode(baseArtwork) else drawNavigationSource(canvas)
+            }
+            if (accent && targetAdapter?.drawsNavigationInOptics != true &&
+                !(context.packageName == QQ_PACKAGE && hasQqStaticIcons())) {
+                hiddenTabsTintPaint.colorFilter = sourceInk(glasmioArtworkAccent)
+                val save = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), hiddenTabsTintPaint)
+                drawSource()
+                canvas.restoreToCount(save)
+                appNavigationState?.drawNavigationSnapshotOverlay(canvas, adapterNavigationFrame(1f), navigationSnapshot)
+            } else drawSource()
+            if (context.packageName == QQ_PACKAGE) drawQqBadgeOverlay(canvas)
+        } finally {
+            drawingHiddenNavigationForOptics = false
+            recordingGlasmioTabs = false
+        }
+    }
+
+    private fun syncGlasmio() {
+        // The previous lens can still own a focus listener while this host is
+        // hidden. Clear its requested state before the next app transition.
+        if (mountedOptics != null && (useGlasmio || usesSharedGlasmio)) {
+            io.github.offlineglass.rendering.PostureGlass.track(this, false)
+        }
+        if (isAttachedToWindow && usesSharedGlasmio) {
+            io.github.offlineglass.hook.adapters.xhs.XhsGlassFace.commitBar(config, targetAdapter?.usesShortVideoTint == true,
+                sharedNavigation, targetAdapter?.absoluteBarOpacity(config))
+            if (sharedGlass == null) {
+                sharedInitialSelectionRead = false
+                glasmioFirstContent = io.github.offlineglass.hook.glasmio.GlasmioFirstContent()
+                sharedGlass = io.github.offlineglass.hook.glasmio.GlasmioPanel(this, isDarkGlass(), drawScene = scene@{ canvas ->
+                    val textureRoot = appNavigationState?.glasmioTextureRoot(this)
+                    if (textureRoot != null && canvas.isHardwareAccelerated) {
+                        val textureNode = retainedBackdropNodeForAdapter(textureRoot)
+                        if (textureNode != null) {
+                            textureRoot.getLocationInWindow(textureWindow)
+                            getLocationInWindow(barWindow)
+                            val checkpoint = canvas.save()
+                            canvas.translate((textureWindow[0] - barWindow[0] - textureNode.left).toFloat(),
+                                (textureWindow[1] - barWindow[1] - textureNode.top).toFloat())
+                            canvas.drawRenderNode(textureNode)
+                            canvas.restoreToCount(checkpoint)
+                            return@scene
+                        }
+                    }
+                    val padding = backdropPaddingPx().roundToInt().toFloat()
+                    val save = canvas.save()
+                    canvas.translate(-padding, -padding)
+                    val destination = RectF(0f, 0f, width + 2f * padding, height + 2f * padding)
+                    val backing = if (hasUsableBackdrop()) null else appNavigationState?.emptyGlasmioSceneColor(isDarkGlass())
+                    if (backing != null) canvas.drawColor(backing) else {
+                        drawBackdropContent(canvas, destination)
+                        // A live node can be valid but cover none of the lens (letterbox,
+                        // SurfaceView hole, or a descendant scene without its parent).
+                        // Complete only uncovered pixels in the isolated Glasmio input.
+                        val base = appNavigationState?.emptyGlasmioSceneColor(isDarkGlass())
+                            ?: if (targetAdapter?.usesShortVideoTint == true || appNavigationState?.hasVideoScene == true) {
+                                if (isDarkGlass()) Color.BLACK else Color.WHITE
+                            } else liveSceneBackgroundColor(parent as? View ?: this)
+                        canvas.drawColor(base, android.graphics.PorterDuff.Mode.DST_OVER)
+                    }
+                    canvas.restoreToCount(save)
+                }, onTabSelected = ::selectSharedGlasmioTab,
+
+                    labelInlineActions = targetAdapter?.glasmioLabelInlineActions == true,
+                    onIconCenter = appNavigationState?.let { state ->
+                        if (state.tracksGlasmioIconCenters) state::onGlasmioIconCenter else null
+                    })
+            }
+            sharedGlass?.let(::updateSharedGlass)
+        } else {
+            discardSoftwareSpare()
+            sharedGlass?.dispose()
+            sharedGlass = null
+            lastSharedVideo = null
+            sharedSceneUsesRetainedNode = false
+            clearGlasmioTabRequest()
+            sharedTabTouch = false
+        }
+        if (!useGlasmio) {
+            if (sharedGlass == null) coldTapMotionGate?.cancel()
+            glasmio?.dispose()
+            glasmio = null
+        } else if (isAttachedToWindow && glasmio == null) {
+            glasmio = io.github.offlineglass.hook.adapters.xhs.XhsGlasmio(this,
+                drawScene = { canvas ->
+                    val padding = backdropPaddingPx().roundToInt().toFloat()
+                    val saved = canvas.save()
+                    canvas.translate(-padding, -padding)
+                    drawBackdropContent(canvas, RectF(0f, 0f, width + 2f * padding, height + 2f * padding))
+                    canvas.restoreToCount(saved)
+                },
+                select = ::selectSharedGlasmioTab,
+                channel = xhsChannelGlass,
+                topAction = xhsTopAction,
+            ).apply {
+                    expand = {
+                        (appNavigationState as? io.github.offlineglass.hook.adapters.xhs.XhsNavigationState)
+                            ?.expandNavigation()
+                    }
+                    setCollapseProgress((appNavigationState as?
+                        io.github.offlineglass.hook.adapters.xhs.XhsNavigationState)?.collapseProgress ?: 0f)
+                }
+        }
+    }
+
     private fun packageConfig(raw: GlassConfig): GlassConfig {
 
         // Always use the cross-device Android backdrop pipeline. Do not rewrite
         // persisted legacy flags: a rollback must restore the old preference.
+        NavigationLabelLocalization.language = raw.managerLanguage
+        // The Glasmio branch only needs the host for native actions and the raw scene.
+        // Do not feed the saved LiquidTab appearance or gesture profile into that host.
+        if (raw.glassmioEnabled && raw.liquidGlassEnabled && !raw.solidBarEnabled && isXhsBottomBar) {
+            return GlassConfig(enabled = raw.enabled, glassmioEnabled = true,
+                topGradientBlurEnabled = raw.topGradientBlurEnabled,
+                bottomGradientBlurEnabled = raw.bottomGradientBlurEnabled,
+                feedScrollCollapse = raw.feedScrollCollapse, bottomBarIconOnly = raw.bottomBarIconOnly,
+                hiddenMask = raw.hiddenMask, entryOrder = raw.entryOrder,
+                detachedPublish = raw.detachedPublish,
+                xhsDetachedSearch = raw.xhsDetachedSearch,
+                // Config refresh and rebind may normalize an already projected host config.
+                barHeight = raw.glasmioBarHeight,
+                glasmioBarHeight = raw.glasmioBarHeight,
+                glasmioTransparency = raw.glasmioTransparency,
+                glasmioDiffusionFill = raw.glasmioDiffusionFill,
+                glasmioBlendWeight = raw.glasmioBlendWeight,
+                glasmioDarkRollOff = raw.glasmioDarkRollOff,
+                glasmioBlurRadius = raw.glasmioBlurRadius,
+                fullBarSideMarginPercent = raw.fullBarSideMarginPercent,
+                bottomBarMarginPercent = raw.bottomBarMarginPercent,
+                postureEffectsEnabled = false,
+                managerLanguage = raw.managerLanguage)
+        }
         val normalized = raw.normalized().copy(
             backdropCapture = if (targetAdapter?.honorsBackdropCaptureSetting == true) raw.backdropCapture else true,
             nativeBlur = false,
@@ -607,14 +1145,7 @@ class GlassHostLayout(
         val adapted = targetAdapter?.normalizeConfig(normalized) ?: normalized
         // Rendering switches are enforced after app-specific normalization so
         // no adapter can accidentally re-enable a retired or disabled path.
-        val solid = adapted.solidBarEnabled
-        return adapted.copy(
-            liquidGlassEnabled = adapted.liquidGlassEnabled && !solid,
-            backdropCapture = adapted.backdropCapture && !solid &&
-                (adapted.liquidGlassEnabled || adapted.blurRadius > 0f),
-            nativeBlur = false,
-            bottomGradientBlurEnabled = false,
-        )
+        return io.github.offlineglass.config.GlassMaterialMode.forHost(normalized, adapted, context.packageName)
 
     }
 
@@ -626,7 +1157,7 @@ internal var config = packageConfig(rawConfig)
      * Douyin: the glass host is attached to its own translucent panel window
      * carrying blurBehindRadius, so SurfaceFlinger blurs every layer below it
      * (the feed video SurfaceView included) in real time, like the system
-     * control center. While active, the in-tree RenderNode/PixelCopy backdrop
+     * control center. While active, the in-tree backdrop
      * pipelines are disabled: they cannot capture the video surface anyway,
      * and their stale frames would cover the compositor blur.
      */
@@ -679,9 +1210,7 @@ internal var barVisibilityAnimating = false
 
     private var barVisibilityAnimator: ValueAnimator? = null
 
-    private val meituanTakeoutScrollBasePaddings = java.util.WeakHashMap<View, IntArray>()
 
-    private var lastMeituanTakeoutScrollProbe = 0L
 
     internal var adapterMsgHideTime = 0L
 
@@ -697,7 +1226,7 @@ internal var barVisibilityAnimating = false
 
         dragTarget = visualPositionForNavigationIndex(index)
 
-        positionSpring.snapTo(dragTarget)
+        snapIndicatorPosition()
 
         postInvalidateOnAnimation()
 
@@ -795,11 +1324,17 @@ internal var barVisibilityAnimating = false
 
             val targetRight = (content.width - rect.right).coerceAtLeast(0)
 
-            val targetBottom = (content.height - rect.bottom).coerceAtLeast(0)
+            val nativeBottom = (content.height - rect.bottom).coerceAtLeast(0)
+            if (adjustsBottomBarMargins) nativeBottomBarGap = nativeBottom
+            val targetBottom = adjustNativeBottomBarMargin(nativeBottom)
+
+            val targetHeight = if (currentId == FILE_MANAGER_BOTTOM_NAV_ID) {
+                glassHostHeightPx(density, config, context.packageName, 3)
+            } else rect.height()
 
             if (params.width == rect.width() &&
 
-                params.height == rect.height() &&
+                params.height == targetHeight &&
 
                 params.leftMargin == rect.left &&
 
@@ -811,7 +1346,7 @@ internal var barVisibilityAnimating = false
 
             params.width = rect.width()
 
-            params.height = rect.height()
+            params.height = targetHeight
 
             params.leftMargin = rect.left
 
@@ -961,7 +1496,9 @@ internal var barVisibilityAnimating = false
 
                         params.rightMargin = (content.width - rect.right).coerceAtLeast(0)
 
-                        params.bottomMargin = (content.height - rect.bottom).coerceAtLeast(0)
+                        val nativeBottom = (content.height - rect.bottom).coerceAtLeast(0)
+                        if (adjustsBottomBarMargins) nativeBottomBarGap = nativeBottom
+                        params.bottomMargin = adjustNativeBottomBarMargin(nativeBottom)
 
                         layoutParams = params
 
@@ -1013,13 +1550,17 @@ internal var barVisibilityAnimating = false
 
                         params.width = rect.width()
 
-                        params.height = rect.height()
+                        // Keep tab navigation on the manager's height contract
+                        // when the native source is rebound; native action bars stay native-sized.
+                        params.height = glassHostHeightPx(density, config, context.packageName, slotCount)
 
                         params.leftMargin = rect.left
 
                         params.rightMargin = (content.width - rect.right).coerceAtLeast(0)
 
-                        params.bottomMargin = (content.height - rect.bottom).coerceAtLeast(0)
+                        val nativeBottom = (content.height - rect.bottom).coerceAtLeast(0)
+                        if (adjustsBottomBarMargins) nativeBottomBarGap = nativeBottom
+                        params.bottomMargin = adjustNativeBottomBarMargin(nativeBottom)
 
                         layoutParams = params
 
@@ -1067,7 +1608,7 @@ internal var barVisibilityAnimating = false
 
 
 
-    private var configSyncBroadcastRegistered = false
+    private var configSubscription: HostConfigSubscription? = null
 
     // Shared scroll-stop-hide timer; adapter policy supplies the delay.
 
@@ -1100,7 +1641,6 @@ internal val density = resources.displayMetrics.density
 
 internal val clipPath = Path()
 
-    private val outlinePath = Path()
 
 internal val outerRect = RectF()
 
@@ -1108,35 +1648,291 @@ internal val outerRect = RectF()
 
     private val selectionRect = RectF()
 
-    private val selectionPath = Path()
+    // A page may attach many independent glass controls before its first
+    // traversal. Glasmio never asks for most classic lens/lighting resources.
+    // Allocate each family at its first actual draw, on this host's UI thread.
+    // Keep paths, paints and recording identities private to the owning host.
+    private class ClassicLens(reuse: Boolean) {
+        val selectionPath = Path()
+        val renderedSelectionOutline = Path()
+        val renderedSelectionTransform = android.graphics.Matrix()
+        val activeInsetStroke = Path()
+        val activeInsetStrokePaint = InsetIndicatorOutline.strokePaint()
+        val insetOutlineMatrix = android.graphics.Matrix()
+        val preparedInsetBounds = RectF()
+        val indicatorMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            blendMode = BlendMode.DST_OUT
+        }
+        val indicatorOutsidePath = Path()
+        val indicatorMaskBounds = RectF()
+        val indicatorInteractionLight = io.github.offlineglass.rendering.IndicatorInteractionLight(reuseOutline = reuse)
+        val indicatorLensContour = FloatArray(128)
+    }
+    private var mountedClassicLens: ClassicLens? = null
+    private fun classicLens() = mountedClassicLens ?: ClassicLens(targetAdapter?.key == "xhs" || targetAdapter?.key == "taobao").also { mountedClassicLens = it }
 
-    private val lightingPath = Path()
+    private class ClassicLighting {
+        val lightingPath = Path()
+        val lightingRect = RectF()
+        val lightingPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val bloomPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { blendMode = BlendMode.PLUS }
+        val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val panelHairlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        val panelShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val directionalShadowMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            blendMode = BlendMode.DST_IN
+        }
+        val mainAmbientOutline = Path()
+        val hiddenMainOutline = Path()
+        val hiddenMaterialFillOutline = Path()
+    }
+    private var mountedClassicLighting: ClassicLighting? = null
+    private fun classicLighting() = mountedClassicLighting ?: ClassicLighting().also { mountedClassicLighting = it }
 
-    private val lightingRect = RectF()
+    private class ActionLighting {
+        val actionAmbientOutline = Path()
+        val actionPanelShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val actionDirectionalShadowMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            blendMode = BlendMode.DST_IN
+        }
+    }
+    private var mountedActionLighting: ActionLighting? = null
+    private fun actionLighting() = mountedActionLighting ?: ActionLighting().also { mountedActionLighting = it }
 
-    private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private class ClassicInputs {
+        val indicatorEffectInputs = io.github.offlineglass.rendering.ExactRenderInputs(13)
+        val indicatorInputRecording = io.github.offlineglass.rendering.ExactRenderInputs(8)
+        val specularInputRecording = io.github.offlineglass.rendering.ExactRenderInputs(8)
+        val localMainInputRecording = io.github.offlineglass.rendering.ExactRenderInputs(8)
+        val localActionInputRecording = io.github.offlineglass.rendering.ExactRenderInputs(8)
+        val collapseBlurInputRecording = io.github.offlineglass.rendering.ExactRenderInputs(8)
+        val collapseHiddenInputRecording = io.github.offlineglass.rendering.ExactRenderInputs(8)
+        val settledCollapseSceneInputs = io.github.offlineglass.rendering.ExactRenderInputs(9)
+        val sampledFinishInputs = io.github.offlineglass.rendering.ExactRenderInputs(14)
+        val sampledFinishRow = RectF()
+        val sampledFinishContour = Path()
+    }
+    private var mountedClassicInputs: ClassicInputs? = null
+    private fun classicInputs() = mountedClassicInputs ?: ClassicInputs().also { mountedClassicInputs = it }
+
+    private class QqArtwork {
+        val qqStaticIconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val qqStaticLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+        }
+    }
+    private var mountedQqArtwork: QqArtwork? = null
+    private fun qqArtwork() = mountedQqArtwork ?: QqArtwork().also { mountedQqArtwork = it }
+
+    private val selectionPath get() = classicLens().selectionPath
+    private val renderedSelectionOutline get() = classicLens().renderedSelectionOutline
+    private var indicatorArtworkSubmitted = false
+    private val renderedSelectionTransform get() = classicLens().renderedSelectionTransform
+    private val expandedIndicatorRimPaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.BLACK
+        }
+    }
+    private data class RestingOutline(val path: Path, val bounds: RectF, val radius: Float, val curve: Float,
+        val panelWidth: Float, val panelHeight: Float, val panelRadius: Float)
+    private var restingOutline: RestingOutline? = null
+    private var measuredRestingOutline: RestingOutline? = null
+    private var submittedRestingOutline: RestingOutline? = null
+    private var insetIndicatorDragSequence = false
+    private var insetBaseWidth = 0f
+    private var insetBaseHeight = 0f
+    private var insetActiveOutset = 0f
+    private val activeInsetStroke get() = classicLens().activeInsetStroke
+    private val activeInsetStrokePaint get() = classicLens().activeInsetStrokePaint
+    private val insetOutlineMatrix get() = classicLens().insetOutlineMatrix
+    private val preparedInsetBounds get() = classicLens().preparedInsetBounds
+    private val localExpandedInset by lazy(LazyThreadSafetyMode.NONE) { Path() }
+    private var localExpandedBase: RestingOutline? = null
+    private var localExpandedOutset = Float.NaN
+    private var preparedInsetOutline: RestingOutline? = null
+    private var preparedCircleOutline = false
+    private val collapseOutlineScratch by lazy(LazyThreadSafetyMode.NONE) { InsetIndicatorOutline.Scratch() }
+
+    private fun prepareSelectionOutline(radius: Float) {
+        if (compoundCircleProgress >= 1f) {
+            if (!preparedCircleOutline || preparedInsetBounds != selectionRect) {
+                selectionPath.rewind()
+                selectionPath.addOval(selectionRect, Path.Direction.CW)
+                preparedInsetBounds.set(selectionRect)
+                preparedInsetOutline = null
+                preparedCircleOutline = true
+            }
+            return
+        }
+        preparedCircleOutline = false
+        val collapsingPanel = compoundCollapseProgress > 0f && animatedPanelCornerExtent == null
+        val curve = if (collapsingPanel) compoundMainSmoothing() else indicatorSmoothing()
+        if (!collapsingPanel && !usesInsetRestingIndicator()) {
+            preparedInsetOutline = null
+            selectionPath.setBottomBarSquircle(selectionRect, radius, curve)
+            return
+        }
+        val cached = restingOutline
+        val panelWidth = if (collapsingPanel) compoundMainRect.width() else
+            adapterBarLayout()?.mainWidth ?: width.toFloat()
+        val panelHeight = if (collapsingPanel || animatedPanelCornerExtent != null)
+            compoundMainRect.height() else height.toFloat()
+        val panelRadius = outerCornerRadiusPx()
+        val baseRadius = (panelRadius.coerceAtMost(min(panelWidth, panelHeight) / 2f) -
+            (panelHeight - insetBaseHeight) / 2f).coerceIn(0f, min(insetBaseWidth, insetBaseHeight) / 2f)
+        val outline = if (cached != null && cached.bounds.width() == insetBaseWidth &&
+            cached.bounds.height() == insetBaseHeight && cached.radius == baseRadius && cached.curve == curve &&
+            cached.panelWidth == panelWidth && cached.panelHeight == panelHeight && cached.panelRadius == panelRadius) {
+            cached
+        } else {
+            val base = RectF(0f, 0f, insetBaseWidth, insetBaseHeight)
+            val path = Path()
+            if (!InsetIndicatorOutline.resting(path, base, panelWidth, panelHeight, panelRadius, curve,
+                    allowWholePanelInset = collapsingPanel,
+                    scratch = if (collapsingPanel) collapseOutlineScratch else null) { panel, rect, r, smoothing ->
+                    if (collapsingPanel) {
+                        panel.set(compoundMainPath)
+                        panel.offset(-compoundMainRect.left, -compoundMainRect.top)
+                    } else panel.setBottomBarSquircle(rect, r, smoothing)
+                })
+                path.setBottomBarSquircle(base, max(baseRadius, min(base.width(), base.height()) / 4f), curve)
+            RestingOutline(path, base, baseRadius, curve, panelWidth, panelHeight, panelRadius).also { restingOutline = it }
+        }
+        if (preparedInsetOutline === outline && preparedInsetBounds == selectionRect) return
+        if (insetActiveOutset > 0.001f) {
+            // A stroked union is an outward offset, not a scaled corner.
+            if (indicatorVerticalSpring != null) {
+                if (localExpandedBase !== outline || localExpandedOutset != insetActiveOutset) {
+                    localExpandedBase = null
+                    if (InsetIndicatorOutline.expand(localExpandedInset, outline.path, insetActiveOutset,
+                            activeInsetStroke, activeInsetStrokePaint)) {
+                        localExpandedBase = outline
+                        localExpandedOutset = insetActiveOutset
+                    }
+                }
+                if (localExpandedBase === outline) {
+                    selectionPath.set(localExpandedInset)
+                    selectionPath.offset(selectionRect.left + insetActiveOutset, selectionRect.top + insetActiveOutset)
+                } else selectionPath.setBottomBarSquircle(selectionRect, radius + insetActiveOutset, curve)
+            } else if (!InsetIndicatorOutline.expand(selectionPath, outline.path, insetActiveOutset,
+                    activeInsetStroke, activeInsetStrokePaint)) {
+                selectionPath.setBottomBarSquircle(selectionRect, radius + insetActiveOutset, curve)
+            } else {
+                selectionPath.offset(selectionRect.left + insetActiveOutset,
+                    selectionRect.top + insetActiveOutset)
+            }
+        } else {
+            insetOutlineMatrix.setRectToRect(outline.bounds, selectionRect, android.graphics.Matrix.ScaleToFit.FILL)
+            outline.path.transform(insetOutlineMatrix, selectionPath)
+        }
+        preparedInsetBounds.set(selectionRect)
+        preparedInsetOutline = outline
+    }
+
+    private val lightingPath get() = classicLighting().lightingPath
+
+    private val lightingRect get() = classicLighting().lightingRect
+
+    private val glassPaint get() = classicLighting().glassPaint
 
     private val indicatorPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     private val navigationPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-    private val snapshotCopyPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val snapshotCopyPaint by lazy(LazyThreadSafetyMode.NONE) { Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG) }
 
-    private val outerRenderNode = RenderNode("OfflineGlassOuter")
+    // Glasmio supplies its own glass and lens layers. Keep the live source
+    // and navigation content independent; classic and fallback draws still
+    // get their original nodes synchronously, before recording any commands.
+    private enum class OpticalLayer(val label: String) {
+        SHARED_OPTICAL_BLUR("LiquidTab-SharedOpticalBlur"),
+        OUTER_RENDER("OfflineGlassOuter"),
+        TABS_BACKDROP("OfflineGlassTabsBackdrop"),
+        INDICATOR_COMBINED("OfflineGlassIndicatorCombined"),
+        INDICATOR_RENDER("OfflineGlassIndicator"),
+        SAMPLED_SPECULAR_SOURCE("OfflineGlassSampledSpecularSource"),
+        SAMPLED_SPECULAR_LENS("OfflineGlassSampledSpecularLens"),
+        INDICATOR_SHADOW("OfflineGlassIndicatorShadow"),
+        INDICATOR_CAUSTICS("OfflineGlassIndicatorCaustics"),
+        ACTION_GLASS("OfflineGlassDetachedAction"),
+        MAIN_GLASS("OfflineGlassDetachedMain"),
+    }
 
-    private val tabsBackdropNode = RenderNode("OfflineGlassTabsBackdrop")
+    // The UI and the surface copy handler can both reach a node. Only the
+    // first use takes a lock. Invalidation and teardown never allocate layers.
+    private class OpticalNodes {
+        private val nodes = java.util.concurrent.atomic.AtomicReferenceArray<RenderNode>(OpticalLayer.entries.size)
 
-    private val indicatorCombinedNode = RenderNode("OfflineGlassIndicatorCombined")
+        operator fun get(layer: OpticalLayer): RenderNode? = nodes.get(layer.ordinal)
 
-    private val indicatorRenderNode = RenderNode("OfflineGlassIndicator")
+        fun obtain(layer: OpticalLayer): RenderNode = this[layer] ?: synchronized(this) {
+            this[layer] ?: RenderNode(layer.label).also { node ->
+                if (layer == OpticalLayer.SHARED_OPTICAL_BLUR) node.setClipToBounds(false)
+                nodes.set(layer.ordinal, node)
+            }
+        }
+    }
 
-    private val indicatorShadowNode = RenderNode("OfflineGlassIndicatorShadow")
+    @Volatile private var mountedOptics: OpticalNodes? = null
+    private fun opticalNodes(): OpticalNodes = mountedOptics ?: synchronized(this) {
+        mountedOptics ?: OpticalNodes().also { mountedOptics = it }
+    }
 
-    private val indicatorCausticsNode = RenderNode("OfflineGlassIndicatorCaustics")
+    private val outerRenderNode get() = opticalNodes().obtain(OpticalLayer.OUTER_RENDER)
+
+    private val tabsBackdropNode get() = opticalNodes().obtain(OpticalLayer.TABS_BACKDROP)
+
+    private val indicatorCombinedNode get() = opticalNodes().obtain(OpticalLayer.INDICATOR_COMBINED)
+    private var indicatorReturnLayers: IndicatorReturnLayers? = null
+
+    private class IndicatorReturnLayers {
+        val panel = RenderNode("OfflineGlassIndicatorReturnPanel").apply {
+            setUseCompositingLayer(true, null)
+        }
+        val lift = RenderNode("OfflineGlassIndicatorReturnLift")
+        var panelPadding = -1
+        private var appliedHiddenEffect: RenderEffect? = null
+
+        fun updateHiddenEffect(hidden: RenderNode, effect: RenderEffect?) {
+            if (appliedHiddenEffect === effect) return
+            appliedHiddenEffect = effect
+            hidden.setRenderEffect(effect)
+        }
+
+        fun release() {
+            panel.discardDisplayList()
+            lift.discardDisplayList()
+        }
+
+        fun applyMix(hidden: RenderNode, panelMix: Float, liftMix: Float): Boolean {
+            // Match the byte opacity of the original saveLayerAlpha/paint path.
+            val panelAlpha = ((panelMix * 255f).toInt()) / 255f
+            val hiddenAlpha = (((1f - panelMix) * 255f).toInt()) / 255f
+            val liftAlpha = ((0.10f * liftMix * 255f).toInt()) / 255f
+            val changed = panel.alpha != panelAlpha || hidden.alpha != hiddenAlpha || lift.alpha != liftAlpha
+            if (panel.alpha != panelAlpha) panel.alpha = panelAlpha
+            if (hidden.alpha != hiddenAlpha) hidden.alpha = hiddenAlpha
+            if (lift.alpha != liftAlpha) lift.alpha = liftAlpha
+            return changed
+        }
+    }
+
+    private val indicatorRenderNode get() = opticalNodes().obtain(OpticalLayer.INDICATOR_RENDER)
+    private val sampledSpecularSource get() = opticalNodes().obtain(OpticalLayer.SAMPLED_SPECULAR_SOURCE)
+    private val sampledSpecularLens get() = opticalNodes().obtain(OpticalLayer.SAMPLED_SPECULAR_LENS)
+
+    private val indicatorShadowNode get() = opticalNodes().obtain(OpticalLayer.INDICATOR_SHADOW)
+
+    private val indicatorCausticsNode get() = opticalNodes().obtain(OpticalLayer.INDICATOR_CAUSTICS)
 
     private val liveBackdropNode = RenderNode("OfflineGlassLiveBackdrop")
     internal val liveBackdropNodeForAdapter: RenderNode get() = liveBackdropNode
     internal val liveBackdropActiveForAdapter: Boolean get() = liveBackdropActive
+    internal val outerRefractionActiveForAdapter: Boolean
+        get() = liveBackdropActive && config.liquidGlassEnabled && outerLensShader != null && outerGlassEffect != null
 
     // UI-thread scratch only. Clear references after each sweep so replaced pages
 
@@ -1145,10 +1941,19 @@ internal val outerRect = RectF()
     private val sceneNodesScratch = ArrayList<RenderNode>()
 
     private val sceneViewsScratch = ArrayList<View>()
+    private val sceneAncestorsScratch = ArrayList<View>()
 
     private val sceneContentLocation = IntArray(2)
 
     private val sceneHostLocation = IntArray(2)
+    private val sceneChildLocation = IntArray(2)
+    private var lastSharedVideo: io.github.offlineglass.hook.adapters.AppVideoBackdrop? = null
+    private var lastSharedVideoGeneration = 0
+    private var lastSharedVideoBlocked = false
+    private var lastSharedVideoX = 0
+    private var lastSharedVideoY = 0
+    private val preciseSceneTransform = android.graphics.Matrix()
+    private val sceneMatrixValues = FloatArray(9)
 
     private var sceneSweepInProgress = false
 
@@ -1156,36 +1961,72 @@ internal val outerRect = RectF()
 
     private var innerShadowBlurEffect: RenderEffect? = null
 
-    private val navigationContentNode = RenderNode("OfflineGlassNavigationContent")
+    private var recordedNavigation: RenderNode? = null
+    private val navigationContentNode get() = recordedNavigation ?:
+        RenderNode("OfflineGlassNavigationContent").also { recordedNavigation = it }
 
 internal val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    private val plainBlurOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
 
-        style = Paint.Style.STROKE
+    private val bloomPaint get() = classicLighting().bloomPaint
+    private val panelHairlinePaint get() = classicLighting().panelHairlinePaint
+    private fun refractionMultiplier(): Float =
+        if (context.packageName == "com.miui.home") 1f else config.refractionScale
 
+    private val lightingPaint get() = classicLighting().lightingPaint
+
+    internal val panelShadowPaint get() = classicLighting().panelShadowPaint
+    private val directionalShadowMaskPaint get() = classicLighting().directionalShadowMaskPaint
+    private var shadowReferenceX = Float.NaN
+    private var shadowReferencePitch = Float.NaN
+    private val actionPanelShadowPaint get() = actionLighting().actionPanelShadowPaint
+    private val actionDirectionalShadowMaskPaint get() = actionLighting().actionDirectionalShadowMaskPaint
+    private val directionalShadowMask by lazy { createDirectionalShadowMask() }
+    private val actionDirectionalShadowMask by lazy { createDirectionalShadowMask() }
+    private fun createDirectionalShadowMask() = createRuntimeShader("""
+        uniform float4 bounds;
+        uniform float2 tilt;
+        half4 main(float2 coord) {
+            float2 center = (bounds.xy + bounds.zw) * 0.5;
+            float2 halfSize = max((bounds.zw - bounds.xy) * 0.5, float2(1.0));
+            float2 side = clamp((coord - center) / halfSize, -1.0, 1.0);
+            float horizontal = 1.0 - max(tilt.x, 0.0) * max(-side.x, 0.0)
+                - max(-tilt.x, 0.0) * max(side.x, 0.0);
+            float vertical = 1.0 - max(tilt.y, 0.0) * max(-side.y, 0.0)
+                - max(-tilt.y, 0.0) * max(side.y, 0.0);
+            return half4(1.0, 1.0, 1.0, clamp(horizontal * vertical, 0.0, 1.0));
+        }
+    """, "directional-shadow")
+
+    private val hiddenTabsTintPaint by lazy(LazyThreadSafetyMode.NONE) { Paint(Paint.ANTI_ALIAS_FLAG) }
+    // Two persistent palette entries and the most recent per-window accent.
+    // The filters are immutable. Never share mutable Paints between layers.
+    private var whiteInk: BlendModeColorFilter? = null
+    private var blackInk: BlendModeColorFilter? = null
+    private var accentInk: BlendModeColorFilter? = null
+
+    private fun sourceInk(color: Int): BlendModeColorFilter {
+        val current = when (color) {
+            Color.WHITE -> whiteInk
+            Color.BLACK -> blackInk
+            else -> accentInk
+        }
+        if (current != null && current.color == color) return current
+        val next = BlendModeColorFilter(color, BlendMode.SRC_IN)
+        when (color) {
+            Color.WHITE -> whiteInk = next
+            Color.BLACK -> blackInk = next
+            else -> accentInk = next
+        }
+        return next
     }
-
-    private val bloomPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { blendMode = BlendMode.PLUS }
-
-    private val lightingPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    internal val panelShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    private val hiddenTabsTintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private var drawingHiddenNavigationForOptics = false
     private var lastAppVideoBackdropEpoch = -1
 
-    private val qqStaticIconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val qqStaticIconPaint get() = qqArtwork().qqStaticIconPaint
 
-    private val qqStaticLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-
-        textAlign = Paint.Align.CENTER
-
-        typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
-
-    }
+    private val qqStaticLabelPaint get() = qqArtwork().qqStaticLabelPaint
 
     private val qqNormalIconBitmaps by lazy(LazyThreadSafetyMode.NONE) {
 
@@ -1202,35 +2043,57 @@ internal val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
 
 
-    private var outerLensShader = createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER, "outer")
+    // Glasmio owns its lens chain. configureGlassEffects builds these on
+    // demand if the user switches back to another material.
+    // Only configureGlassEffects creates the legacy lenses, including when the
+    // user switches back to that renderer on an already attached host.
+    private var outerLensShader: RuntimeShader? = null
+    private var combinedOuterLensShader: RuntimeShader? = null
+    private var opticalSurfaceOuterLensShader: RuntimeShader? = null
+    private var indicatorLensShader: RuntimeShader? = null
 
-    private var combinedOuterLensShader = createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER, "tabs")
+    private fun createBloomShader() =
+        runCatching { io.github.offlineglass.rendering.GlassEdgeHighlight.shader() }.getOrNull()
+    private val outerBloomShader by lazy(LazyThreadSafetyMode.NONE) { createBloomShader() }
+    private val animatedMainBloomShader by lazy(LazyThreadSafetyMode.NONE) { createAnimatedPanelEdge() }
+    private val animatedActionBloomShader by lazy(LazyThreadSafetyMode.NONE) { createAnimatedPanelEdge() }
 
-    private var opticalSurfaceOuterLensShader =
-
-        createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER, "optical-surface-outer")
-
-    private var indicatorLensShader = createRuntimeShader(ROUNDED_RECT_DISPERSION_SHADER, "indicator")
-
-    private val outerBloomShader = runCatching { RuntimeShader(BLOOM_STROKE_DUAL_SHADER) }.getOrNull()
-
-    private val indicatorBloomShader = runCatching { RuntimeShader(BLOOM_STROKE_DUAL_SHADER) }.getOrNull()
+    private fun createAnimatedPanelEdge(): RuntimeShader? =
+        runCatching { io.github.offlineglass.rendering.GlassEdgeHighlight.animatedPanelShader() }
+            .onFailure { Log.w(DIAGNOSTIC_TAG, "Animated panel highlight unavailable", it) }
+            .getOrNull()
+    private val sampledPanelBloomShader by lazy(LazyThreadSafetyMode.NONE) {
+        if (configuredIndicatorInteractionPolicy.rendersSelectionLens) createBloomShader() else null
+    }
+    private val indicatorBloomShader by lazy(LazyThreadSafetyMode.NONE) { createBloomShader() }
 
     private var bloomTiltRegistered = false
 
 
 
+    internal fun hasOpticalWindowFocus(): Boolean =
+        hasWindowFocus() || appNavigationState?.focusedOpticalWindow(this)?.hasWindowFocus() == true
+
+    internal fun refreshOpticalWindowFocus() {
+        updateBloomTiltRegistration()
+        if (hasOpticalWindowFocus()) postInvalidateOnAnimation()
+    }
+
     /** Keep the shared tilt sensor alive only while this host actually draws bloom strokes. */
 
     private fun updateBloomTiltRegistration() {
 
-        val want = isAttachedToWindow &&
+        val want = !useGlasmio && !usesSharedGlasmio && sharedGlass == null && isAttachedToWindow &&
+
+            isShown && hasOpticalWindowFocus() &&
 
             windowVisibility == View.VISIBLE &&
 
             config.liquidGlassEnabled &&
+            config.postureEffectsEnabled &&
 
-            config.outlineEnabled
+            !config.solidBarEnabled &&
+            (config.outlineEnabled || tiltRefractionEnabled)
 
         if (want == bloomTiltRegistered) return
 
@@ -1241,6 +2104,113 @@ internal val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     }
 
     private var outerGlassEffect: RenderEffect? = null
+    private var postureBackdropBlurEffect: RenderEffect? = null
+    internal val tiltRefractionEnabled: Boolean
+        get() = config.postureEffectsEnabled &&
+            (targetAdapter?.tiltRefractionStrength ?: io.github.offlineglass.rendering.PostureGlass.STRENGTH) > 0f
+    private var lastTiltOpticsAt = 0L
+    private var lastTiltOpticsX = Float.NaN
+    private var lastTiltOpticsY = Float.NaN
+    private var lastTiltOpticsZ = Float.NaN
+    private var lastIndicatorGestureExpanded = false
+    private var lastIndicatorPostureBlend = Float.NaN
+    private var lastLiquidMotionActive = false
+
+    /** Reuse existing posture and backdrop; no timer, capture or additional GPU pass. */
+    private fun updateTiltRefractionEffects() {
+        if (!tiltRefractionEnabled || !config.liquidGlassEnabled || config.solidBarEnabled) return
+        val now = SystemClock.uptimeMillis()
+        val gestureExpanded = isIndicatorGestureExpanded()
+        val gestureStateChanged = gestureExpanded != lastIndicatorGestureExpanded
+        val postureBlend = indicatorPostureBlend()
+        val postureBlendChanged = !lastIndicatorPostureBlend.isFinite() ||
+            kotlin.math.abs(postureBlend - lastIndicatorPostureBlend) > 0.0005f
+        combinedOuterLensShader?.setFloatUniform("fullSurfaceWeight",
+            if (targetAdapter?.flowingLiquidEnabled == true) postureBlend else 0f)
+        val flowing = targetAdapter?.flowingLiquidEnabled == true
+        val liquidMotion = if (targetAdapter?.liquidMotionEnabled == true)
+            io.github.offlineglass.rendering.LiquidMotion.sample(this, config.liquidViscosity) else null
+        val motionChanged = liquidMotion?.active == true || lastLiquidMotionActive
+        lastLiquidMotionActive = liquidMotion?.active == true
+        if (!flowing && !gestureStateChanged && !postureBlendChanged && now - lastTiltOpticsAt < 16L) return
+        var x = BloomTiltTracker.refractionX
+        var y = BloomTiltTracker.refractionY
+        val z = BloomTiltTracker.refractionZ
+        when (display?.rotation) {
+            android.view.Surface.ROTATION_90 -> { val previous = x; x = -y; y = previous }
+            android.view.Surface.ROTATION_180 -> { x = -x; y = -y }
+            android.view.Surface.ROTATION_270 -> { val previous = x; x = y; y = -previous }
+        }
+        if (flowing) {
+            val pose = liquidMotion?.pose ?: io.github.offlineglass.rendering.FlowingLiquid.poseForFrame(this)
+            x = -pose[0] / io.github.offlineglass.rendering.PostureGlass.STRENGTH
+            y = -pose[1] / io.github.offlineglass.rendering.PostureGlass.STRENGTH
+        }
+        if (lastTiltOpticsX.isFinite() && lastTiltOpticsY.isFinite() &&
+            kotlin.math.abs(x - lastTiltOpticsX) + kotlin.math.abs(y - lastTiltOpticsY) +
+            kotlin.math.abs(z - lastTiltOpticsZ) < (if (flowing) 0.0008f else 0.004f) &&
+            !gestureStateChanged && !postureBlendChanged && !motionChanged) return
+        lastTiltOpticsAt = now
+        lastTiltOpticsX = x
+        lastTiltOpticsY = y
+        lastTiltOpticsZ = z
+        lastIndicatorGestureExpanded = gestureExpanded
+        lastIndicatorPostureBlend = postureBlend
+        val strength = targetAdapter?.tiltRefractionStrength ?: io.github.offlineglass.rendering.PostureGlass.STRENGTH
+        // Keep the lens RenderEffects and all screen-space layers fixed. Only
+        // update their sampling vector; rebuilding the effect graph per sensor
+        // sample stalls JD/Taobao and can make a pressed pill appear to shift.
+        val biasX = -x * strength
+        val biasY = -y * strength
+        outerLensShader?.setFloatUniform("tiltBias", biasX, biasY)
+        // The enlarged pill's hidden navigation/material sample is a stable
+        // optical scene while pressed or dragged; restore posture refraction
+        // to the resting tab layer immediately after the gesture settles.
+        combinedOuterLensShader?.setFloatUniform(
+            "tiltBias",
+            biasX * postureBlend,
+            biasY * postureBlend,
+        )
+        opticalSurfaceOuterLensShader?.setFloatUniform("tiltBias", biasX, biasY)
+        if (targetAdapter?.liquidMotionEnabled == true) {
+            val amplitude = liquidMotion?.rippleAmplitude ?: 0f
+            val age = liquidMotion?.rippleAge ?: 0f
+            val directionX = liquidMotion?.rippleX ?: 1f
+            val directionY = liquidMotion?.rippleY ?: 0f
+            outerLensShader?.setFloatUniform("flowRipple", amplitude, age, directionX, directionY)
+            combinedOuterLensShader?.setFloatUniform("flowRipple", amplitude * postureBlend, age, directionX, directionY)
+            opticalSurfaceOuterLensShader?.setFloatUniform("flowRipple", amplitude, age, directionX, directionY)
+            val reboundX = liquidMotion?.reboundX ?: 0f
+            val reboundY = liquidMotion?.reboundY ?: 0f
+            outerLensShader?.setFloatUniform("flowRebound", reboundX, reboundY)
+            combinedOuterLensShader?.setFloatUniform("flowRebound", reboundX * postureBlend, reboundY * postureBlend)
+            opticalSurfaceOuterLensShader?.setFloatUniform("flowRebound", reboundX, reboundY)
+        }
+        // RenderEffect snapshots RuntimeShader uniforms when the effect node is
+        // created. Re-wrap only after a meaningful sensor delta; updating the
+        // shader uniforms alone leaves every hooked app on its initial pose.
+        rebuildPostureEffectSnapshots(!flowing || postureBlend > 0f ||
+            postureBlendChanged || gestureStateChanged)
+    }
+
+    private fun rebuildPostureEffectSnapshots(rebuildTabs: Boolean = true) {
+        val blur = postureBackdropBlurEffect ?: return
+        outerLensShader?.let { shader ->
+            val lens = RenderEffect.createRuntimeShaderEffect(shader, "content")
+            outerGlassEffect = if (reuseOpticalBlur) lens else RenderEffect.createChainEffect(lens, blur)
+        }
+        combinedOuterLensShader?.takeIf { rebuildTabs }?.let { shader ->
+            val lens = RenderEffect.createRuntimeShaderEffect(shader, "content")
+            tabsBackdropEffect = if (reuseOpticalBlur) lens else RenderEffect.createChainEffect(lens, blur)
+        }
+        opticalSurfaceOuterLensShader?.takeIf {
+            targetAdapter?.flowingLiquidEnabled != true || usesOpticalSurfaceHybridBackdrop()
+        }?.let { shader ->
+            val lens = RenderEffect.createRuntimeShaderEffect(shader, "content")
+            opticalSurfaceOuterGlassEffect = RenderEffect.createChainEffect(lens, blur)
+        }
+        perfEffectRebuilds++
+    }
 
     private var opticalSurfaceOuterGlassEffect: RenderEffect? = null
 
@@ -1251,6 +2221,17 @@ internal val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 internal var selectedIndex = 0
     internal val adapterSlotCount: Int get() = slotCount
     internal val adapterSelectedIndex: Int get() = selectedIndex
+    internal val drawingNavigationForIndicatorOptics: Boolean get() = drawingHiddenNavigationForOptics
+    internal fun isNavigationSlotInsideIndicator(x: Float, y: Float): Boolean =
+        selectionRect.contains(x, y)
+    internal val adapterNavigationAnimationRunning: Boolean get() = isBarVisualStateAnimating()
+    internal val adapterOpticalStateForDiagnostics: String get() =
+        "hostAlpha=$alpha pipeline=$opticalSurfaceSurfacePipelineActive surfaceReady=$opticalSurfaceSurfaceReady " +
+            "surfaceVisibility=${opticalSurfaceSurfaceView?.visibility} surfaceSize=${opticalSurfaceSurfaceView?.width}x${opticalSurfaceSurfaceView?.height} live=$liveBackdropActive"
+    override fun toString(): String = super.toString() + " " + adapterOpticalStateForDiagnostics
+    internal val opticalSurfaceRunningForAdapter: Boolean get() =
+        opticalSurfaceSurfacePipelineActive && opticalSurfaceSurfaceReady &&
+            opticalSurfaceSurfaceView?.holder?.surface?.isValid == true
     internal fun adapterShowDuringScroll() {
         removeCallbacks(msgScrollHideRunnable)
         if (msgScrolledToStop) {
@@ -1264,15 +2245,23 @@ internal var selectedIndex = 0
     }
     internal fun updateAdapterSlotCount(count: Int, selected: Int) {
         if (count !in 1..7 || count == slotCount) return
+        channelDrag?.cancel()
         slotCount = count
         selectedIndex = selected.coerceIn(0, count - 1)
         dragTarget = selectedIndex.toFloat()
-        indicatorPosition = dragTarget
-        positionSpring.snapTo(dragTarget)
+        snapIndicatorPosition()
+        indicatorVerticalSpring?.snapTo(0f)
         updateHostLayoutForConfig()
         invalidate()
     }
     internal fun adapterResolvedSelection(): Int? = resolveSelectedFromViewState()
+    /** An adapter may wait for native page identity without inventing a selection. */
+    internal fun setAdapterSelectionVisible(visible: Boolean) {
+        if (sliderEnabled == visible) return
+        if (!visible) channelDrag?.cancel()
+        sliderEnabled = visible
+        invalidate()
+    }
 
     private var selectionInitialized = false
 
@@ -1281,8 +2270,88 @@ internal var selectedIndex = 0
     private var indicatorPosition = 0f
 
     private var indicatorVelocity = 0f
+    private var indicatorVerticalOffset = 0f
+    private var indicatorDragSampleTime = 0L
+    private var indicatorDragSampleX = 0f
+    private var indicatorDragSampleY = 0f
+    private var indicatorDragSpeed = 0f
 
     private var pressProgress = 0f
+    private var restingTintClock = 1f
+    private var restingTintStartScaleX = 0f
+    private var restingTintStartScaleY = 0f
+    private var returningRestingTint = false
+
+    private val restingTintProgress: Float
+        get() {
+            if (!returningRestingTint) return restingTintClock
+            val remainingX = if (restingTintStartScaleX > 0.001f)
+                abs(indicatorScaleX - 1f) / restingTintStartScaleX else 0f
+            val remainingY = if (restingTintStartScaleY > 0.001f)
+                abs(indicatorScaleY - 1f) / restingTintStartScaleY else 0f
+            val contraction = 1f - maxOf(remainingX, remainingY).coerceIn(0f, 1f)
+            return minOf(restingTintClock, contraction)
+        }
+    private var restingTintAnimator: android.animation.ValueAnimator? = null
+
+    /** Return optics follow the contraction, including after a drag settles. */
+    private fun indicatorPostureBlend(): Float = when {
+        !indicatorInteractionPolicy.expandsOnInteraction -> 1f
+        touching -> 0f
+        returningRestingTint -> restingTintProgress.coerceIn(0f, 1f)
+        isIndicatorGestureExpanded() -> 0f
+        else -> 1f
+    }
+
+    private fun resetRestingTint() {
+        restingTintAnimator?.cancel()
+        restingTintAnimator = null
+        restingTintClock = 0f
+        returningRestingTint = false
+    }
+
+    private fun updateRestingTint() {
+        if (!indicatorInteractionPolicy.expandsOnInteraction) return
+        if (touching || (pressProgress > 0.001f && !returningRestingTint)) {
+            if (restingTintProgress != 0f || restingTintAnimator != null) resetRestingTint()
+            return
+        }
+        startRestingTintReturn()
+    }
+
+    private fun startRestingTintReturn() {
+        if (!indicatorInteractionPolicy.expandsOnInteraction) return
+        if (touching) return
+        if (returningRestingTint) return
+        returningRestingTint = true
+        restingTintStartScaleX = abs(indicatorScaleX - 1f)
+        restingTintStartScaleY = abs(indicatorScaleY - 1f)
+        if (restingTintClock < 1f && restingTintAnimator == null) {
+            restingTintAnimator = android.animation.ValueAnimator.ofFloat(restingTintClock, 1f).apply {
+                duration = io.github.offlineglass.rendering.BottomBarIndicatorStyle.RESTING_TINT_RETURN_MS
+                interpolator = android.view.animation.PathInterpolator(0.45f, 0f, 0.55f, 1f)
+                addUpdateListener {
+                    restingTintClock = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+    }
+    private var combinedIndicatorTintSuppressed = false
+    private var combinedIndicatorRestingTint = 1f
+    private var combinedIndicatorNavigationIncluded = true
+    private var combinedIndicatorNavigationClipped = false
+    private var combinedIndicatorContinuousSample = false
+    private var combinedIndicatorNavigationMix = Float.NaN
+    private var combinedIndicatorGestureExpanded = false
+    private var combinedIndicatorPanelMix = Float.NaN
+    private var combinedRetainedReturn = false
+    private fun continuousIndicatorReturnEnabled(): Boolean =
+        indicatorInteractionPolicy.rendersSelectionLens &&
+        targetAdapter?.completeIndicatorRestingHandoff == true && config.liquidGlassEnabled && !config.solidBarEnabled && hasUsableBackdrop()
+    private val opticalSettleGate = io.github.offlineglass.rendering.OpticalSettleGate()
+    private var lastIndicatorOpticsFailureAt = 0L
 
     private var outerPanelScale = 1f
 
@@ -1290,7 +2359,6 @@ internal var selectedIndex = 0
 
     private var indicatorScaleY = 1f
 
-    private var interactiveHighlightProgress = 0f
 
     private var touchX = 0f
 
@@ -1316,15 +2384,41 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
     private var releaseGeneration = 0
 
-    private val easeOut = PathInterpolator(0f, 0f, 0.58f, 1f)
 
 
 
     private var backdrop: Bitmap? = null
+    private var softwareSpare: Bitmap? = null
+    private var softwarePanel: io.github.offlineglass.hook.glasmio.GlasmioPanel? = null
+    private var softwareWidth = 0
+    private var softwareHeight = 0
+    private var softwarePadding = 0f
+    private var softwareBacking = 0
+    private val softwareRootLocation by lazy(LazyThreadSafetyMode.NONE) { IntArray(2) }
+    private val softwareHostLocation by lazy(LazyThreadSafetyMode.NONE) { IntArray(2) }
+    private fun discardSoftwareSpare() {
+        softwareSpare?.recycle()
+        softwareSpare = null
+        softwarePanel = null
+    }
 
     private var liveBackdropActive = false
 
     private var liveBackdropSignature = Long.MIN_VALUE
+    private var videoTreeRevision = Long.MIN_VALUE
+    private var hasSplitVideoScene = false
+
+    // A parent display list can acquire a SurfaceView without changing its
+    // identity or bounds. Drop transformed references before any reuse gate.
+    private fun checkVideoTree() {
+        if (glasmio == null && sharedGlass == null) return
+        val revision = SurfaceSafeScene.revision()
+        if (videoTreeRevision == revision) return
+        videoTreeRevision = revision
+        liveBackdropSignature = Long.MIN_VALUE
+        liveBackdropActive = false
+        if (liveBackdropNode.hasDisplayList()) liveBackdropNode.discardDisplayList()
+    }
 
     private var pendingBackdropSignature = Long.MIN_VALUE
 
@@ -1335,6 +2429,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
     private var liveBackdropStableOffsetY = Int.MIN_VALUE
 
     private var opticalRefreshGeneration = 0
+    private var deferredOpticalRefresh: String? = null
 
     private var liveBackdropLogged = false
 
@@ -1353,6 +2448,8 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
     private var detectedContentDark: Boolean? = null
 
     private var lastThemeProbe = 0L
+    private var glasmioThemeProbeSource: WeakReference<ViewGroup>? = null
+    private var glasmioThemeProbeTab = -1
 
     private var lastConfigPoll = 0L
 
@@ -1378,15 +2475,10 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
     private var lastQqLayerSignature = ""
 
-    private var opticalSurfaceSnapshotReady = false
 
-    private var opticalSurfaceTextureView: TextureView? = null
 
-    private var opticalSurfaceLastTextureProbe = 0L
 
-    private var opticalSurfacePixelCopyInFlight = false
 
-    private var opticalSurfacePixelCopyScratch: Bitmap? = null
 
     private var opticalSurfaceBackdropPadding = 0f
 
@@ -1398,9 +2490,10 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
     private var opticalSurfaceNativeIndicatorActive = false
 
-    private var opticalSurfaceNativeIndicatorShader =
-
-        createRuntimeShader(ROUNDED_RECT_DISPERSION_SHADER, "optical-surface-native-indicator")
+    private val opticalSurfaceNativeIndicatorShader by lazy(LazyThreadSafetyMode.NONE) {
+        if (configuredIndicatorInteractionPolicy.rendersSelectionLens)
+            createRuntimeShader(ROUNDED_RECT_DISPERSION_SHADER, "optical-surface-native-indicator") else null
+    }
 
     private var opticalSurfaceNativeIndicatorEffectSignature = Long.MIN_VALUE
 
@@ -1413,20 +2506,12 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
     private var lastAppVideoDiagLog = 0L
 
-    // Written from the PixelCopy callback thread, read on the UI thread to
-
-    // gate the copy cadence; must be visible across threads promptly.
-
-    @Volatile private var opticalSurfaceRootCopyInFlight = false
-
-    private var opticalSurfaceRootCopyScratch: Bitmap? = null
 
 
-    private val opticalSurfacePixelCopyHandler = Handler(Looper.getMainLooper())
 
-    private var compositorPixelCopyThread: HandlerThread? = null
 
-    private var compositorPixelCopyHandler: Handler? = null
+
+
 
     /** Serializes surface renders between the UI thread and the copy callback thread. */
 
@@ -1436,11 +2521,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
         io.github.offlineglass.hook.adapters.OpticalSurfaceRenderQueue()
     }
 
-    private val sharedOpticalBlurNode = RenderNode("LiquidTab-SharedOpticalBlur").apply {
-
-        setClipToBounds(false)
-
-    }
+    private val sharedOpticalBlurNode get() = opticalNodes().obtain(OpticalLayer.SHARED_OPTICAL_BLUR)
 
     private var sharedOpticalBlurEffect: RenderEffect? = null
 
@@ -1528,7 +2609,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
     private var fmStableFrames = 0
 
-    private val fmIconPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fmIconPaint by lazy(LazyThreadSafetyMode.NONE) { Paint(Paint.ANTI_ALIAS_FLAG) }
 
 
     // The navigation snapshot bitmap is static between tab switches, yet
@@ -1576,6 +2657,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
     private var perfEffectRebuilds = 0
 
     private var perfNodeRecords = 0
+    private var perfRetainedMixOnly = 0
 
     private var perfSurfaceRenders = 0
 
@@ -1583,70 +2665,107 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
 
 
-    private val positionSpring = SpringFloat(0f, 1_000f, 1f, 0.001f) { value, velocity ->
+    private var directSelectionSlide = false
+    private var directTapSliderOnly = false
+    private val coldTapMotionGate by lazy(LazyThreadSafetyMode.NONE) {
+        if (primaryNavigationHost && targetAdapter?.defersColdTapUntilMotionSettles == true)
+            io.github.offlineglass.rendering.ColdTapMotionGate(this) else null
+    }
+    private fun createMotionSprings() = io.github.offlineglass.rendering.BottomBarMotionSprings(
+        initialPosition = indicatorPosition,
+        slotCount = { visualSlotCount() },
+        tracking = { touching && indicatorInteractionPolicy.expandsOnInteraction },
+        onPosition = { value, _ ->
+            indicatorPosition = value
+            if (directSelectionSlide && abs(value - dragTarget) <= 0.001f) directSelectionSlide = false
+            invalidate()
+        },
+        onVelocity = { value -> indicatorVelocity = value; invalidate() },
+        onPress = { value -> pressProgress = value; updateOuterScale(); invalidate() },
+        onScaleX = { value -> indicatorScaleX = value; invalidate() },
+        onScaleY = { value -> indicatorScaleY = value; invalidate() },
+        onPanelOffset = { value -> panelDragOffset = value; updatePanelTranslation(); invalidate() },
+    )
+    private var mountedSprings = if (useGlasmio || usesSharedGlasmio) null else createMotionSprings()
+    private val motionSprings get() = mountedSprings ?: createMotionSprings().also { mountedSprings = it }
+    private val positionSpring get() = motionSprings.position
+    private val velocitySpring get() = motionSprings.velocity
+    private val pressSpring get() = motionSprings.press
+    private val scaleXSpring get() = motionSprings.scaleX
+    private val scaleYSpring get() = motionSprings.scaleY
+    private val panelOffsetSpring get() = motionSprings.panelOffset
 
-        indicatorPosition = value
-
-        if (touching) {
-
-            velocitySpring.animateTo(velocity / (visualSlotCount() - 1).coerceAtLeast(1))
-
+    private fun syncGlasmioSelectionPosition(): Boolean {
+        if (!glasmioOwnsSelection) return false
+        // A renderer swap can interrupt an old drag or its queued release.
+        mountedSprings?.let {
+            ++releaseGeneration
+            it.cancel()
+            mountedSprings = null
+            indicatorVerticalSpring?.snapTo(0f)
+            resetRestingTint()
+            restingTintClock = 1f
+            directSelectionSlide = false
+            directTapSliderOnly = false
+            indicatorGestureActive = false
+            touching = false
+            indicatorVelocity = 0f
+            pressProgress = 0f
+            indicatorScaleX = 1f
+            indicatorScaleY = 1f
+            outerPanelScale = 1f
+            if (panelDragOffset != 0f) {
+                panelDragOffset = 0f
+                updatePanelTranslation()
+            }
         }
-
+        indicatorPosition = dragTarget
         invalidate()
-
+        return true
     }
 
-    private val velocitySpring = SpringFloat(0f, 300f, 0.5f, 0.01f) { value, _ ->
-
-        indicatorVelocity = value
-
-        invalidate()
-
+    private fun snapIndicatorPosition() {
+        if (!syncGlasmioSelectionPosition()) positionSpring.snapTo(dragTarget)
     }
 
-    private val pressSpring = SpringFloat(0f, 1_000f, 1f, 0.001f) { value, _ ->
+    // Allocate no additional spring for other adapters or auxiliary glass hosts.
+    private val indicatorVerticalLimitDp = if (primaryNavigationHost && followsBottomBarMaterial)
+        targetAdapter?.indicatorDragVerticalLimitDp ?: 0f else 0f
+    private val indicatorVerticalSpring = if (indicatorVerticalLimitDp > 0f)
+        SpringFloat(0f, 450f, 1f, 0.01f) { value, _ ->
+            val limit = density * indicatorVerticalLimitDp
+            val offset = value.coerceIn(-limit, limit)
+            if (offset != indicatorVerticalOffset) {
+                indicatorVerticalOffset = offset
+                invalidate()
+            }
+        } else null
 
-        pressProgress = value.coerceIn(0f, 1f)
-
-        updateOuterScale()
-
-        invalidate()
-
+    private fun sampleIndicatorDrag(event: MotionEvent, reset: Boolean = false) {
+        if (indicatorVerticalSpring == null) return
+        val elapsed = event.eventTime - indicatorDragSampleTime
+        if (reset) indicatorDragSpeed = 0f
+        else if (elapsed > 0L) {
+            val dx = event.rawX - indicatorDragSampleX
+            val dy = event.rawY - indicatorDragSampleY
+            val speed = sqrt(dx * dx + dy * dy) * 1000f / (elapsed * density)
+            val blend = elapsed.toFloat() / (elapsed + 24f)
+            indicatorDragSpeed += (speed.coerceAtMost(4000f) - indicatorDragSpeed) * blend
+        } else return
+        indicatorDragSampleTime = event.eventTime
+        indicatorDragSampleX = event.rawX
+        indicatorDragSampleY = event.rawY
     }
 
-    private val scaleXSpring = SpringFloat(1f, 250f, 0.6f, 0.001f) { value, _ ->
-
-        indicatorScaleX = value
-
-        invalidate()
-
-    }
-
-    private val scaleYSpring = SpringFloat(1f, 250f, 0.7f, 0.001f) { value, _ ->
-
-        indicatorScaleY = value
-
-        invalidate()
-
-    }
-
-    private val interactiveSpring = SpringFloat(0f, 300f, 0.5f, 0.001f) { value, _ ->
-
-        interactiveHighlightProgress = value.coerceIn(0f, 1f)
-
-        invalidate()
-
-    }
-
-    private val panelOffsetSpring = SpringFloat(0f, 300f, 0.5f, 0.01f) { value, _ ->
-
-        panelDragOffset = value
-
-        updatePanelTranslation()
-
-        invalidate()
-
+    private fun updateIndicatorVerticalDrag(y: Float) {
+        if (indicatorVerticalSpring == null || !insetIndicatorDragSequence ||
+            !config.liquidGlassEnabled || config.solidBarEnabled ||
+            !indicatorInteractionPolicy.expandsOnInteraction) return
+        val axisY = appNavigationState?.navigationBarGeometry()?.centerY() ?: height / 2f
+        val target = io.github.offlineglass.rendering.BottomBarDynamics.dragVerticalOffset(
+            y - axisY, density, indicatorVerticalLimitDp, indicatorDragSpeed)
+        if (!indicatorVerticalSpring.isRunning && abs(target - indicatorVerticalOffset) <= 0.001f) return
+        indicatorVerticalSpring.animateTo(target)
     }
 
 
@@ -1678,6 +2797,9 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
             radius = { outerCornerRadiusPx() },
 
             smoothing = { config.cornerSmoothing },
+            animatedPath = { compoundMainPath.takeIf { animatedPanelCornerExtent != null } },
+            shadowOpacity = ::panelShadowOpacity,
+            glasmio = targetAdapter?.useGlasmioContour == true,
 
         )
 
@@ -1705,8 +2827,8 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         }
 
+        if (syncGlasmioSelectionPosition()) return
         indicatorPosition = dragTarget
-
         positionSpring.snapTo(dragTarget)
 
         velocitySpring.snapTo(0f)
@@ -1717,9 +2839,8 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         scaleYSpring.snapTo(1f)
 
-        interactiveSpring.snapTo(0f)
-
         panelOffsetSpring.snapTo(0f)
+        indicatorVerticalSpring?.snapTo(0f)
 
     }
 
@@ -1763,14 +2884,16 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         if (targetAdapter?.usesOpticalSurfacePipeline == true && navigationSource !== source) {
 
-            opticalSurfaceTextureView = null
 
-            opticalSurfaceLastTextureProbe = 0L
 
-            opticalSurfaceSnapshotReady = false
 
         }
 
+        if (navigationSource !== source) foldFrameTime = Long.MIN_VALUE
+        if (navigationSource !== source && glasmioColdRequest.value != null) {
+            clearGlasmioTabRequest()
+            glasmio?.clearPendingPage()
+        }
         navigationSource = source
 
         suppressNativeQqBottomChrome(source, forceProbe = true)
@@ -1779,20 +2902,12 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
             appNavigationState?.suppressHostNativeChrome(source, rootView, resolveSelectedFromViewState() ?: -1)
         }
 
-        if (source != null && targetAdapter?.suppressSourceOnHostRebind == true) {
-            targetAdapter?.suppressNativeBottomChromeOnRebind(source)
-        }
-
+        val adapter = targetAdapter
+        val suppressedEarly = adapter?.suppressSourceOnHostRebind == true
+        if (suppressedEarly) adapter?.suppressNativeBottomChromeOnRebind(source)
         appNavigationState?.suppressNativeChromeEarly(source)
-
-        suppressNativeMeituanTakeoutBottomBar(source)
-
-        source?.let { targetAdapter?.suppressNativeBottomChrome(this, it) }
-
         appNavigationState?.suppressNativeChrome(source)
-
-        source?.let { targetAdapter?.suppressNativeBottomChrome(this, it) }
-
+        if (!suppressedEarly) adapter?.suppressNativeBottomChrome(this, source)
 
         suppressNativeRedrawnBottomBar(source)
 
@@ -1828,7 +2943,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         bringToFront()
 
-        post { logGeometryIfChanged("rebind") }
+        if (context.packageName == QQ_PACKAGE) post { logGeometryIfChanged("rebind") }
 
         invalidate()
 
@@ -1860,25 +2975,29 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         if (targetAdapter?.releaseOutlineClipping == true) {
 
-            clipToOutline = false
+            if (clipToOutline) clipToOutline = false
 
-            outlineProvider = null
+            if (outlineProvider != null) outlineProvider = null
 
         }
 
-        val contentRoot = rootView.findViewById<View>(android.R.id.content)
-
-        val maxDepth = targetAdapter?.contentAncestorMaxDepth ?: 12
-
         var ancestor = parent as? ViewGroup ?: return
+        // The common case is a direct child of the content view. No need to
+        // search the window or touch clipping flags owned by that boundary.
+        if (ancestor.isWindowClipBoundary()) {
+            appNavigationState?.enforceContentClipping()
+            return
+        }
+        val contentRoot = rootView.findViewById<View>(android.R.id.content)
+        val maxDepth = targetAdapter?.contentAncestorMaxDepth ?: 12
 
         var guard = 0
 
-        while (contentRoot != null && guard < maxDepth && ancestor !== contentRoot) {
+        while (contentRoot != null && guard < maxDepth && ancestor !== contentRoot && !ancestor.isWindowClipBoundary()) {
 
-            ancestor.clipChildren = false
+            if (ancestor.clipChildren) ancestor.clipChildren = false
 
-            ancestor.clipToPadding = false
+            if (ancestor.clipToPadding) ancestor.clipToPadding = false
 
             val next = ancestor.parent as? ViewGroup ?: break
 
@@ -1895,6 +3014,15 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
     }
 
 
+
+    /** A page may opt out temporarily, even if the rest of the app draws edge to edge. */
+    internal fun applyPageImmersion(rebind: Boolean = false) {
+        if (!managesWindowNavigationInsets) return
+        val activity = context.findActivity() ?: return
+        val enabled = appNavigationState?.forceNavigationBarImmersed(this) != false &&
+            targetAdapter?.navigationImmersionOverride != false
+        GlassInstaller.setNavigationBarImmersion(activity, enabled, rebind)
+    }
 
     override fun onAttachedToWindow() {
 
@@ -1915,6 +3043,10 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
         }
 
         super.onAttachedToWindow()
+        if (useGlasmio || config.glassmioEnabled) syncGlasmio()
+        if (useGlasmio) {
+            updateHostLayoutForConfig()
+        }
 
         targetAdapter?.requestedFrameRateMax?.takeIf { Build.VERSION.SDK_INT >= 35 }?.let { maximum ->
             val requestedRate = display?.supportedModes
@@ -1925,19 +3057,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
             appNavigationState?.logDiagnostic("requested frame rate=$requestedRate")
         }
 
-        context.findActivity()?.let { activity ->
-
-            if (targetAdapter?.navigationImmersionOverride != null) {
-
-                GlassInstaller.updateAdapterNavigationBarForPage(activity)
-
-            } else {
-
-                GlassInstaller.ensureNavigationBarImmersion(activity)
-
-            }
-
-        }
+        applyPageImmersion(rebind = true)
 
         releaseAncestorClipping()
 
@@ -1946,6 +3066,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
             val root = rootView
 
             sourceVisibilityListener = ViewTreeObserver.OnPreDrawListener {
+                if (!isAttachedToWindow || windowVisibility != View.VISIBLE) return@OnPreDrawListener true
 
                 maybeReloadConfig()
 
@@ -1967,25 +3088,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
                 // and repair only if the app changed the window flags or colour.
 
-                val forceNavigationBarImmersed = appNavigationState?.forceNavigationBarImmersed(this)
-
-                context.findActivity()?.let { activity ->
-
-                    if (forceNavigationBarImmersed == false) {
-
-                        GlassInstaller.setNavigationBarImmersion(activity, false)
-
-                    } else if (targetAdapter?.navigationImmersionOverride != null) {
-
-                        GlassInstaller.updateAdapterNavigationBarForPage(activity)
-
-                    } else {
-
-                        GlassInstaller.ensureNavigationBarImmersion(activity)
-
-                    }
-
-                }
+                applyPageImmersion()
 
                 for (view in suppressedOriginalChrome) {
 
@@ -1999,11 +3102,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
                 // suppression, snapshot and readiness checks consume it.
 
-                if (targetAdapter?.ownsNavigationTap == true) {
-
-                    appNavigationState?.refreshNavigationSource(this)
-
-                }
+                appNavigationState?.refreshNavigationSource(this)
 
                 // The file manager's multi-select action bar is destroyed when
 
@@ -2015,7 +3114,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
                 // artwork is extracted here once the native bar has settled.
 
-                if (context.packageName == FILE_MANAGER_PACKAGE) {
+                if (context.packageName == FILE_MANAGER_PACKAGE && targetAdapter?.ownsNavigationDrawing != true) {
 
                     refreshFileManagerNavigationSource()
 
@@ -2031,52 +3130,58 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
                     appNavigationState?.suppressHostNativeChrome(source, rootView, resolveSelectedFromViewState() ?: -1)
                 }
 
-                if (source != null && targetAdapter?.suppressSourceOnHostRebind == true) {
-                    targetAdapter?.suppressNativeBottomChromeOnRebind(source)
-                }
+                val suppressedEarly = source != null && targetAdapter?.suppressSourceOnHostRebind == true
+                if (suppressedEarly && source != null) targetAdapter?.suppressNativeBottomChromeOnRebind(source)
 
                 val prioritizeTapTransition = SystemClock.uptimeMillis() < barAnimationPriorityUntil
 
                 if (!prioritizeTapTransition && targetAdapter?.hasPerFrameScene == true) {
                     stabilizeLiftedHostPosition()
+                    glasmio?.takeUnless { isXhsTopGlass }?.let { bar ->
+                        val page = resolveSelectedFromViewState() ?: selectedIndex
+                        if (page in 0..4 && page != 2) {
+                            selectedIndex = page
+                            if (isFirstVisitPage(page)) firstVisitPageSwitch?.observe(page, slotCount)
+                        }
+                        val artwork = (appNavigationState as?
+                            io.github.offlineglass.hook.adapters.xhs.XhsNavigationState)
+                            ?.glasmioArtwork(navigationSource).orEmpty()
+                        bar.update(selectedIndex, artwork, config)
+                    }
                     appNavigationState?.onHostPreDraw(
                         this, navigationSource,
                         { (resolveSelectedFromViewState() ?: selectedIndex).coerceIn(0, (slotCount - 1).coerceAtLeast(0)) },
                         config.enabled, density,
-                        glassHostHeightPx(density, config, context.packageName),
+                        glassHostHeightPx(density, config, context.packageName, visualSlotCount()),
                         { adapterNavigationSurfaceColor() },
                     )
+                } else if (prioritizeTapTransition && targetAdapter?.updatesSceneDuringTapTransition == true) {
+                    appNavigationState?.onHostPreDrawDuringTapTransition(this)
                 }
 
                 appNavigationState?.suppressNativeChromeEarly(source)
 
-                appNavigationState?.refreshNavigationSource(this)
-                appNavigationState?.suppressNativeChrome(navigationSource ?: source)
-
-                appNavigationState?.adjustFloatingActions(this, navigationSource)
+                appNavigationState?.suppressNativeChrome(source)
 
                 // Resolve the selected Surface-backed homepage channel before
 
                 // positioning its independent bottom overlays.
 
-                if (!prioritizeTapTransition) appNavigationState?.onHostFrame(this)
-
-                suppressNativeMeituanTakeoutBottomBar(source)
-
-                adjustMeituanTakeoutScrollSafety()
-
-                appNavigationState?.refreshNavigationSource(this)
-                source?.let { targetAdapter?.suppressNativeBottomChrome(this, it) }
-
-                appNavigationState?.suppressNativeChrome(source)
-
-                appNavigationState?.adjustFloatingActions(this, navigationSource)
-
-                source?.let { targetAdapter?.suppressNativeBottomChrome(this, it) }
+                if (!prioritizeTapTransition || targetAdapter?.updatesSceneDuringTapTransition == true)
+                    dispatchHostFrame()
+                updateFeedNavigationCollapse()
 
 
 
-                appNativeChromeController?.update(this, source)
+                // Only repeat suppression if the scene handed off to a new row
+                // during this traversal. Place actions with the final geometry.
+                val boundSource = navigationSource
+                if (boundSource != null && (!suppressedEarly || boundSource !== source)) {
+                    targetAdapter?.suppressNativeBottomChrome(this, boundSource)
+                }
+                if (boundSource !== source) appNavigationState?.suppressNativeChrome(boundSource)
+                appNavigationState?.adjustFloatingActions(this, boundSource)
+                appNativeChromeController?.update(this, boundSource)
 
                 // JD rebuilds its NavigationGroup when switching pages; until
 
@@ -2086,7 +3191,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
                 // Re-bind by class name before suppressing, like Weibo does.
 
-                suppressNativeRedrawnBottomBar(source)
+                suppressNativeRedrawnBottomBar(boundSource)
 
                 val now = SystemClock.uptimeMillis()
 
@@ -2098,17 +3203,17 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
                 }
 
-                val sourceReady = source != null && source.isAttachedToWindow &&
+                val sourceReady = boundSource != null && boundSource.isAttachedToWindow &&
 
-                    source.width > 0 && source.height > 0 &&
+                    boundSource.width > 0 && boundSource.height > 0 &&
 
                     if (targetAdapter?.sourceParentVisibilityOnly == true) {
 
-                        (source.parent as? View)?.ancestorsAreVisible() != false
+                        (boundSource.parent as? View)?.ancestorsAreVisible() != false
 
                     } else {
 
-                        source.ancestorsAreVisible()
+                        boundSource.ancestorsAreVisible()
 
                     }
 
@@ -2134,7 +3239,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
                     now - adapterLastReadySourceAt <= (targetAdapter?.sourceSwapGraceMs ?: 0L)
 
-                val sourceBeingRebuilt = source != null && now < themeTransitionUntil
+                val sourceBeingRebuilt = boundSource != null && now < themeTransitionUntil
 
                 if (targetAdapter?.ownsNavigationTap == true) {
 
@@ -2156,12 +3261,22 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
                     val hostParent = parent as? ViewGroup
 
-                    if (hostParent != null &&
+                    if (targetAdapter?.managesHostSiblingOrder != true && hostParent != null &&
 
                         hostParent.getChildAt(hostParent.childCount - 1) !== this
 
                     ) bringToFront()
 
+                }
+
+                // Home content may be appended after the splash exits while the
+                // native tab view itself remains attached. Repair ordering once,
+                // never request a layout on every frame.
+                if (sourceReady && targetAdapter?.keepNavigationOverlayOnTop == true) {
+                    val hostParent = parent as? ViewGroup
+                    if (hostParent != null &&
+                        hostParent.getChildAt(hostParent.childCount - 1) !== this
+                    ) bringToFront()
                 }
 
                 // While Shorts' back-peek window is open the bar must reappear
@@ -2186,7 +3301,13 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
                 if (usesSceneVisibilityAnimation()) {
 
-                    updateAnimatedVisibility(shouldShow)
+                    val immediate = shouldShow && appNavigationState?.consumeImmediateNavigationEntrance(rootView) == true
+                    updateAnimatedVisibility(
+                        shouldShow,
+                        skipExitAnimation = !shouldShow && appNavigationState?.skipNavigationExitAnimation(rootView) == true,
+                        skipEntranceAnimation = immediate,
+                    )
+                    if (immediate) appNavigationState?.onImmediateNavigationEntrance(this)
 
                     syncOpticalVisibilityCompanions()
 
@@ -2237,7 +3358,8 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         }
 
-        registerConfigSyncBroadcast()
+        if (!externalNavigationConfig) registerConfigSyncBroadcast()
+        syncBottomEdge()
 
         // A theme switch gives the replacement Activity its measured size
 
@@ -2257,13 +3379,69 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         super.onWindowVisibilityChanged(visibility)
 
-        updateBloomTiltRegistration()
+        if (visibility == View.VISIBLE && isAttachedToWindow) {
+            deferredOpticalRefresh?.let { reason ->
+                deferredOpticalRefresh = null
+                refreshOpticalPipeline(reason)
+            }
+        }
 
+        updateBloomTiltRegistration()
+        io.github.offlineglass.rendering.PostureGlass.visibilityChanged(this)
+
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        if (!isVisible) channelDrag?.cancel()
+        super.onVisibilityAggregated(isVisible)
+        updateBloomTiltRegistration()
+        io.github.offlineglass.rendering.PostureGlass.visibilityChanged(this)
     }
 
 
 
+    private fun removeCompanionAfterDetach(view: View) {
+        val owner = view.parent as? ViewGroup ?: return
+        if (targetAdapter?.deferCompanionRemovalOnDetach == true) {
+            Handler(Looper.getMainLooper()).post {
+                if (view.parent === owner) owner.removeView(view)
+            }
+        } else owner.removeView(view)
+    }
+
+    private var bottomEdge: io.github.offlineglass.hook.glasmio.BottomEdgeBlur? = null
+
+    private fun syncBottomEdge() {
+        if (!ownsNavigationEdge || targetAdapter?.rendersBottomEdgeInPage == true) return
+        if (isAttachedToWindow && config.enabled && config.bottomGradientBlurEnabled &&
+            io.github.offlineglass.config.supportsBottomEdgeBlur(targetAdapter?.key)) {
+            if (bottomEdge == null) bottomEdge = io.github.offlineglass.hook.glasmio.BottomEdgeBlur(this)
+        } else {
+            bottomEdge?.dispose()
+            bottomEdge = null
+        }
+    }
+
     override fun onDetachedFromWindow() {
+        channelDrag?.cancel()
+        bottomEdge?.dispose()
+        bottomEdge = null
+        glasmio?.dispose()
+        glasmio = null
+        sharedGlass?.dispose()
+        sharedGlass = null
+        lastSharedVideo = null
+        sharedSceneUsesRetainedNode = false
+        sharedTabTouch = false
+        clearGlasmioTabRequest()
+        feedNavigationCollapse?.suspend()
+        feedNavigationCollapse = null
+        directSelectionSlide = false
+        opticalSettleGate.reset()
+        exactGeometryWork?.clear()
+        exactBloomWork?.clear()
+        restingTintAnimator?.cancel()
+        restingTintAnimator = null
 
         if (targetAdapter?.requestedFrameRateMax != null && Build.VERSION.SDK_INT >= 35) {
             setRequestedFrameRate(0f)
@@ -2288,6 +3466,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
         BloomTiltTracker.unregister(this)
 
         opticalRefreshGeneration++
+        deferredOpticalRefresh = null
 
         navigationRefreshGeneration++
 
@@ -2313,8 +3492,11 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         sourceVisibilityListener = null
 
-        if (configSyncBroadcastRegistered) unregisterConfigSyncBroadcast()
+        configSubscription?.unsubscribe(this)
+        configSubscription = null
 
+        firstVisitPageSwitch?.dispose()
+        coldTapMotionGate?.cancel()
         appNavigationState?.onHostDetached()
 
 
@@ -2343,25 +3525,11 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         originalChromeVisibility.forEach { (view, visibility) -> view.visibility = visibility }
 
-        listOf(
+        // An already posted release check must not wait for a cancelled spring.
+        ++releaseGeneration
+        mountedSprings?.cancel()
 
-            positionSpring,
-
-            velocitySpring,
-
-            pressSpring,
-
-            scaleXSpring,
-
-            scaleYSpring,
-
-            interactiveSpring,
-
-            panelOffsetSpring,
-
-        )
-
-            .forEach(SpringFloat::cancel)
+        indicatorVerticalSpring?.snapTo(0f)
 
         translationX = 0f
 
@@ -2369,19 +3537,15 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         scaleY = 1f
 
+        discardSoftwareSpare()
         backdrop?.recycle()
 
         backdrop = null
 
-        opticalSurfacePixelCopyInFlight = false
 
-        opticalSurfaceTextureView = null
 
-        opticalSurfaceLastTextureProbe = 0L
 
-        opticalSurfacePixelCopyScratch?.recycle()
 
-        opticalSurfacePixelCopyScratch = null
 
         opticalSurfaceBackdropPadding = 0f
 
@@ -2389,7 +3553,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
             disableOpticalSurfaceNativeBlur(blur)
 
-            (blur.parent as? ViewGroup)?.removeView(blur)
+            removeCompanionAfterDetach(blur)
 
         }
 
@@ -2403,7 +3567,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
             indicator.setRenderEffect(null)
 
-            (indicator.parent as? ViewGroup)?.removeView(indicator)
+            removeCompanionAfterDetach(indicator)
 
         }
 
@@ -2417,7 +3581,7 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
             surface.visibility = View.GONE
 
-            (surface.parent as? ViewGroup)?.removeView(surface)
+            removeCompanionAfterDetach(surface)
 
         }
 
@@ -2427,28 +3591,17 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         opticalSurfaceSurfacePipelineActive = false
 
-        opticalSurfaceRootCopyInFlight = false
-
-        opticalSurfaceRootCopyScratch?.recycle()
-
-        opticalSurfaceRootCopyScratch = null
 
 
-        compositorPixelCopyThread?.quitSafely()
 
-        compositorPixelCopyThread = null
 
-        compositorPixelCopyHandler = null
 
-        compositorSurfaceProbeScheduled = false
 
-        compositorSurfaceProbeRunning = false
 
-        compositorSurfaceVsyncTick = 0
 
-        compositorSurfaceStaticStreak = 0
 
-        lastSurfaceRenderDark = null
+
+
 
         navigationSnapshot?.recycle()
 
@@ -2471,37 +3624,68 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
         fmLastCaptureSignature = Long.MIN_VALUE
 
 
-        outerRenderNode.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.SHARED_OPTICAL_BLUR)?.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.SHARED_OPTICAL_BLUR)?.discardDisplayList()
+        sharedOpticalBlurPrepared = false
+        mountedOptics?.get(OpticalLayer.OUTER_RENDER)?.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.ACTION_GLASS)?.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.ACTION_GLASS)?.discardDisplayList()
+        actionGlassShader = null
+        actionGlassEffect = null
+        actionGlassKey = null
+        mountedOptics?.get(OpticalLayer.MAIN_GLASS)?.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.MAIN_GLASS)?.discardDisplayList()
+        mainGlassShader = null
+        mainGlassEffect = null
+        mainGlassKey = null
 
-        tabsBackdropNode.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.TABS_BACKDROP)?.setRenderEffect(null)
 
-        indicatorCombinedNode.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.INDICATOR_COMBINED)?.setRenderEffect(null)
 
-        indicatorRenderNode.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.INDICATOR_RENDER)?.setRenderEffect(null)
 
-        indicatorShadowNode.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.INDICATOR_SHADOW)?.setRenderEffect(null)
 
-        indicatorCausticsNode.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.INDICATOR_CAUSTICS)?.setRenderEffect(null)
 
         liveBackdropNode.setRenderEffect(null)
 
-        navigationContentNode.setRenderEffect(null)
+        recordedNavigation?.setRenderEffect(null)
 
-        outerRenderNode.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.OUTER_RENDER)?.discardDisplayList()
 
-        tabsBackdropNode.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.TABS_BACKDROP)?.discardDisplayList()
 
-        indicatorCombinedNode.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.INDICATOR_COMBINED)?.discardDisplayList()
+        indicatorReturnLayers?.release()
+        indicatorReturnLayers = null
+        mountedOptics?.get(OpticalLayer.SAMPLED_SPECULAR_SOURCE)?.discardDisplayList()
+        mountedClassicInputs?.sampledFinishInputs?.clear()
+        mountedOptics?.get(OpticalLayer.SAMPLED_SPECULAR_LENS)?.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.SAMPLED_SPECULAR_LENS)?.discardDisplayList()
+        clearIndicatorEffectCache()
+        mountedClassicInputs?.indicatorInputRecording?.clear()
+        mountedClassicInputs?.specularInputRecording?.clear()
+        mountedClassicInputs?.localMainInputRecording?.clear()
+        mountedClassicInputs?.collapseBlurInputRecording?.clear()
+        collapseBlurEffect = null
+        mountedClassicInputs?.collapseHiddenInputRecording?.clear()
+        collapseHiddenEffect = null
+        mountedClassicInputs?.settledCollapseSceneInputs?.clear()
+        settledCollapseTabsEffect = null
+        settledCollapseBlurEffect = null
+        mountedClassicInputs?.localActionInputRecording?.clear()
 
-        indicatorRenderNode.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.INDICATOR_RENDER)?.discardDisplayList()
 
-        indicatorShadowNode.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.INDICATOR_SHADOW)?.discardDisplayList()
 
-        indicatorCausticsNode.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.INDICATOR_CAUSTICS)?.discardDisplayList()
 
         liveBackdropNode.discardDisplayList()
 
-        navigationContentNode.discardDisplayList()
+        recordedNavigation?.discardDisplayList()
 
         liveBackdropActive = false
 
@@ -2532,29 +3716,20 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
 
         super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) glasmio?.refreshTheme()
+        if (!hasWindowFocus) channelDrag?.cancel()
+        if (!hasWindowFocus) feedNavigationCollapse?.suspend()
+        if (!hasWindowFocus) firstVisitPageSwitch?.cancel()
+        if (!hasWindowFocus) {
+            coldTapMotionGate?.cancel()
+            glasmio?.clearPendingPage()
+            clearGlasmioTabRequest()
+        }
+        updateBloomTiltRegistration()
+        io.github.offlineglass.rendering.PostureGlass.visibilityChanged(this)
         appNavigationState?.onHostWindowFocusChanged(hasWindowFocus)
 
-        if (hasWindowFocus) {
-
-            context.findActivity()?.let { activity ->
-
-                if (appNavigationState?.forceNavigationBarImmersed(this) == false) {
-
-                    GlassInstaller.setNavigationBarImmersion(activity, false)
-
-                } else if (targetAdapter?.navigationImmersionOverride != null) {
-
-                    GlassInstaller.updateAdapterNavigationBarForPage(activity)
-
-                } else {
-
-                    GlassInstaller.ensureNavigationBarImmersion(activity)
-
-                }
-
-            }
-
-        }
+        if (hasWindowFocus) applyPageImmersion(rebind = true)
 
         if (!hasWindowFocus && targetAdapter?.hasPerFrameScene == true) {
 
@@ -2572,7 +3747,8 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
         }
 
-        if (targetAdapter?.liveBackdropFramePump != true) return
+        if (targetAdapter?.liveBackdropFramePump != true && targetAdapter?.continuousFramePump != true &&
+            appNavigationState?.needsContinuousHomeFrames(selectedIndex) != true) return
 
         if (hasWindowFocus) {
 
@@ -2611,7 +3787,21 @@ internal val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(
 
      */
 
-internal fun updateAnimatedVisibility(shouldShow: Boolean) {
+internal fun updateAnimatedVisibility(shouldShow: Boolean, skipExitAnimation: Boolean = false,
+                                     skipEntranceAnimation: Boolean = false) {
+
+        if (shouldShow && barVisibilityInitialized && !barVisibilityTarget && sharedNavigation) {
+            sharedGlass?.let { panel ->
+                // Immediate sheet exits can bypass the final fold and capture frames.
+                if (feedCollapseProgress > 0f && feedCollapseProgress < 1f &&
+                    feedNavigationCollapse?.retainsPageShape != true) {
+                    feedNavigationCollapse?.deactivate()
+                }
+                clearLiveBackdropForAdapter()
+                updateSharedGlass(panel)
+                panel.restoreNavigation()
+            }
+        }
 
         if (!barVisibilityInitialized) {
 
@@ -2629,11 +3819,11 @@ internal fun updateAnimatedVisibility(shouldShow: Boolean) {
 
             alpha = if (shouldShow) 1f else 0f
 
-            scaleX = if (shouldShow) 1f else OPTICAL_BAR_HIDDEN_SCALE_X
+            scaleX = if (shouldShow || APP_BAR_EXIT_ANIMATION_SCHEME == "A") 1f else OPTICAL_BAR_HIDDEN_SCALE_X
 
-            scaleY = if (shouldShow) 1f else OPTICAL_BAR_HIDDEN_SCALE_Y
+            scaleY = if (shouldShow || APP_BAR_EXIT_ANIMATION_SCHEME == "A") 1f else OPTICAL_BAR_HIDDEN_SCALE_Y
 
-            translationY = if (shouldShow) 0f else visibilityHiddenTranslationY()
+            translationY = if (shouldShow) 0f else activeBarHiddenTranslationY()
 
             visibility = if (shouldShow) View.VISIBLE else View.GONE
 
@@ -2641,6 +3831,37 @@ internal fun updateAnimatedVisibility(shouldShow: Boolean) {
 
         }
 
+        if (!shouldShow && skipExitAnimation &&
+            (barVisibilityTarget || barVisibilityAnimating || visibility == View.VISIBLE)
+        ) {
+            barVisibilityTarget = false
+            val generation = ++barVisibilityGeneration
+            releaseAncestorClipping()
+            barVisibilityAnimator?.cancel()
+            barVisibilityAnimator = null
+            animate().cancel()
+            alpha = 0f
+            setNativeBarTouchable(navigationSource, false)
+            finishBarExit(generation)
+            return
+        }
+        if (shouldShow && skipEntranceAnimation) {
+            barVisibilityTarget = true
+            ++barVisibilityGeneration
+            barVisibilityAnimator?.cancel()
+            barVisibilityAnimator = null
+            animate().cancel()
+            barVisibilityAnimating = false
+            alpha = 1f
+            scaleX = 1f
+            scaleY = 1f
+            translationY = 0f
+            visibility = View.VISIBLE
+            setNativeBarTouchable(navigationSource, true)
+            syncOpticalVisibilityCompanions()
+            invalidate()
+            return
+        }
         if (barVisibilityTarget == shouldShow) return
 
 
@@ -2677,6 +3898,28 @@ internal fun updateAnimatedVisibility(shouldShow: Boolean) {
 
             translationZ = 0f
 
+        }
+
+        if (targetAdapter?.simpleSceneVisibilityAnimation == true) {
+            scaleX = 1f
+            scaleY = 1f
+            if (shouldShow) visibility = View.VISIBLE
+            setNativeBarTouchable(navigationSource, shouldShow)
+            animate().alpha(if (shouldShow) 1f else 0f)
+                .translationY(if (shouldShow) 0f else activeBarHiddenTranslationY())
+                .setDuration(240L)
+                .setInterpolator(android.view.animation.PathInterpolator(.2f, 0f, 0f, 1f))
+                .setUpdateListener { syncOpticalVisibilityCompanions(); invalidate() }
+                .withEndAction {
+                    if (generation == barVisibilityGeneration) {
+                        animate().setUpdateListener(null)
+                        if (shouldShow) {
+                            barVisibilityAnimating = false
+                            syncOpticalVisibilityCompanions()
+                        } else finishBarExit(generation)
+                    }
+                }.start()
+            return
         }
 
         // SurfaceView buffers do not participate reliably in View-property
@@ -2717,11 +3960,11 @@ internal fun updateAnimatedVisibility(shouldShow: Boolean) {
 
             if (alpha <= 0.001f) {
 
-                scaleX = OPTICAL_BAR_HIDDEN_SCALE_X
+                scaleX = if (APP_BAR_EXIT_ANIMATION_SCHEME == "A") 1f else OPTICAL_BAR_HIDDEN_SCALE_X
 
-                scaleY = OPTICAL_BAR_HIDDEN_SCALE_Y
+                scaleY = if (APP_BAR_EXIT_ANIMATION_SCHEME == "A") 1f else OPTICAL_BAR_HIDDEN_SCALE_Y
 
-                translationY = visibilityHiddenTranslationY()
+                translationY = activeBarHiddenTranslationY()
 
             }
 
@@ -2807,48 +4050,36 @@ internal fun updateAnimatedVisibility(shouldShow: Boolean) {
 
             setNativeBarTouchable(navigationSource, false)
 
-            animateVisibilityFrameDriven(
-
-                targetAlpha = 0f,
-
-                targetScaleX = OPTICAL_BAR_HIDDEN_SCALE_X,
-
-                targetScaleY = OPTICAL_BAR_HIDDEN_SCALE_Y,
-
-                targetTranslationY = visibilityHiddenTranslationY(),
-
-                duration = OPTICAL_BAR_VISIBILITY_DURATION_MS,
-
-                interpolator = OPTICAL_BAR_HIDE_INTERPOLATOR,
-
-                generation = generation,
-
-            ) {
-
-                if (generation == barVisibilityGeneration && !barVisibilityTarget) {
-
-                    barVisibilityAnimating = false
-
-                    visibility = View.INVISIBLE
-
-                    // Invalidate the backdrop so the next show animates
-
-                    // from a fresh live scene instead of the frozen frame
-
-                    // captured at the end of the hide animation.
-
-                    liveBackdropSignature = Long.MIN_VALUE
-
-                    pendingBackdropSignature = Long.MIN_VALUE
-
-                    pendingBackdropStableFrames = 0
-
-                    restoreQqSteadyStateZ()
-
-                    syncOpticalVisibilityCompanions()
-
+            // Scheme A ports the module's AnimatedVisibility exit: fade while
+            // translating the complete bar height downward, without the
+            // previous horizontal/vertical collapse. Scheme B below preserves
+            // the former adapter animation intact for an easy rollback.
+            if (APP_BAR_EXIT_ANIMATION_SCHEME == "A") {
+                animateVisibilityFrameDriven(
+                    targetAlpha = 0f,
+                    targetScaleX = 1f,
+                    targetScaleY = 1f,
+                    targetTranslationY = activeBarHiddenTranslationY(),
+                    duration = OPTICAL_BAR_SCHEME_A_EXIT_MS,
+                    interpolator = OPTICAL_BAR_SCHEME_A_EXIT_INTERPOLATOR,
+                    generation = generation,
+                ) {
+                    finishBarExit(generation)
                 }
-
+            } else {
+                // Scheme B — archived original exit (scale + adapter-specific
+                // translation and timing). Select B above to restore it.
+                animateVisibilityFrameDriven(
+                    targetAlpha = 0f,
+                    targetScaleX = OPTICAL_BAR_HIDDEN_SCALE_X,
+                    targetScaleY = OPTICAL_BAR_HIDDEN_SCALE_Y,
+                    targetTranslationY = visibilityHiddenTranslationY(),
+                    duration = OPTICAL_BAR_VISIBILITY_DURATION_MS,
+                    interpolator = OPTICAL_BAR_HIDE_INTERPOLATOR,
+                    generation = generation,
+                ) {
+                    finishBarExit(generation)
+                }
             }
 
         }
@@ -2856,6 +4087,19 @@ internal fun updateAnimatedVisibility(shouldShow: Boolean) {
     }
 
 
+
+    private fun finishBarExit(generation: Int) {
+        if (generation != barVisibilityGeneration || barVisibilityTarget) return
+        barVisibilityAnimating = false
+        visibility = View.INVISIBLE
+        // Capture the next show from the live scene, not the frozen exit frame.
+        liveBackdropSignature = Long.MIN_VALUE
+        pendingBackdropSignature = Long.MIN_VALUE
+        pendingBackdropStableFrames = 0
+
+        restoreQqSteadyStateZ()
+        syncOpticalVisibilityCompanions()
+    }
 
     /**
 
@@ -2986,6 +4230,10 @@ internal fun updateAnimatedVisibility(shouldShow: Boolean) {
 
         targetAdapter?.hiddenBarTranslationPx(height, density) ?: opticalHiddenTranslationY()
 
+    private fun activeBarHiddenTranslationY(): Float =
+        targetAdapter?.sceneExitTranslationPx(height,density) ?:
+        if (APP_BAR_EXIT_ANIMATION_SCHEME == "A") height.toFloat() else visibilityHiddenTranslationY()
+
 
 
     private fun restoreQqSteadyStateZ() {
@@ -3004,6 +4252,7 @@ internal fun syncOpticalVisibilityCompanions() {
         if (appNavigationState?.syncVisibilityCompanion(this, selectedIndex) == true) return
 
         if (targetAdapter?.usesOpticalSurfacePipeline != true &&
+            targetAdapter?.usesDirectOpticalBackdropMode != true &&
             targetAdapter?.retainsOpticalSurfaceWhenBarHidden != true &&
 
             context.packageName != MEITUAN_TAKEOUT_PACKAGE
@@ -3079,6 +4328,7 @@ internal fun syncOpticalVisibilityCompanions() {
             // by a native process crash.
 
             val wantsOpticalSurface = wantsRootSurfaceOpticalPipeline() &&
+                appNavigationState?.allowsOpticalSurfacePipeline() != false &&
 
                 (visibleDuringTransition || targetAdapter?.retainsOpticalSurfaceWhenBarHidden == true)
 
@@ -3162,7 +4412,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         outerRect.set(0f, 0f, w.toFloat(), h.toFloat())
 
-        clipPath.setBottomBarSquircle(outerRect, outerCornerRadiusPx(), config.cornerSmoothing)
+        rebuildBarPath()
 
         invalidateOutline()
 
@@ -3191,8 +4441,9 @@ internal fun syncOpticalVisibilityCompanions() {
     override fun onConfigurationChanged(newConfig: Configuration) {
 
         super.onConfigurationChanged(newConfig)
+        glasmio?.refreshTheme()
 
-        context.findActivity()?.let(GlassInstaller::ensureNavigationBarImmersion)
+        applyPageImmersion(rebind = true)
 
         // Keep geometry, gesture state and springs alive while the theme-owned
 
@@ -3214,7 +4465,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         logGeometryIfChanged("config-now", force = true)
 
-        listOf(16L, 80L, 180L, 360L, 720L).forEach { delay ->
+        if (context.packageName == QQ_PACKAGE) listOf(16L, 80L, 180L, 360L, 720L).forEach { delay ->
 
             postDelayed({ logGeometryIfChanged("config+$delay", force = true) }, delay)
 
@@ -3229,32 +4480,21 @@ internal fun syncOpticalVisibilityCompanions() {
     private fun scheduleOpticalPipelineRefresh(delays: LongArray, reason: String) {
 
         val generation = ++opticalRefreshGeneration
+        deferredOpticalRefresh = null
 
         for (delay in delays) {
 
             postDelayed({
 
                 if (!isAttachedToWindow || generation != opticalRefreshGeneration) return@postDelayed
-
-
-
-                // Do not clear liveBackdropActive or discard its display list.
-
-                // Marking only the signature stale lets prepareLiveBackdropScene
-
-                // swap in the new QQ scene atomically after BACKDROP_STABLE_FRAMES.
-
-                liveBackdropSignature = Long.MIN_VALUE
-
-                pendingBackdropSignature = Long.MIN_VALUE
-
-                pendingBackdropStableFrames = 0
-
-                configureGlassEffects()
-
-                invalidate()
-
-                logGeometryIfChanged("$reason+$delay", force = true)
+                // Loss of focus alone is not sufficient: a closing or split-screen
+                // window still needs all of its live effects during the transition.
+                if (windowVisibility != View.VISIBLE) {
+                    deferredOpticalRefresh = reason
+                    return@postDelayed
+                }
+                refreshOpticalPipeline(reason)
+                if (context.packageName == QQ_PACKAGE) logGeometryIfChanged("$reason+$delay", force = true)
 
             }, delay)
 
@@ -3263,6 +4503,19 @@ internal fun syncOpticalVisibilityCompanions() {
     }
 
 
+
+    private fun refreshOpticalPipeline(reason: String) {
+        // Retain the display list until prepareLiveBackdropScene can atomically
+        // swap a stable scene. Validate retained Glasmio inputs before discarding.
+        recheckAttachedScene = reason == "attached" && sharedGlass != null &&
+            sharedSceneUsesRetainedNode && liveBackdropActive && liveBackdropNode.hasDisplayList() &&
+            !hasSplitVideoScene && lastSharedVideo == null && !isLayoutRequested
+        if (!recheckAttachedScene) liveBackdropSignature = Long.MIN_VALUE
+        pendingBackdropSignature = Long.MIN_VALUE
+        pendingBackdropStableFrames = 0
+        configureGlassEffects()
+        invalidate()
+    }
 
     internal fun scheduleNavigationSnapshotRefresh(delays: LongArray) {
 
@@ -3353,6 +4606,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
     override fun onDraw(canvas: Canvas) {
+        if (useGlasmio) return
 
         // The backdrop capture uses a software bitmap canvas. Never recursively
 
@@ -3361,19 +4615,32 @@ internal fun syncOpticalVisibilityCompanions() {
         if (capturing) return
 
         super.onDraw(canvas)
+        if (sharedGlass == null && !usesSharedGlasmio) updateTiltRefractionEffects()
 
-        if (opticalSurfaceSurfacePipelineActive) return
+        if (opticalSurfaceSurfacePipelineActive &&
+            appNavigationState?.holdDirectBackdropUntilOpticalFrame(
+                liveBackdropActive, liveBackdropNode.hasDisplayList(),
+            ) != true) return
 
-        sharedOpticalBlurPrepared = false
+        if (targetAdapter?.retainsLiveOpticalBlur != true || !liveBackdropActive)
+            sharedOpticalBlurPrepared = false
 
         val appWantsHostPanel = appNavigationState?.beforeHostDraw(
             this, navigationSource as? ViewGroup,
         ) ?: true
 
+        // A host attached inside pre-draw misses that traversal's listener
+        // snapshot. Supply its model before sceneReady can mount the renderer.
+        sharedGlass?.let { panel ->
+            if (!panel.hostModelReady && captureListener != null && canvas.isHardwareAccelerated)
+                updateSharedGlass(panel)
+        }
+
         val perfT0 = System.nanoTime()
 
         if (canvas.isHardwareAccelerated && !config.solidBarEnabled &&
-            SystemClock.uptimeMillis() >= barAnimationPriorityUntil &&
+            (SystemClock.uptimeMillis() >= barAnimationPriorityUntil ||
+                targetAdapter?.keepsBackdropDuringTapTransition == true) &&
             !compositorBlurBehind && appNavigationState?.maintainsCompositorSamplingWithoutSurface() != true &&
 
             // Pre-draw already prepared the live scene for this traversal. Its
@@ -3405,6 +4672,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         // drawable in the adapter-owned mini-player maintenance path.
 
+        sharedPanelVisible = appWantsHostPanel
         if (!appWantsHostPanel) {
 
             glassPerfRecord(perfT1 - perfT0, 0L)
@@ -3413,7 +4681,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
-        drawGlassPanel(canvas, isDarkGlass())
+        if (sharedGlass == null && !usesSharedGlasmio && !useGlasmio) drawGlassPanel(canvas, isDarkGlass())
 
         val perfT2 = System.nanoTime()
 
@@ -3433,53 +4701,29 @@ internal fun syncOpticalVisibilityCompanions() {
 
         // falling back to expensive whole-page software captures.
 
-        if (targetAdapter?.liveBackdropFramePump == true &&
-
-            liveBackdropActive && isShown && alpha > 0.001f
-
-        ) {
-
-            postInvalidateOnAnimation()
-
-        }
-
-        // Adapter-owned live scenes may require a continuous frame pump.
-
-        if (appNavigationState?.needsContinuousHomeFrames(selectedIndex) == true &&
-
-            liveBackdropActive && isShown && alpha > 0.001f
-
-        ) {
-
-            postInvalidateOnAnimation()
-
-        }
-
-        // Douyin feed video frames are compositor-backed and do not invalidate
-
-        // this overlay, so keep a display-rate pump while the live scene is up
-
-        // while the live scene is up.
-
-        if (targetAdapter?.continuousFramePump == true &&
-
-            liveBackdropActive && isShown && alpha > 0.001f
-
-        ) {
-
-            postInvalidateOnAnimation()
-
-        }
+        // A video host can request continuous frames through multiple
+        // capabilities. One invalidation per traversal is sufficient.
+        if (liveBackdropActive && windowVisibility == View.VISIBLE && alpha > 0.001f &&
+            hasWindowFocus() && isShown &&
+            (targetAdapter?.liveBackdropFramePump == true || targetAdapter?.continuousFramePump == true ||
+                appNavigationState?.needsContinuousHomeFrames(selectedIndex) == true)
+        ) postInvalidateOnAnimation()
 
     }
 
 
 
-    /** One geometry rule for every app: the bar radius follows its real height. */
+    /** The radius follows the panel size unless its adapter supplies a resting extent. */
 
-    private fun outerCornerRadiusPx(): Float =
-
-        min(width.toFloat(), height.toFloat()) * (config.cornerRadiusPercent / 100f)
+    private fun outerCornerRadiusPx(): Float {
+        val radiusFraction = config.cornerRadiusPercent / 100f
+        animatedPanelCornerExtent?.let { return it * radiusFraction }
+        val extent = min(width.toFloat(), height.toFloat())
+        val reference = appNavigationState?.panelCornerReferenceExtentPx()
+        val expanded = (reference?.coerceIn(0f, extent) ?: extent) * radiusFraction
+        if (compoundCollapseProgress == 0f) return expanded
+        return expanded + (compoundMainRect.height() / 2f - expanded) * compoundCollapseProgress
+    }
 
 
 
@@ -3502,7 +4746,72 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-    private fun drawGlassPanel(canvas: Canvas, dark: Boolean) {
+    private inline fun <T> traceOpticalWork(name: String, block: () -> T): T {
+        if (!io.github.offlineglass.BuildConfig.DEBUG || !android.os.Trace.isEnabled()) return block()
+        android.os.Trace.beginSection(name)
+        return try { block() } finally { android.os.Trace.endSection() }
+    }
+
+    private val navigationColors
+        get() = (appNavigationState as? io.github.offlineglass.hook.adapters.NavigationColorSource)?.navigationColors
+
+    private fun indicatorFill(dark: Boolean, accent: Int, alpha: Float): Int {
+        // Common resting tint is 10%. Keep its press/release envelope when
+        // a native palette instead uses the configured surface opacity.
+        return navigationColors?.indicatorFill(config.surfaceTintColor(dark), alpha / 0.10f)
+            ?: io.github.offlineglass.rendering.BottomBarIndicatorStyle.restingFill(
+                dark, config.selectedAccent, accent, alpha)
+    }
+
+    private fun drawRestingIndicatorFill(canvas: Canvas, path: Path, dark: Boolean) {
+        val blend = if (config.liquidGlassEnabled && !config.solidBarEnabled)
+            targetAdapter?.glassSurfaceFillBlendMode(dark) else null
+        val color = fillPaint.color
+        if (blend != null) {
+            fillPaint.color = (color and 0xff000000.toInt()) or (surfaceContainerColor(dark) and 0x00ffffff)
+            fillPaint.blendMode = blend
+        }
+        canvas.drawPath(path, fillPaint)
+        if (blend != null) {
+            fillPaint.blendMode = null
+            fillPaint.color = color
+        }
+    }
+
+    private fun drawGlassPanel(canvas: Canvas, dark: Boolean) =
+        traceOpticalWork("LiquidTab.PanelCPU") { drawGlassPanelContent(canvas, dark) }
+
+    private fun drawGlassPanelContent(canvas: Canvas, dark: Boolean) {
+        val panelScaleX = 1f + (outerPanelScale - 1f) *
+            (if (followsBottomBarMaterial) 0.65f else 1f)
+        val layout = adapterBarLayout()
+        if (layout == null) {
+            drawGlassPanelSurface(canvas, dark, outerPanelScale, width / 2f, scaleX = panelScaleX)
+            return
+        }
+        // Share retained backdrop/effects. Only the left panel receives the
+        // gesture transform; the right action is rendered in fixed host space.
+        val left = canvas.save()
+        canvas.translate(panelFollowOffset(layout.mainWidth), 0f)
+        if (compoundCollapseProgress > 0f || animatedPanelCornerExtent != null) clipPath.set(compoundMainPath)
+        else clipPath.setBottomBarSquircle(compoundMainRect, outerCornerRadiusPx(), config.cornerSmoothing)
+        drawGlassPanelSurface(canvas, dark, outerPanelScale, compoundMainRect.centerX(), compoundMainRect, panelScaleX)
+        canvas.restoreToCount(left)
+        if (layout.actionSize > 0f) {
+            val right = canvas.save()
+            clipPath.reset()
+            clipPath.addOval(compoundActionRect, Path.Direction.CW)
+            drawGlassPanelSurface(canvas, dark, 1f + 0.08f * (appNavigationState?.actionButtonPressProgress() ?: 0f), layout.actionLeft + layout.actionSize / 2f, compoundActionRect)
+            canvas.restoreToCount(right)
+        }
+        if (compoundCollapseProgress > 0f || animatedPanelCornerExtent != null) {
+            clipPath.set(compoundMainPath)
+            clipPath.addPath(compoundActionPath)
+        } else rebuildBarPath()
+    }
+
+    private fun drawGlassPanelSurface(canvas: Canvas, dark: Boolean, panelScale: Float, pivotX: Float,
+        panelBounds: RectF = outerRect, scaleX: Float = panelScale) {
 
         val appVideoBackdrop = appNavigationState?.videoBackdrop()
         if (appVideoBackdrop != null) {
@@ -3561,14 +4870,21 @@ internal fun syncOpticalVisibilityCompanions() {
 
         canvas.save()
 
-        canvas.scale(outerPanelScale, outerPanelScale, width / 2f, height / 2f)
+        val pivotY = if ((compoundCollapseProgress > 0f || animatedPanelCornerExtent != null) && panelBounds !== outerRect)
+            panelBounds.centerY() else height / 2f
+        canvas.scale(scaleX, panelScale, pivotX, pivotY)
 
-        drawPanelAmbientShadow(canvas, dark, appChromeFade)
+        if (appNavigationState?.drawsPanelAmbientShadow() != false) {
+            traceOpticalWork("LiquidTab.Panel.Shadow") { drawPanelAmbientShadow(canvas, dark, appChromeFade, panelBounds) }
+        }
         appNavigationState?.drawAdditionalAmbientShadow(canvas, dark, appChromeFade)
 
-        canvas.save()
-
-        canvas.clipPath(clipPath)
+        // Compose the glass before resolving coverage on custom contours.
+        // A path clip on the filtered RenderNode can leave a hard edge even
+        // when the tint and highlight are painted with anti-aliasing.
+        val inverseContour = panelContourInverse.takeIf { panelBounds === outerRect }
+        val materialSave = if (inverseContour == null) canvas.save() else canvas.saveLayer(panelBounds, null)
+        if (inverseContour == null) canvas.clipPath(clipPath)
 
         // Extra clipRect ensures the backdrop RenderNode (which extends
 
@@ -3578,7 +4894,8 @@ internal fun syncOpticalVisibilityCompanions() {
 
         // for RenderNodes carrying RenderEffects.
 
-        canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
+        if (animatedPanelCornerExtent != null && panelBounds === compoundMainRect) canvas.clipRect(panelBounds)
+        else canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
 
         // Always render the glass effect when a backdrop is available.
 
@@ -3586,7 +4903,15 @@ internal fun syncOpticalVisibilityCompanions() {
 
         // opticalSurfaceOuterGlassEffect and reduced alpha.
 
-        if (hasUsableBackdrop() && !config.solidBarEnabled) drawOuterGlass(canvas)
+        if (hasUsableBackdrop() && !config.solidBarEnabled) {
+            traceOpticalWork("LiquidTab.Panel.Backdrop") {
+                if (panelBounds === compoundActionRect && adapterBarLayout()?.localActionOptics == true)
+                    drawLocalActionGlass(canvas, panelBounds)
+                else if (panelBounds === compoundMainRect && adapterBarLayout()?.localMainOptics == true)
+                    drawLocalActionGlass(canvas, panelBounds, mainPanel = true)
+                else drawOuterGlass(canvas)
+            }
+        }
 
 
 
@@ -3606,7 +4931,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
             val configuredFillColor = surfaceContainerColor(dark)
 
-            val fillColor = if (config.solidBarEnabled) {
+            val baseFillColor = if (config.solidBarEnabled) {
 
                 Color.argb(
 
@@ -3626,6 +4951,22 @@ internal fun syncOpticalVisibilityCompanions() {
 
             }
 
+            val action = if (panelBounds === compoundActionRect) adapterBarLayout() else null
+            val actionColor = action?.actionFillColor
+            val styledFill = if (actionColor != null && action?.actionFillUsesOnlySurfaceOpacity == true) {
+                (actionColor and 0x00ffffff) or (Color.alpha(surfaceContainerColor(false)) shl 24)
+            } else adapterSurfaceOpacity(
+                actionColor?.let {
+                    androidx.core.graphics.ColorUtils.blendARGB(it, Color.WHITE,
+                        0.25f * (appNavigationState?.actionButtonPressProgress() ?: 0f))
+                } ?: targetAdapter?.glassSurfaceFillColor(dark, selectedIndex, baseFillColor) ?: baseFillColor)
+            // Custom colors/brand opacity may style a panel, but may not make
+            // a solid-mode material translucent. Visibility transitions still fade.
+            val fillColor = if (!config.solidBarEnabled || targetAdapter?.absoluteBarOpacity(config) != null) styledFill else {
+                val solidAlpha = if (appNavigationState?.appliesPageTintToSolidFill == true)
+                    (255f * pageTintFraction()).roundToInt() else 255
+                (styledFill and 0x00ffffff) or (solidAlpha shl 24)
+            }
             val effectiveFillAlpha = if (isExiting) {
 
                 val fadeProgress = ((0.7f - alpha) / 0.7f).coerceIn(0f, 1f)
@@ -3650,87 +4991,61 @@ internal fun syncOpticalVisibilityCompanions() {
 
             )
 
-            canvas.drawPath(clipPath, fillPaint)
+            val fillBlend = if (config.solidBarEnabled) null else targetAdapter?.glassSurfaceFillBlendMode(dark)
+            if (fillBlend != null) fillPaint.blendMode = fillBlend
+            if (inverseContour == null) canvas.drawPath(clipPath, fillPaint) else canvas.drawRect(panelBounds, fillPaint)
+            if (fillBlend != null) fillPaint.blendMode = null
 
-            if (!config.liquidGlassEnabled && config.outlineEnabled) {
+            if (config.outlineEnabled) {
 
-                val strokeWidth = 1f * density
+                val innerHighlight = targetAdapter?.featheredInnerPanelHighlight != false
+                val action = panelBounds === compoundActionRect
+                // Both compound panels supply a symmetric clip built by this host.
+                // Reuse their cached masks at either end of the geometry transition.
+                val movingEdge = if (innerHighlight && (action || panelBounds === compoundMainRect) &&
+                    compoundCollapseProgress > 0f && compoundCollapseProgress < 1f) {
+                    traceOpticalWork("LiquidTab.Panel.MovingEdge") {
+                        if (action) animatedActionBloomShader else animatedMainBloomShader
+                    }
+                } else null
+                traceOpticalWork("LiquidTab.Panel.Highlight") { drawBloomStroke(
 
-                val inset = strokeWidth * 0.5f
+                    canvas,
 
-                plainBlurOutlinePaint.strokeWidth = strokeWidth
+                    panelBounds,
 
-                plainBlurOutlinePaint.color = if (dark) {
+                    outerCornerRadiusPx(),
 
-                    Color.argb((0.32f * 255f).toInt(), 255, 255, 255)
+                    io.github.offlineglass.rendering.GlassEdgeHighlight.panelLightAlpha(
+                        dark, config.darkBarHighlightStrength, usesOpticalSurfaceHybridBackdrop()),
 
-                } else {
+                    0f,
 
-                    Color.argb((0.24f * 255f).toInt(), 0, 0, 0)
+                    outerBloomShader,
 
-                }
+                    featherInside = innerHighlight,
+                    featherEdgePath = if (innerHighlight) clipPath else null,
+                    animatedShader = movingEdge,
+                    circle = action,
+                    darkTint = targetAdapter?.darkPanelHighlightColor,
 
-                lightingRect.set(outerRect)
-
-                lightingRect.inset(inset, inset)
-
-                outlinePath.setBottomBarSquircle(
-
-                    lightingRect,
-
-                    outerCornerRadiusPx() - inset,
-
-                    config.cornerSmoothing,
-
-                )
-
-                canvas.drawPath(outlinePath, plainBlurOutlinePaint)
-
-            }
-
-            if (config.liquidGlassEnabled) {
-
-                drawInteractiveHighlight(canvas)
-
-                if (config.outlineEnabled) {
-
-                    drawBloomStroke(
-
-                        canvas,
-
-                        outerRect,
-
-                        outerCornerRadiusPx(),
-
-                        ((if (usesOpticalSurfaceHybridBackdrop()) {
-
-                            0.10f
-
-                        } else if (dark) {
-
-                            0.58f
-
-                        } else {
-
-                            0.75f
-
-                        }) * if (dark) config.darkBarHighlightStrength else 1f)
-
-                            .coerceAtMost(1f),
-
-                        -45f,
-
-                        outerBloomShader,
-
-                    )
-
+                ) }
+                if (innerHighlight && targetAdapter?.standardSearchOutline != true) {
+                    // The panel clip keeps only the inside half of the stroke.
+                    io.github.offlineglass.rendering.GlassEdgeHighlight.drawPanelHairline(
+                        canvas, clipPath, panelHairlinePaint, density, dark)
                 }
 
             }
 
         }
 
-        canvas.restore()
+        if (inverseContour != null) canvas.drawPath(inverseContour, contourErasePaint)
+        canvas.restoreToCount(materialSave)
+
+        if (appNavigationState?.drawsPanelAmbientShadow() != false) {
+            appNavigationState?.drawPanelEdgeGlow(canvas, clipPath, density)
+        }
 
         canvas.restore()
 
@@ -3752,21 +5067,77 @@ internal fun syncOpticalVisibilityCompanions() {
 
      */
 
-    private fun drawPanelAmbientShadow(canvas: Canvas, dark: Boolean, alphaScale: Float = 1f) {
+    internal fun drawAdapterAmbientShadow(canvas: Canvas) {
+        if (config.glassmioEnabled) return
+        val animated = compoundCollapseProgress > 0f || animatedPanelCornerExtent != null
+        drawPanelAmbientShadow(canvas, isDarkGlass(), shadowBounds = if (animated) compoundMainRect else outerRect)
+        appNavigationState?.drawPanelEdgeGlow(canvas, if (animated) compoundMainPath else clipPath, density)
+    }
 
-        if (outerRect.isEmpty || !canvas.isHardwareAccelerated) return
+    internal fun drawAdapterAmbientShadow(canvas: Canvas, bounds: RectF, outline: Path, opacity: Float) {
+        if (config.glassmioEnabled) return
+        drawPanelAmbientShadow(canvas, isDarkGlass(), opacity, bounds, outline)
+    }
 
+    private fun panelShadowOpacity(): Float =
+        (appNavigationState?.panelShadowOpacity() ?: 1f).let {
+            if (it.isFinite()) it.coerceIn(0f, 1f) else 1f
+        }
+
+    private fun drawPanelAmbientShadow(
+        canvas: Canvas, dark: Boolean, alphaScale: Float = 1f,
+        shadowBounds: RectF = outerRect, outline: Path? = null,
+    ) {
+
+        if (shadowBounds.isEmpty || !canvas.isHardwareAccelerated) return
+
+        // Detached surfaces have separate mutable paints/shaders. Updating the
+        // action's bounds must never overwrite the main panel's recorded mask.
+        val action = shadowBounds === compoundActionRect
+        val independentPath = adapterBarLayout()?.localMainOptics == true
+        val shadowPath = outline ?: if ((compoundCollapseProgress > 0f || animatedPanelCornerExtent != null) &&
+            shadowBounds === compoundMainRect) {
+            compoundMainPath
+        } else if (compoundCollapseProgress > 0f && action) {
+            compoundActionPath
+        } else if (independentPath) {
+            if (action) actionAmbientOutline.apply {
+                reset(); addOval(shadowBounds, Path.Direction.CW)
+            } else mainAmbientOutline.apply {
+                setBottomBarSquircle(shadowBounds, outerCornerRadiusPx(), config.cornerSmoothing)
+            }
+        } else clipPath
+        val panelShadowPaint = if (action) actionPanelShadowPaint else this.panelShadowPaint
+        val directionalShadowMaskPaint = if (action) actionDirectionalShadowMaskPaint
+            else this.directionalShadowMaskPaint
         panelShadowPaint.color = Color.TRANSPARENT
 
-        // WeChat renders a much tighter ambient ring; every other app keeps the
-
-        // standard radius.
+        // App geometry may select a shadow radius; halo policy is shared.
 
         val blurDp = targetAdapter?.panelShadowBlurDp ?: PANEL_SHADOW_BLUR_DP
+        val panelShadowAlpha = alphaScale.coerceIn(0f, 1f) *
+            (targetAdapter?.panelShadowAlphaScale ?: 1f).coerceIn(0f, 1f) * panelShadowOpacity()
+        // Use the exact posture last presented by the lens, avoiding shadow/optics lag.
+        val postureShadow = tiltRefractionEnabled && config.liquidGlassEnabled &&
+            !config.solidBarEnabled && lastTiltOpticsX.isFinite() && lastTiltOpticsY.isFinite()
+        if (postureShadow && !shadowReferenceX.isFinite()) {
+            shadowReferenceX = lastTiltOpticsX
+            shadowReferencePitch = kotlin.math.atan2(-lastTiltOpticsY, -lastTiltOpticsZ)
+        }
+        val shadowTiltX = if (postureShadow)
+            ((lastTiltOpticsX - shadowReferenceX) * 2.4f).coerceIn(-1f, 1f) else 0f
+        val pitchDelta = if (postureShadow)
+            kotlin.math.atan2(-lastTiltOpticsY, -lastTiltOpticsZ) - shadowReferencePitch else 0f
+        val shadowTiltY = (kotlin.math.atan2(kotlin.math.sin(pitchDelta),
+            kotlin.math.cos(pitchDelta)) * 3f).coerceIn(-1f, 1f)
+        val postureMagnitude = if (postureShadow)
+            sqrt(lastTiltOpticsX * lastTiltOpticsX + lastTiltOpticsY * lastTiltOpticsY).coerceIn(0f, 1f)
+            else 0f
+        val shadowStrength = if (postureShadow) targetAdapter?.tiltShadowStrength ?: 1f else 1f
 
         panelShadowPaint.setShadowLayer(
 
-            blurDp * density,
+            blurDp * density * (1f + 0.12f * postureMagnitude),
 
             0f,
 
@@ -3776,7 +5147,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 ((if (dark) PANEL_SHADOW_ALPHA else PANEL_LIGHT_SHADOW_ALPHA) *
 
-                    255f * alphaScale.coerceIn(0f, 1f)).toInt(),
+                    255f * panelShadowAlpha * shadowStrength).toInt().coerceIn(0, 255),
 
                 0,
 
@@ -3788,13 +5159,47 @@ internal fun syncOpticalVisibilityCompanions() {
 
         )
 
-        canvas.save()
+        val mask = if (postureShadow &&
+            (kotlin.math.abs(shadowTiltX) + kotlin.math.abs(shadowTiltY) > 0.004f))
+            (if (action) actionDirectionalShadowMask else directionalShadowMask) else null
+        val shadowPadding = blurDp * density * 3.5f
+        val antialiasContour = panelContourInverse != null && outline == null && shadowBounds === outerRect
+        val contourSave = if (antialiasContour) canvas.saveLayer(
+            shadowBounds.left - shadowPadding, shadowBounds.top - shadowPadding,
+            shadowBounds.right + shadowPadding, shadowBounds.bottom + shadowPadding, null,
+        ) else -1
+        val shadowSave = if (mask != null) canvas.saveLayer(
+            shadowBounds.left - shadowPadding, shadowBounds.top - shadowPadding,
+            shadowBounds.right + shadowPadding, shadowBounds.bottom + shadowPadding, null
+        ) else canvas.save()
 
-        canvas.clipOutPath(clipPath)
+        if (!antialiasContour) canvas.clipOutPath(shadowPath)
 
-        canvas.drawPath(clipPath, panelShadowPaint)
+        canvas.drawPath(shadowPath, panelShadowPaint)
+        if (mask != null) {
+            mask.setFloatUniform("bounds", shadowBounds.left, shadowBounds.top, shadowBounds.right, shadowBounds.bottom)
+            mask.setFloatUniform("tilt", shadowTiltX, shadowTiltY)
+            directionalShadowMaskPaint.shader = mask
+            canvas.drawRect(shadowBounds.left - shadowPadding, shadowBounds.top - shadowPadding,
+                shadowBounds.right + shadowPadding, shadowBounds.bottom + shadowPadding, directionalShadowMaskPaint)
+        }
 
-        canvas.restore()
+        canvas.restoreToCount(shadowSave)
+
+        if (dark) {
+            panelShadowPaint.setShadowLayer(
+                10f * density, 0f, 0f,
+                Color.argb((0.08f * 255f * panelShadowAlpha).toInt(), 255, 255, 255),
+            )
+            canvas.save()
+            if (!antialiasContour) canvas.clipOutPath(shadowPath)
+            canvas.drawPath(shadowPath, panelShadowPaint)
+            canvas.restore()
+        }
+        if (contourSave >= 0) {
+            canvas.drawPath(shadowPath, contourErasePaint)
+            canvas.restoreToCount(contourSave)
+        }
 
     }
 
@@ -3843,7 +5248,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         val frames = perfFrames
 
-        if (frames > 0) {
+        if (frames > 0 && android.util.Log.isLoggable("GlassPerf", android.util.Log.DEBUG)) {
 
             android.util.Log.i(
 
@@ -3861,7 +5266,8 @@ internal fun syncOpticalVisibilityCompanions() {
 
                     "sceneRec=$perfSceneReRecords eff=$perfEffectRebuilds nodeRec=$perfNodeRecords " +
 
-                    "surfR=$perfSurfaceRenders live=$liveBackdropActive",
+                    "surfR=$perfSurfaceRenders live=$liveBackdropActive" +
+                    (if (appNavigationState?.retainsIndicatorReturnLayers == true) " mixOnly=$perfRetainedMixOnly" else ""),
 
             )
 
@@ -3890,6 +5296,7 @@ internal fun syncOpticalVisibilityCompanions() {
         perfEffectRebuilds = 0
 
         perfNodeRecords = 0
+        perfRetainedMixOnly = 0
 
         perfSurfaceRenders = 0
 
@@ -3911,15 +5318,17 @@ internal fun syncOpticalVisibilityCompanions() {
         // Exclude the glass from software background capture without mutating
         // alpha: property changes invalidate the retained screen display list.
         if (capturing) return
+        if (targetAdapter?.standardSearchOutline == true && config.outlineEnabled) {
+            io.github.offlineglass.rendering.FlatGlassSurface.searchOutline(
+                canvas, width, height, panelHairlinePaint, density)
+        }
         super.draw(canvas)
     }
 
-    override fun dispatchDraw(canvas: Canvas) {
-
-        if (capturing) return
-
+    private fun syncNativeSelectionForDraw() {
         (if (nativeSelectionReliable) resolveSelectedFromViewState() else null)?.let { resolved ->
 
+            if (firstVisitPageSwitch?.waiting == true || coldTapMotionGate?.waiting == true) return@let
             if (appNavigationState?.acceptNativeNavigationSelection(
                     resolved, SystemClock.uptimeMillis(),
                 ) == false
@@ -3935,6 +5344,12 @@ internal fun syncOpticalVisibilityCompanions() {
 
             }
 
+            if (effectiveResolved == requestedGlasmioTab) clearGlasmioTabRequest()
+
+            if (isFirstVisitPage(effectiveResolved)) {
+                firstVisitPageSwitch?.observe(effectiveResolved, slotCount)
+            }
+
             if (!selectionInitialized) {
 
                 selectionInitialized = true
@@ -3943,7 +5358,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 dragTarget = visualPositionForNavigationIndex(effectiveResolved)
 
-                positionSpring.snapTo(dragTarget)
+                snapIndicatorPosition()
 
             } else if (effectiveResolved != selectedIndex) {
 
@@ -3960,6 +5375,26 @@ internal fun syncOpticalVisibilityCompanions() {
             }
 
         }
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        if (isGlasmioNavigation || (xhsTopAction != null && useGlasmio)) {
+            if (!capturing && canvas.isHardwareAccelerated) glasmio?.drawMaterial(canvas)
+            return
+        }
+
+        if (capturing) return
+
+        if (sharedGlass != null && sharedInitialSelectionRead) {
+            sharedInitialSelectionRead = false
+        } else {
+            syncNativeSelectionForDraw()
+        }
+
+        if (!isBarVisualStateAnimating() && navigationSource?.isAttachedToWindow == true &&
+            isFirstVisitPage(selectedIndex)) {
+            firstVisitPageSwitch?.seed(selectedIndex, slotCount)
+        }
 
         if (opticalSurfaceSurfacePipelineActive) {
 
@@ -3975,14 +5410,15 @@ internal fun syncOpticalVisibilityCompanions() {
 
             } else {
 
-            // JD queues animation state to the same worker as PixelCopy.
+            // Queue animation state on the adapter's optical worker.
 
             // Surface buffer waits must not block the application's UI thread.
 
             val animating = isBarVisualStateAnimating()
+            val terminalFrame = opticalSettleGate.shouldRender(animating, false) && !animating
             when (appNavigationState?.shouldQueueOpticalRenderFromUi(animating)) {
                 true -> queueOpticalSurfaceRender()
-                false -> Unit
+                false -> if (terminalFrame) queueOpticalSurfaceRender()
                 null -> renderOpticalSurfaceSurface()
             }
 
@@ -3996,6 +5432,37 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
+        if (xhsChannelGlass && useGlasmio) {
+            glasmio?.let {
+                it.channelLens(channelLens())
+                it.drawMaterial(canvas)
+            }
+            return
+        }
+        sharedGlass?.let { panel ->
+            if (!sharedPanelVisible || capturing || !canvas.isHardwareAccelerated) {
+                super.dispatchDraw(canvas)
+                return
+            }
+            if (captureListener == null) updateSharedGlass(panel)
+            val drawArtwork = appNavigationState?.drawsNavigationContent() != false
+            if (sharedNavigation && drawArtwork) {
+                val key = appNavigationState?.glasmioArtworkKey()
+                    ?: true.takeIf { targetAdapter?.staticGlasmioArtwork == true }
+                panel.record(key, appNavigationState?.actionButtonPressProgress() ?: 0f, ::recordGlasmioTabs)
+                panel.setInkOpacity(appNavigationState?.glasmioArtworkOpacity() ?: 1f,
+                    targetAdapter?.usesNavigationOpticalMix == true)
+            }
+            val chrome = if (sharedNavigation && drawArtwork)
+                appNavigationState?.hostChromeAlpha(this, selectedIndex) ?: 1f else 1f
+            panel.drawMaterial(canvas, chrome)
+            super.dispatchDraw(canvas)
+            if (drawArtwork) {
+                if (sharedNavigation) appNavigationState?.drawGlasmioFoldArtwork(canvas)
+                else drawNavigationSource(canvas)
+            }
+            return
+        }
         val dispatchPerfT0 = System.nanoTime()
 
         super.dispatchDraw(canvas)
@@ -4149,6 +5616,12 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+            (isGlasmioNavigation || (sharedGlass != null && sharedNavigation))) {
+            parent?.requestDisallowInterceptTouchEvent(true)
+        }
+        if (isGlasmioNavigation) return glasmio?.view?.dispatchTouchEvent(event) ?: false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) glasmioFirstContent = null
 
         if (context.packageName == MI_THEME_PACKAGE ||
 
@@ -4184,13 +5657,48 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
+        if (sharedTabTouch && event.actionMasked != MotionEvent.ACTION_DOWN) {
+            val finished = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL
+            if (finished) sharedTabTouch = false
+            appNavigationState?.onBarGesture(if (finished) 2 else 1, this)
+            sharedGlass?.gesture(event)
+            return true
+        }
         if (slotCount <= 0 || width <= 0) return super.dispatchTouchEvent(event)
 
-        if (appNavigationState?.allowsHostTouch() == false) return false
+        if (appNavigationState?.allowsHostTouch() == false) {
+            channelDrag?.cancel()
+            return false
+        }
+        if (channelDrag != null && sliderEnabled && slotCount > 1 &&
+            (usesSharedGlasmio || (xhsChannelGlass && useGlasmio))) {
+            return channelDrag.dispatch(event, slotCount, channelLayout(), 4f * density,
+                nonSelectableIndices, channelSelection()) { index -> performNavigationSelection(index) }
+        }
+        if (feedNavigationCollapse?.intercept(event) == true) return true
+        appNavigationState?.interceptNavigationTouch(this, event)?.let { return it }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             appNavigationState?.onHostTouchDown(this, selectedIndex)
         }
 
+        val compound = adapterBarLayout()
+        if (compound != null) {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                compoundActionTouch = compound.containsAction(height.toFloat(), event.x, event.y)
+                if (!compoundActionTouch && (event.x < compound.mainLeft || event.x > compound.mainRight ||
+                    (compound.mainHeight != null && !io.github.offlineglass.hook.navigation.EdgeNavigationCollapse
+                        .containsMain(compound, height, event.x, event.y)))) return false
+            }
+            if (compoundActionTouch) {
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    compoundActionTouch = false
+                    if (compound.containsAction(height.toFloat(), event.x, event.y)) {
+                        performNavigationSelection(compound.actionIndex)
+                    }
+                } else if (event.actionMasked == MotionEvent.ACTION_CANCEL) compoundActionTouch = false
+                return true
+            }
+        }
         val slotWidth = tabWidthPx()
 
         val visualSlots = visualSlotCount()
@@ -4203,6 +5711,12 @@ internal fun syncOpticalVisibilityCompanions() {
 
                     return true
 
+                }
+
+                if (sharedPanelVisible && sharedGlass?.gesture(event) == true) {
+                    sharedTabTouch = true
+                    appNavigationState?.onBarGesture(0, this)
+                    return true
                 }
 
                 appNavigationState?.onBarGesture(0, this)
@@ -4225,7 +5739,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 }
 
-                indicatorGestureActive = sliderEnabled && selectionRect.contains(event.x, event.y)
+                indicatorGestureActive = sliderEnabled && !glasmioOwnsSelection && selectionRect.contains(event.x, event.y)
                 touching = indicatorGestureActive
 
                 lastTouchX = event.x
@@ -4241,6 +5755,9 @@ internal fun syncOpticalVisibilityCompanions() {
                 dragTarget = indicatorPosition
 
                 pendingTapMoved = false
+                insetIndicatorDragSequence = false
+                indicatorVerticalSpring?.resumeOscillation()
+                sampleIndicatorDrag(event, reset = true)
 
                 pendingTapIndex = if (indicatorGestureActive) {
 
@@ -4250,7 +5767,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                     navigationIndexForVisualIndex(
 
-                        ((event.x - 4f * density) / slotWidth).toInt()
+                        ((uniformSlotTouchX(event.x) - 4f * density) / slotWidth).toInt()
 
                             .coerceIn(0, visualSlots - 1),
 
@@ -4296,20 +5813,29 @@ internal fun syncOpticalVisibilityCompanions() {
                 } else {
 
                     touchX = event.x
+                    if (supportsInsetTapOutline() && abs(event.x - gestureStartX) > touchSlop) {
+                        insetIndicatorDragSequence = true
+                    }
+
 
                     touchY = event.y
+                    sampleIndicatorDrag(event)
+                    updateIndicatorVerticalDrag(event.y)
 
                     val delta = event.x - lastTouchX
 
-                    if (event.x in 0f..width.toFloat() && lastTouchX in 0f..width.toFloat()) {
+                    if ((!supportsInsetTapOutline() || insetIndicatorDragSequence) &&
+                        event.x in 0f..width.toFloat() && lastTouchX in 0f..width.toFloat()) {
 
-                        dragTarget = (dragTarget + delta / slotWidth)
+                        val slotDelta = uniformSlotTouchX(event.x) - uniformSlotTouchX(lastTouchX)
+                        dragTarget = (dragTarget + slotDelta / slotWidth)
 
                             .coerceIn(0f, (visualSlots - 1).toFloat())
 
                         positionSpring.animateTo(dragTarget)
 
-                        panelOffsetSpring.snapTo(panelDragOffset + delta)
+                        if (indicatorInteractionPolicy.expandsOnInteraction)
+                            panelOffsetSpring.snapTo(panelDragOffset + delta)
 
                     }
 
@@ -4332,6 +5858,9 @@ internal fun syncOpticalVisibilityCompanions() {
                 }
 
                 appNavigationState?.onBarGesture(2, this)
+                indicatorVerticalSpring?.let {
+                    if (abs(indicatorVerticalOffset) > 0.001f || it.isRunning) it.returnTo(0f)
+                }
 
                 if (indicatorGestureActive) {
 
@@ -4369,9 +5898,10 @@ internal fun syncOpticalVisibilityCompanions() {
 
                     positionSpring.animateTo(dragTarget)
 
-                    velocitySpring.animateTo(0f)
-
-                    panelOffsetSpring.animateTo(0f)
+                    if (indicatorInteractionPolicy.expandsOnInteraction) {
+                        velocitySpring.animateTo(0f)
+                        panelOffsetSpring.animateTo(0f)
+                    }
 
                     if (event.actionMasked == MotionEvent.ACTION_UP) {
 
@@ -4385,7 +5915,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                     val upIndex = navigationIndexForVisualIndex(
 
-                        ((event.x - 4f * density) / slotWidth).toInt()
+                        ((uniformSlotTouchX(event.x) - 4f * density) / slotWidth).toInt()
 
                             .coerceIn(0, visualSlots - 1),
 
@@ -4409,11 +5939,12 @@ internal fun syncOpticalVisibilityCompanions() {
 
                         // performs the page change, while this host owns the gesture.
 
+                        if (coldTapMotionGate != null) firstVisitPageSwitch?.seed(selectedIndex, slotCount)
                         selectedIndex = tapped
 
-                        if (sliderEnabled) animateToIndex(tapped, includePress = true)
+                        if (sliderEnabled) animateToIndex(tapped, includePress = true, directSelection = true)
 
-                        performNavigationSelection(tapped)
+                        performNavigationSelection(tapped, directTap = true)
 
                     }
 
@@ -4456,51 +5987,43 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-    private fun press() {
+    private fun press(sliderOnly: Boolean = false) {
+        if (!indicatorInteractionPolicy.expandsOnInteraction) return
+        coldTapMotionGate?.cancel()
+        directTapSliderOnly = sliderOnly
+        directSelectionSlide = false
+        resetRestingTint()
 
         if (!config.liquidGlassEnabled) {
 
-            pressSpring.snapTo(0f)
-
-            scaleXSpring.snapTo(1f)
-
-            scaleYSpring.snapTo(1f)
-
-            interactiveSpring.snapTo(0f)
+            motionSprings.resetPress()
 
             return
 
         }
 
-        pressSpring.animateTo(1f)
-
-        scaleXSpring.animateTo(PRESSED_SCALE)
-
-        scaleYSpring.animateTo(PRESSED_SCALE)
-
-        interactiveSpring.animateTo(1f)
+        val pressedScale = targetAdapter?.pressedIndicatorScale ?: PRESSED_SCALE
+        val layout = adapterBarLayout()
+        motionSprings.press(if (followsBottomBarMaterial) 1f + (pressedScale - 1f) *
+            io.github.offlineglass.rendering.BottomBarIndicatorStyle.PRESS_GROWTH_GAIN else pressedScale,
+            layout?.indicatorPressSlots ?: if (layout != null) slotCount else visualSlotCount())
 
     }
 
 
 
     private fun release() {
+        if (!indicatorInteractionPolicy.expandsOnInteraction) return
+        startRestingTintReturn()
 
-        pressSpring.animateTo(0f)
-
-        scaleXSpring.animateTo(1f)
-
-        scaleYSpring.animateTo(1f)
-
-        interactiveSpring.animateTo(0f)
-
-        velocitySpring.animateTo(0f)
+        motionSprings.release()
 
     }
 
 
 
     private fun releaseWhenSettled(generation: Int) {
+        if (!indicatorInteractionPolicy.expandsOnInteraction) return
 
         if (generation != releaseGeneration || touching) return
 
@@ -4522,6 +6045,7 @@ internal fun syncOpticalVisibilityCompanions() {
         index: Int,
         includePress: Boolean,
         prioritizePageTransition: Boolean = true,
+        directSelection: Boolean = false,
     ) {
 
         if (prioritizePageTransition) {
@@ -4531,14 +6055,21 @@ internal fun syncOpticalVisibilityCompanions() {
         val target = visualPositionForNavigationIndex(index)
 
         dragTarget = target
+        if (syncGlasmioSelectionPosition()) return
 
-        if (includePress) press()
+        val richDirectTap = followsBottomBarMaterial && directSelection && !config.simplifyTabSwitch &&
+            config.liquidGlassEnabled && !config.solidBarEnabled && abs(target - indicatorPosition) > 0.001f
+        val animatePress = includePress && (!followsBottomBarMaterial || richDirectTap) &&
+            indicatorInteractionPolicy.expandsOnInteraction
+        if (animatePress) press(sliderOnly = richDirectTap)
 
+        if (directSelection) directSelectionSlide = followsBottomBarMaterial &&
+            abs(target - indicatorPosition) > 0.001f
         positionSpring.animateTo(target)
 
-        velocitySpring.animateTo(0f)
+        if (indicatorInteractionPolicy.expandsOnInteraction) velocitySpring.animateTo(0f)
 
-        if (includePress) releaseWhenSettled(++releaseGeneration)
+        if (animatePress) releaseWhenSettled(++releaseGeneration)
 
     }
 
@@ -4546,7 +6077,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
     private fun updateOuterScale() {
 
-        if (!config.liquidGlassEnabled) {
+        if (!config.liquidGlassEnabled || !indicatorInteractionPolicy.expandsOnInteraction) {
 
             outerPanelScale = 1f
 
@@ -4554,19 +6085,34 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
-        val grow = if (width > 0) 16f * density / width else 0f
+        val panelWidth = adapterBarLayout()?.mainWidth ?: width.toFloat()
+        val grow = targetAdapter?.outerPanelPressScale?.minus(1f)
+            ?: if (panelWidth > 0f) 16f * density / panelWidth else 0f
 
-        outerPanelScale = 1f + grow * pressProgress
+        val panelPressProgress = if (directTapSliderOnly) 0f
+            else if (followsBottomBarMaterial) pressProgress * 0.8f else pressProgress
+        outerPanelScale = 1f + grow * panelPressProgress
 
         invalidate()
 
     }
 
+    // Keep the slider un-refracted during direct-selection travel.
+    private fun suppressDirectSelectionLens(): Boolean =
+        appNavigationState?.drawsSelectionFillOnly() == true
+
+    private fun usesDetachedDirectSelectionFill(): Boolean =
+        targetAdapter?.usesDetachedDirectSelectionFill == true &&
+            config.simplifyTabSwitch &&
+            config.liquidGlassEnabled && !config.solidBarEnabled &&
+            !touching && pressProgress <= 0.001f &&
+            ((directSelectionSlide && abs(indicatorPosition - dragTarget) > 0.001f) ||
+                coldTapMotionGate?.waiting == true)
 
 
     private fun updatePanelTranslation() {
 
-        if (width <= 0) {
+        if (!indicatorInteractionPolicy.expandsOnInteraction || width <= 0 || adapterBarLayout() != null) {
 
             translationX = 0f
 
@@ -4574,12 +6120,12 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
-        val fraction = (panelDragOffset / width).coerceIn(-1f, 1f)
+        translationX = panelFollowOffset(width.toFloat())
 
-        val eased = easeOut.getInterpolation(abs(fraction))
+    }
 
-        translationX = 4f * density * if (fraction < 0f) -eased else eased
-
+    private fun panelFollowOffset(panelWidth: Float): Float {
+        return io.github.offlineglass.rendering.BottomBarMotionSprings.panelTranslation(panelDragOffset, panelWidth, density)
     }
 
 
@@ -4634,6 +6180,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         visualIndex: Int,
 
+        visualSlotWidth: Float = tabWidthPx(),
     ): SourceTransform {
 
         val sourceWidth = sourceWidthPx.coerceAtLeast(1).toFloat()
@@ -4641,8 +6188,6 @@ internal fun syncOpticalVisibilityCompanions() {
         val sourceHeight = sourceHeightPx.coerceAtLeast(1).toFloat()
 
         val nativeSlotWidth = sourceWidth / slotCount.coerceAtLeast(1)
-
-        val visualSlotWidth = tabWidthPx()
 
         val scale = min(visualSlotWidth / nativeSlotWidth, height / sourceHeight)
 
@@ -4708,9 +6253,220 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
+    private var feedNavigationCollapse: io.github.offlineglass.hook.navigation.FeedNavigationCollapse? = null
+    private val feedCollapseProgress: Float
+        get() = if (feedCollapseEnabled() && sliderEnabled && slotCount > 1 &&
+            resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE)
+            feedNavigationCollapse?.progress ?: 0f else 0f
+
+    private fun feedCollapseEnabled(): Boolean =
+        primaryNavigationHost && followsBottomBarMaterial && config.enabled &&
+            config.feedScrollCollapse &&
+            appNavigationState?.ownsFeedCollapseGeometry != true
+
+    internal fun feedCompactWidthForGlass(base: io.github.offlineglass.hook.adapters.AdapterBarLayout?): Float? =
+        if (width > height && height > 0 && feedCollapseEnabled())
+            feedNavigationCollapse?.compactTarget(base, width, height) else null
+
+    private fun canCollapseFeedNavigation(): Boolean =
+        sliderEnabled && (selectedIndex == 0 || targetAdapter?.feedCollapseUsesDwell == true ||
+            targetAdapter?.pageFeedCollapseEnabled(config) != null) &&
+            slotCount > 1 && alpha > 0.01f && !isNavigationEntryDisabled(selectedIndex) &&
+            resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE &&
+            appNavigationState?.feedCircleArtworkReady() != false &&
+            appNavigationState?.allowsHostTouch() != false
+
+    private var foldFrameTime = Long.MIN_VALUE
+
+    private fun dispatchHostFrame() {
+        val state = appNavigationState ?: return
+        // Visibility and backdrop observers run in the same traversal. Keep
+        // both entry points for independent early returns, across all materials.
+        val frame = drawingTime
+        if (frame > 0L && frame == foldFrameTime) return
+        foldFrameTime = frame
+        state.onHostFrame(this)
+    }
+
+    private fun updateFeedNavigationCollapse() {
+        val perPage = targetAdapter?.pageFeedCollapseEnabled(config) != null
+        if (feedNavigationCollapse == null && feedCollapseEnabled() &&
+            (perPage || targetAdapter?.feedCollapseUsesDwell == true ||
+                io.github.offlineglass.config.FeedScrollCollapseTargets.supports(targetAdapter?.key))) {
+            feedNavigationCollapse = io.github.offlineglass.hook.navigation.FeedNavigationCollapse(
+                this, ::feedCollapseEnabled, ::canCollapseFeedNavigation,
+                geometryChanged = {
+                    appNavigationState?.onOpticalSurfaceFrameInvalidated()
+                    refreshAnimatedBarGeometry()
+                },
+                dwellPage = if (targetAdapter?.feedCollapseUsesDwell == true) {
+                    { appNavigationState?.feedCollapseDwellPage(this) }
+                } else null,
+                dwellDelayMs = { config.douyinCollapseSeconds.coerceIn(15, 120) * 1_000L },
+                pageMode = if (perPage) { { appNavigationState?.feedCollapsePage(this) } } else null,
+                gestureScene = if (perPage && targetAdapter?.feedCollapseUsesStructuralScrollTarget != true) {
+                    { appNavigationState?.feedCollapseGestureScene() }
+                } else null,
+                compactLabelWidth = if (perPage) {
+                    {
+                        appNavigationState?.feedCollapseCompactLabelWidth(
+                            resources.displayMetrics.scaledDensity, config.localizeNavigationLabels,
+                        )
+                    }
+                } else null,
+            )
+        }
+        feedNavigationCollapse?.update()
+    }
+
+    private fun baseAdapterBarLayout(): io.github.offlineglass.hook.adapters.AdapterBarLayout? {
+        val collapse = feedNavigationCollapse
+        val base = if (collapse != null && feedCollapseProgress > 0f)
+            collapse.reuseExpandedLayout(config, width, height, slotCount, density) {
+                targetAdapter?.barLayout(config, width, height, density, slotCount)
+            }
+        else targetAdapter?.barLayout(config, width, height, density, slotCount)
+        // Native availability is live and must not be cached with the geometry.
+        return base?.takeUnless { appNavigationState?.isNavigationEntryAvailable(it.actionIndex) == false }
+    }
+
+    private fun adapterBarLayout(): io.github.offlineglass.hook.adapters.AdapterBarLayout? {
+        if (recordingGlasmioTabs) return glasmioArtworkLayout
+        val base = baseAdapterBarLayout()
+        val layout = appNavigationState?.animatedBarLayout(base, width, height) ?: base
+        val collapse = feedNavigationCollapse
+        return if (collapse != null && feedCollapseProgress > 0f) collapse.layout(layout, width, height, slotCount)
+            else layout
+    }
+
+    internal fun refreshAnimatedBarGeometry(xhsProgress: Float? = null) {
+        if (xhsProgress != null) {
+            glasmio?.let {
+                it.setCollapseProgress(xhsProgress)
+                return
+            }
+        }
+        syncBottomBarMarginsForCollapse()
+        // The shared platter consumes the animated bounds directly. The old
+        // outline is needed only at the endpoints or on a material switch.
+        if (sharedGlass != null && sharedNavigation && adapterBarLayout()?.let {
+                it.actionTransitionSource != null || (it.collapseProgress > 0f && it.collapseProgress < 1f)
+            } == true) {
+            invalidate()
+            return
+        }
+        rebuildBarPath()
+        if (compoundCollapseProgress == 0f && opticsConfiguredDuringCollapse) {
+            configureGlassEffects()
+        }
+        invalidate()
+    }
+
+    internal fun animatedNavigationLayout() = adapterBarLayout()
+    internal val usesFeedCollapseGeometry: Boolean get() = feedCollapseProgress > 0f
+    internal fun feedCompactActionSize(): Float = io.github.offlineglass.hook.navigation.EdgeNavigationCollapse
+        .compactHeight(baseAdapterBarLayout()?.actionSize ?: 0f, resources.displayMetrics.density)
+
+    /** Host-local action geometry for a page decoration that needs to avoid the action. */
+    internal fun adapterDetachedActionBounds(out: RectF): Boolean {
+        val layout = adapterBarLayout() ?: return false
+        val bottom = layout.actionBottomY(height.toFloat())
+        out.set(layout.actionLeft, bottom - layout.actionSize, layout.actionLeft + layout.actionSize, bottom)
+        return !out.isEmpty
+    }
+
+    private val compoundMainRect = RectF()
+    private var panelContour: Path? = null
+    private var panelPointer: io.github.offlineglass.rendering.PanelPointer? = null
+    private var panelContourInverse: Path? = null
+    private val contourErasePaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { blendMode = BlendMode.DST_OUT }
+    }
+    private var panelContourGeneration = 0
+    private var panelRefractionDepthScale = 1f
+    private val compoundMainPath = Path()
+    private var animatedPanelCornerExtent: Float? = null
+    private val compoundActionRect = RectF()
+    private val compoundActionPath = Path()
+    private var compoundActionTouch = false
+    private var compoundCollapseProgress = 0f
+    private var compoundCircleProgress = 0f
+    private var opticsConfiguredDuringCollapse = false
+
+    private fun compoundMainSmoothing() = config.cornerSmoothing * (1f - compoundCircleProgress)
+
+    // Resolve before the first composition, when the host may still be 0 x 0.
+    internal val glasmioMenuShape by lazy(LazyThreadSafetyMode.NONE) {
+        targetAdapter?.menuCornerPercent?.let { com.kyant.capsule.ContinuousRoundedRectangle(it) }
+    }
+    private var glasmioPanelContour: androidx.compose.ui.graphics.Shape? = null
+    private var accessoryShape: androidx.compose.ui.graphics.Shape? = null
+    internal fun setAccessoryShape(value: androidx.compose.ui.graphics.Shape?) {
+        if (accessoryShape === value) return
+        accessoryShape = value
+        sharedGlass?.let(::updateSharedGlass)
+        invalidate()
+    }
+    internal var fixedPanelBlurDp: Float? = null
+    internal val glasmioSurfaceShape get() = glasmioPanelContour ?: accessoryShape ?: glasmioMenuShape
+
+    /** Supply a host-local outline to the clip and to both glass renderers. */
+    internal fun setPanelContour(contour: Path?, pointer: io.github.offlineglass.rendering.PanelPointer?, refractionDepthScale: Float) {
+        val generation = contour?.generationId ?: 0
+        if (panelContour === contour && panelContourGeneration == generation &&
+            panelPointer == pointer && panelRefractionDepthScale == refractionDepthScale) return
+        if ((panelPointer == null) != (pointer == null)) outerLensShader = null
+        panelContour = contour
+        panelPointer = pointer
+        panelContourInverse = contour?.let { path ->
+            (panelContourInverse ?: Path()).apply {
+                set(path)
+                toggleInverseFillType()
+            }
+        }
+        panelContourGeneration = generation
+        // A plain Generic outline falls back to capsule radii in the navigation shader.
+        glasmioPanelContour = contour?.let {
+            io.github.neoruaa.glasmio.glass.NavigationGlassOutlineShape(
+                io.github.offlineglass.hook.glasmio.GlasmioPanelContour(it)
+            )
+        }
+        panelRefractionDepthScale = refractionDepthScale
+        rebuildBarPath()
+        sharedGlass?.let(::updateSharedGlass)
+        invalidateOutline()
+        if (width > 0 && height > 0) configureGlassEffects()
+        invalidate()
+    }
+
+    private fun rebuildBarPath() {
+        val layout = adapterBarLayout()
+        animatedPanelCornerExtent = layout?.let { appNavigationState?.animatedPanelCornerExtent() }
+        compoundCollapseProgress = layout?.collapseProgress ?: 0f
+        compoundCircleProgress = if (layout?.collapsesToIconCircle == true) compoundCollapseProgress else 0f
+        if (layout == null) {
+            val contour = panelContour
+            if (contour == null) clipPath.setBottomBarSquircle(outerRect, outerCornerRadiusPx(), config.cornerSmoothing)
+            else clipPath.set(contour)
+            return
+        }
+        val mainHeight = layout.mainHeight ?: height.toFloat()
+        val bottom = layout.mainBottomY(height.toFloat())
+        compoundMainRect.set(layout.mainLeft, bottom - mainHeight, layout.mainRight, bottom)
+        if (compoundCircleProgress >= 1f) {
+            clipPath.rewind()
+            clipPath.addOval(compoundMainRect, Path.Direction.CW)
+        } else clipPath.setBottomBarSquircle(compoundMainRect, outerCornerRadiusPx(), compoundMainSmoothing())
+        if (compoundCollapseProgress > 0f || animatedPanelCornerExtent != null) compoundMainPath.set(clipPath)
+        adapterDetachedActionBounds(compoundActionRect)
+        compoundActionPath.reset()
+        compoundActionPath.addOval(compoundActionRect, Path.Direction.CW)
+        clipPath.addPath(compoundActionPath)
+    }
+
     private fun tabWidthPx(): Float =
 
-        ((width - 8f * density).coerceAtLeast(1f) / visualSlotCount().coerceAtLeast(1))
+        (((adapterBarLayout()?.mainWidth ?: width.toFloat()) - 8f * density).coerceAtLeast(1f) / visualSlotCount().coerceAtLeast(1))
 
 
 
@@ -4794,6 +6550,8 @@ internal fun syncOpticalVisibilityCompanions() {
 
     private fun maybeReloadConfig() {
 
+        if (!isAttachedToWindow || !hasWindowFocus() || windowVisibility != View.VISIBLE) return
+
         val now = SystemClock.uptimeMillis()
 
         if (configPollPending || now - lastConfigPoll < CONFIG_POLL_INTERVAL_MS) return
@@ -4828,9 +6586,17 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
+        // Sibling hosts may reach their polling interval on different frames.
+        // Reuse a validated provider read without starting another Binder call.
+        HookConfigReader.recentHostPoll(context.packageName)?.let { snapshot ->
+            val updated = packageConfig(snapshot)
+            if (updated != config) applyLiveConfig(updated)
+            return
+        }
+
         configPollPending = true
 
-        val generation = configPollGeneration
+        val generation = ++configPollGeneration
 
         val startingConfig = config
 
@@ -4847,11 +6613,14 @@ internal fun syncOpticalVisibilityCompanions() {
                 // Do not overwrite a newer pushed configuration or a replacement host.
 
                 if (result != null && host.isAttachedToWindow && host.config === startingConfig) {
-
-                    val updated = host.packageConfig(result)
-
-                    if (updated != host.config) host.applyLiveConfig(updated)
-
+                    if (host.windowVisibility == View.VISIBLE && host.hasWindowFocus()) {
+                        val updated = host.packageConfig(result)
+                        if (updated != host.config) host.applyLiveConfig(updated)
+                    } else {
+                        // Do not reconstruct optics in a window exiting to Home.
+                        // Check again on its first focused pre-draw.
+                        host.lastConfigPoll = 0L
+                    }
                 }
 
             }
@@ -4952,6 +6721,9 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
+    private val signatureWorkspace = io.github.offlineglass.rendering.ReusableDepthStack<View>()
+    private var signatureWorkspaceInUse = false
+
     private fun navigationLayoutSignature(source: ViewGroup?): Long {
 
         source ?: return Long.MIN_VALUE
@@ -4960,15 +6732,18 @@ internal fun syncOpticalVisibilityCompanions() {
 
         var signature = 17L
 
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += source to 0
+        val wasInUse = signatureWorkspaceInUse
+        val stack = if (wasInUse) io.github.offlineglass.rendering.ReusableDepthStack<View>() else signatureWorkspace
+        signatureWorkspaceInUse = true
+        try {
+        stack.push(source,0)
 
         var laidOutViews = 0
 
         while (stack.isNotEmpty()) {
 
-            val (view, depth) = stack.removeLast()
+            val view = stack.pop()
+            val depth = stack.poppedDepth
 
             signature = signature * 31L + System.identityHashCode(view)
 
@@ -5026,6 +6801,11 @@ internal fun syncOpticalVisibilityCompanions() {
 
             }
 
+            if (view is ImageView && targetAdapter?.trackSourceImageBackgroundIdentity == true) {
+                val background = view.background
+                signature = signature * 31L + (background?.let { System.identityHashCode(it) } ?: 0)
+            }
+
             signature = signature * 31L + view.drawableState.contentHashCode()
 
             signature = signature * 31L + if (view.isSelected) 1 else 0
@@ -5042,14 +6822,14 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 signature = signature * 31L + view.childCount
 
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
+                for (index in 0 until view.childCount) stack.push(view.getChildAt(index),depth+1)
 
             }
 
         }
 
         return signature.takeIf { laidOutViews >= slotCount * 2 } ?: Long.MIN_VALUE
-
+        } finally { stack.clear();signatureWorkspaceInUse=wasInUse }
     }
 
 
@@ -5069,6 +6849,7 @@ internal fun syncOpticalVisibilityCompanions() {
      */
 
     private fun maybeRefreshNavigationSnapshot() {
+        if (targetAdapter?.skipNavigationSnapshot == true) return
 
         val probeTime = SystemClock.uptimeMillis()
         if (navigationSnapshot?.isRecycled == false &&
@@ -5079,8 +6860,6 @@ internal fun syncOpticalVisibilityCompanions() {
             probeTime - lastPriorityNavigationProbeAt < 48L
         ) return
         if (limitProbeCadence) lastPriorityNavigationProbeAt = probeTime
-
-        if (targetAdapter?.skipNavigationSnapshot == true) return
 
         if (context.packageName == FILE_MANAGER_PACKAGE && fmStaticIconsPopulated) {
 
@@ -5272,6 +7051,14 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 if (savedAlpha < 0.01f) source.alpha = 1f
 
+                val localizedLabels = if (config.localizeNavigationLabels) {
+                    NavigationLabelLocalization.snapshotLabels(
+                        targetAdapter?.key.orEmpty(), source, captureLabels?.labels.orEmpty(),
+                    )
+                } else emptyList()
+                val localizedVisibility = localizedLabels.associate { it.view to it.view.visibility }
+                localizedLabels.forEach { if (it.view.visibility == View.VISIBLE) it.view.visibility = View.INVISIBLE }
+
                 val hiddenLabels = appNavigationState?.temporarilyHideNavigationLabels(
                     captureLabels?.labels.orEmpty(), selectedIndex,
                 ).orEmpty()
@@ -5286,7 +7073,11 @@ internal fun syncOpticalVisibilityCompanions() {
 
                     hiddenLabels.forEach { (view, visibility) -> view.visibility = visibility }
 
+                    localizedVisibility.forEach { (view, visibility) -> view.visibility = visibility }
+
                 }
+
+                NavigationLabelLocalization.drawSnapshotLabels(recording, source, localizedLabels)
 
                 true
 
@@ -5830,11 +7621,52 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
+    /** Consume an already accepted snapshot when the adapter owns configuration delivery. */
+    internal fun syncAdapterConfig(snapshot: GlassConfig) {
+        val updated = packageConfig(snapshot)
+        if (updated != config) applyLiveConfig(updated)
+    }
+
+    /** Re-evaluate adapter-owned native state without forging a committed settings revision. */
+    internal fun refreshAdapterDerivedConfig() {
+        val updated = packageConfig(config)
+        if (updated != config) applyLiveConfig(updated)
+        // Adapter-owned topology may change while the outer size and the
+        // detached-layout setting remain identical (e.g. native Create toggle).
+        // onSizeChanged will not rebuild the two panel rectangles in that case.
+        rebuildBarPath()
+        invalidateOutline()
+        opticalSurfaceNativeBlurView?.invalidateOutline()
+        opticalSurfaceNativeIndicatorView?.invalidateOutline()
+        configureGlassEffects()
+        invalidateProjectionCache()
+        invalidateNavigationSnapshot()
+    }
+
     private fun applyLiveConfig(updated: GlassConfig) {
 
         val old = config
+        val oldPanelLayout = adapterBarLayout()
 
         config = packageConfig(updated)
+        if (!config.glassmioEnabled || !config.liquidGlassEnabled || config.solidBarEnabled) channelDrag?.cancel()
+        syncBottomEdge()
+        if (old.glassmioEnabled != config.glassmioEnabled ||
+            (config.glassmioEnabled && (old.liquidGlassEnabled != config.liquidGlassEnabled ||
+                old.solidBarEnabled != config.solidBarEnabled))) {
+            if (sharedNavigation && channelDrag == null) {
+                dragTarget = visualPositionForNavigationIndex(selectedIndex)
+                snapIndicatorPosition()
+            }
+            syncGlasmio()
+            updateHostLayoutForConfig()
+        }
+        if (config.glassmioEnabled && (old.glasmioFace != config.glasmioFace ||
+                old.spotifyBarOpacity != config.spotifyBarOpacity ||
+                old.shortVideoBarOpacity != config.shortVideoBarOpacity || old.shortVideoBarCustom != config.shortVideoBarCustom))
+            io.github.offlineglass.hook.adapters.xhs.XhsGlassFace.commitBar(config, targetAdapter?.usesShortVideoTint == true,
+                sharedNavigation, targetAdapter?.absoluteBarOpacity(config))
+        val compoundLayoutChanged = oldPanelLayout != adapterBarLayout()
 
         Log.i(
 
@@ -5858,16 +7690,32 @@ internal fun syncOpticalVisibilityCompanions() {
 
         pendingBackdropStableFrames = 0
 
+        if (old.managerLanguage != config.managerLanguage || old.managerEnglishNavigationLabels != config.managerEnglishNavigationLabels ||
+            old.bottomBarIconOnly != config.bottomBarIconOnly) {
+            // Some adapters redraw labels directly; native-view adapters cache
+            // a bitmap snapshot. Force the latter to recapture on language flip.
+            navigationSnapshotSignature = Long.MIN_VALUE
+            pendingNavigationSignature = Long.MIN_VALUE
+            pendingNavigationStableFrames = 0
+        }
 
 
-        if (old.classicNavigation != config.classicNavigation ||
+
+        if (adjustsBottomBarMargins &&
+            (old.fullBarSideMarginPercent != config.fullBarSideMarginPercent ||
+                old.bottomBarMarginPercent != config.bottomBarMarginPercent)) {
+            marginCollapseProgress = adapterBarLayout()?.collapseProgress?.coerceIn(0f, 1f) ?: 0f
+        }
+        if (compoundLayoutChanged || old.classicNavigation != config.classicNavigation ||
+            old.fullBarSideMarginPercent != config.fullBarSideMarginPercent ||
+            old.bottomBarMarginPercent != config.bottomBarMarginPercent ||
             old.tabWidth != config.tabWidth || old.bottomPadding != config.bottomPadding ||
 
-            old.hiddenMask != config.hiddenMask || old.blurRadius != config.blurRadius ||
+            old.entryOrder != config.entryOrder || old.hiddenMask != config.hiddenMask || old.detachedPublish != config.detachedPublish || old.blurRadius != config.blurRadius ||
 
             old.cornerRadiusPercent != config.cornerRadiusPercent ||
 
-            old.cornerSmoothing != config.cornerSmoothing || old.barHeight != config.barHeight
+            old.cornerSmoothing != config.cornerSmoothing || old.barHeight != config.barHeight || old.detachedPublish != config.detachedPublish
 
         ) {
 
@@ -5875,13 +7723,13 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
-        if (old.cornerRadiusPercent != config.cornerRadiusPercent ||
+        if (compoundLayoutChanged || old.cornerRadiusPercent != config.cornerRadiusPercent ||
 
-            old.cornerSmoothing != config.cornerSmoothing || old.barHeight != config.barHeight
+            old.cornerSmoothing != config.cornerSmoothing || old.barHeight != config.barHeight || old.detachedPublish != config.detachedPublish
 
         ) {
 
-            clipPath.setBottomBarSquircle(outerRect, outerCornerRadiusPx(), config.cornerSmoothing)
+            rebuildBarPath()
 
             invalidateOutline()
 
@@ -5891,7 +7739,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
-        if (old.hiddenMask != config.hiddenMask) {
+        if (old.entryOrder != config.entryOrder || old.hiddenMask != config.hiddenMask || old.detachedPublish != config.detachedPublish) {
 
             // Entry switches affect four independent layers: the retained
 
@@ -5903,16 +7751,13 @@ internal fun syncOpticalVisibilityCompanions() {
 
             // the nearest remaining entry immediately.
 
-            findSlotContainer()?.let { container ->
-
-                for (index in 0 until min(container.childCount, slotCount)) {
-
-                    container.getChildAt(index).visibility =
-
-                        if (isNavigationEntryDisabled(index)) View.INVISIBLE else View.VISIBLE
-
+            if (targetAdapter?.managesNativeTabVisibility != true) {
+                findSlotContainer()?.let { container ->
+                    for (index in 0 until min(container.childCount, slotCount)) {
+                        container.getChildAt(index).visibility =
+                            if (isNavigationEntryDisabled(index)) View.INVISIBLE else View.VISIBLE
+                    }
                 }
-
             }
 
             val target = selectedIndex.takeUnless(::isNavigationEntryDisabled)
@@ -5927,9 +7772,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 dragTarget = visualPositionForNavigationIndex(target)
 
-                indicatorPosition = dragTarget
-
-                positionSpring.snapTo(dragTarget)
+                snapIndicatorPosition()
 
                 if (selectionChanged) performNavigationSelection(target)
 
@@ -5944,6 +7787,15 @@ internal fun syncOpticalVisibilityCompanions() {
         applyLiveNavigationSizing()
 
         if (!config.liquidGlassEnabled) {
+            if (followsBottomBarMaterial) {
+                ++releaseGeneration
+                resetRestingTint()
+                restingTintClock = 1f
+                velocitySpring.snapTo(0f)
+                motionSprings.panelOffset.snapTo(0f)
+                indicatorVerticalSpring?.snapTo(0f)
+                translationX = 0f
+            }
 
             pressSpring.snapTo(0f)
 
@@ -5951,15 +7803,11 @@ internal fun syncOpticalVisibilityCompanions() {
 
             scaleYSpring.snapTo(1f)
 
-            interactiveSpring.snapTo(0f)
-
             outerPanelScale = 1f
 
         }
 
         configureGlassEffects()
-
-
 
         if (old.backdropCapture != config.backdropCapture) {
 
@@ -6008,13 +7856,108 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-    private fun updateHostLayoutForConfig() {
+    internal var nativeBottomBarGap: Int? = null
+    private var bottomBarWidthReduction = 0
+    private var marginCollapseProgress = 0f
+
+    // Interpolate the margin delta on the panel's existing clock. The 100%
+    // geometry is the fixed endpoint for both directions and interrupted moves.
+    private fun expandedMarginDelta(delta: Int): Int =
+        (delta * (1f - marginCollapseProgress)).roundToInt()
+
+    private fun syncBottomBarMarginsForCollapse() {
+        if (!adjustsBottomBarMargins || targetAdapter?.ownsHostLayout == true ||
+            config.fullBarSideMarginPercent == 100f && config.bottomBarMarginPercent == 100f) return
+        val progress = adapterBarLayout()?.collapseProgress?.coerceIn(0f, 1f) ?: 0f
+        if (progress != marginCollapseProgress) {
+            marginCollapseProgress = progress
+            updateHostLayoutForConfig(foldFrame = true)
+        }
+    }
+
+    // Accessories can keep the unadjusted horizontal edges of a centred bar.
+    internal val bottomBarReferenceWidth: Int get() = width + bottomBarWidthReduction
+    internal val bottomBarReferenceLeftOffset: Int get() = -bottomBarWidthReduction / 2
+
+    internal fun bottomBarMarginIncrease(view: View): Int {
+        if (!adjustsBottomBarMargins) return 0
+        if (config.glassmioEnabled) {
+            val inset = view.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.navigationBars() or
+                android.view.WindowInsets.Type.displayCutout())?.bottom ?: 0
+            val reference = maxOf(inset, (20f * density).roundToInt()) * if (config.classicNavigation) 2 else 1
+            val original = globalGlassBottomGapPx(view) * if (config.classicNavigation) 2 else 1
+            return reference - original + expandedMarginDelta(
+                scaleBottomBarMarginPx(reference, config.bottomBarMarginPercent) - reference)
+        }
+        return expandedMarginDelta(bottomBarMarginIncreasePx(view, config))
+    }
+
+    internal fun adjustNativeBottomBarMargin(base: Int): Int =
+        if (adjustsBottomBarMargins) base + expandedMarginDelta(
+            scaleBottomBarMarginPx(base, config.bottomBarMarginPercent) - base,
+        ) else base
+
+    internal fun fitBottomBarWidth(
+        parent: View, baseline: Int, visibleSlots: Int, compound: io.github.offlineglass.hook.adapters.AdapterBarLayout? = null,
+    ): Int {
+        val referenceSlots = targetAdapter?.hostWidthSlotCount(visibleSlots, config) ?: visibleSlots
+        val fullWidth = targetAdapter?.alwaysFullTabWidth == true ||
+            (if (compound != null) compound.navigationIndices.size >= 3 else referenceSlots >= 4)
+        val percent = config.fullBarSideMarginPercent
+        val available = parent.width.takeIf { it > 0 } ?: parent.resources.displayMetrics.widthPixels
+        val width = if (adjustsBottomBarMargins && fullWidth)
+            fullBottomBarAdjustedWidthPx(
+                if (config.glassmioEnabled) (available - 2 * (20f * density).roundToInt()).coerceAtLeast(1) else baseline,
+                available, density, percent, marginCollapseProgress)
+        else baseline
+        bottomBarWidthReduction = baseline - width
+        return width
+    }
+
+    internal fun updateHostLayoutForConfig() = updateHostLayoutForConfig(foldFrame = false)
+
+    // Only a stock bottom-gravity FrameLayout with the expected current bounds
+    // permits a translation-free offset. Keep custom/inset parents on native layout.
+    private fun moveFoldMargin(content: ViewGroup, params: FrameLayout.LayoutParams, margin: Int): Boolean {
+        if (content.javaClass != FrameLayout::class.java || content.isInLayout || !isLaidOut ||
+            isLayoutRequested || content.isLayoutRequested || (content as FrameLayout).foreground != null ||
+            (params.gravity and android.view.Gravity.VERTICAL_GRAVITY_MASK) != android.view.Gravity.BOTTOM ||
+            params.width != width || params.height != height ||
+            bottom != content.height - content.paddingBottom - params.bottomMargin) return false
+        val delta = params.bottomMargin - margin
+        params.bottomMargin = margin
+        offsetTopAndBottom(delta)
+        return true
+    }
+
+    private fun updateHostLayoutForConfig(foldFrame: Boolean) {
+        if (useGlasmio) {
+            if (!isXhsTopGlass) glasmio?.setGeometry(config)
+            return
+        }
+        if (targetAdapter?.ownsHostLayout == true) return
 
         val content = parent as? ViewGroup ?: return
 
         val params = layoutParams as? FrameLayout.LayoutParams ?: return
 
-        val desiredHeight = glassHostHeightPx(density, config, context.packageName)
+        nativeBottomBarGap?.let { gap ->
+            val base = gap * if (config.classicNavigation) 2 else 1
+            val margin = adjustNativeBottomBarMargin(base)
+            if (params.bottomMargin != margin) {
+                if (foldFrame && moveFoldMargin(content, params, margin)) return
+                params.bottomMargin = margin
+                layoutParams = params
+            }
+            return
+        }
+
+        val sizingLayout = if (usesFeedCollapseGeometry || marginCollapseProgress > 0f) baseAdapterBarLayout()
+            else adapterBarLayout()
+        val layoutSlots = sizingLayout?.let { it.navigationIndices.size + if (it.actionIndex >= 0) 1 else 0 }
+            ?: visualSlotCount()
+        val baseHeight = glassHostHeightPx(density, config, context.packageName, layoutSlots)
+        val desiredHeight = appNavigationState?.hostPanelHeight(baseHeight) ?: baseHeight
 
         // Four-or-fewer bars share the five-tab height and bottom gap. Four
 
@@ -6022,9 +7965,9 @@ internal fun syncOpticalVisibilityCompanions() {
 
         // width. WeChat remains on its existing app-specific +10dp geometry.
 
-        val symmetricFloatingLayout = visualSlotCount() <= 4
+        val symmetricFloatingLayout = layoutSlots <= 4
 
-        val desiredBottom = if (symmetricFloatingLayout) {
+        val baseBottom = if (symmetricFloatingLayout) {
 
             glassHostBottomMarginPx(content, config) + if (targetAdapter?.hostLiftDp != null) {
 
@@ -6044,16 +7987,21 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
-        val desiredWidth = if (symmetricFloatingLayout) {
+        val baseWidth = if (symmetricFloatingLayout) {
 
-            symmetricGlassHostWidthPx(content, density, config, visualSlotCount())
+            symmetricGlassHostWidthPx(content, density, config, layoutSlots, sizingLayout)
 
         } else {
 
-            glassHostWidthPx(content, visualSlotCount(), config, density)
+            glassHostWidthPx(content, layoutSlots, config, density)
 
         }
 
+        val desiredBottom = baseBottom + bottomBarMarginIncrease(content)
+        val panelWidth = appNavigationState?.hostPanelWidth(baseWidth) ?: baseWidth
+        val desiredWidth = fitBottomBarWidth(content, panelWidth, layoutSlots, sizingLayout)
+        if (foldFrame && params.width == desiredWidth && params.height == desiredHeight &&
+            params.bottomMargin != desiredBottom && moveFoldMargin(content, params, desiredBottom)) return
         if (params.width != desiredWidth || params.height != desiredHeight ||
 
             params.bottomMargin != desiredBottom
@@ -6068,7 +8016,6 @@ internal fun syncOpticalVisibilityCompanions() {
 
             layoutParams = params
 
-            requestLayout()
 
         }
 
@@ -6090,7 +8037,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
     private fun drawNavigationSource(canvas: Canvas) {
 
-        val heightScale = (height / (64f * density)).coerceIn(0.875f, 1f)
+        val heightScale = if (recordingGlasmioTabs) 1f else (height / (64f * density)).coerceIn(0.875f, 1f)
 
         appNavigationState?.prepare(navigationSource) { delay, action -> postDelayed(action, delay) }
 
@@ -6098,9 +8045,10 @@ internal fun syncOpticalVisibilityCompanions() {
 
             drawQqStaticNavigation(canvas, extraScale = heightScale)
 
-        } else if (targetAdapter?.ownsNavigationDrawing == true && appNavigationState?.readyForDrawing != false) {
-
-            drawAdapterNavigation(canvas, extraScale = heightScale)
+        } else if ((targetAdapter?.ownsNavigationDrawing == true ||
+                (recordingGlasmioTabs && targetAdapter?.glasmioAdapterArtwork == true)) &&
+            appNavigationState?.readyForDrawing != false) {
+            drawAdapterNavigation(canvas, extraScale = heightScale, prepared = true)
 
         } else if (context.packageName == FILE_MANAGER_PACKAGE && fmStaticIconsPopulated) {
 
@@ -6131,6 +8079,10 @@ internal fun syncOpticalVisibilityCompanions() {
         appNavigationState?.drawAppBadgeOverlay(canvas, this, heightScale)
 
     }
+
+    /** Optional adapter artwork can restore the original projection unchanged. */
+    internal fun drawOriginalNavigationForAdapter(canvas: Canvas, extraScale: Float) =
+        drawNavigationContent(canvas, extraScale, tintBySelection = false)
 
 
 
@@ -6196,7 +8148,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         val iconSize = 28f * density
 
-        val iconCenterY = 20f * density
+        val iconCenterY = if (config.bottomBarIconOnly) height / 2f else 20f * density
 
         val labelBaseline = 53f * density
 
@@ -6224,7 +8176,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-            qqStaticIconPaint.colorFilter = BlendModeColorFilter(color, BlendMode.SRC_IN)
+            qqStaticIconPaint.colorFilter = sourceInk(color)
 
             qqStaticIconPaint.alpha = if (selected) 255 else 235
 
@@ -6248,7 +8200,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
             qqStaticLabelPaint.alpha = if (selected) 255 else 235
 
-            canvas.drawText(QQ_TAB_LABELS[index], centerX, labelBaseline, qqStaticLabelPaint)
+            if (!config.bottomBarIconOnly) canvas.drawText(QQ_TAB_LABELS[index], centerX, labelBaseline, qqStaticLabelPaint)
 
             canvas.restore()
 
@@ -6317,8 +8269,9 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-    private fun drawAdapterNavigation(canvas: Canvas, extraScale: Float, selectedSlot: Int = selectedIndex) {
-        appNavigationState?.prepare(navigationSource) { delay, action -> postDelayed(action, delay) }
+    private fun drawAdapterNavigation(canvas: Canvas, extraScale: Float, selectedSlot: Int = selectedIndex,
+                                      prepared: Boolean = false) {
+        if (!prepared) appNavigationState?.prepare(navigationSource) { delay, action -> postDelayed(action, delay) }
         val frame = adapterNavigationFrame(extraScale, selectedSlot)
         appNavigationState?.draw(canvas, frame) ?: targetAdapter?.drawNavigation(canvas, frame)
     }
@@ -6331,20 +8284,36 @@ internal fun syncOpticalVisibilityCompanions() {
             height = height,
             slotWidth = tabWidthPx(),
             density = density,
-            iconScale = config.iconScale,
-            textSize = config.textSize,
+            iconScale = if (recordingGlasmioTabs) height / (58f * density) else config.iconScale,
+            textSize = if (recordingGlasmioTabs) 10f * height / (58f * density) else config.textSize,
             scaledDensity = resources.displayMetrics.scaledDensity,
             selectedIndex = selectedSlot,
             enabledIndices = enabledNavigationIndices(),
-            iconOnly = config.iconOnly,
+            barLayout = adapterBarLayout(),
+            glasmio = recordingGlasmioTabs,
+            badgeTopLimit = glasmioBadgeTopLimit(),
+            iconOnly = config.iconOnly || config.bottomBarIconOnly || (recordingGlasmioTabs && separateGlasmioLabels),
             darkGlass = isDarkGlass(),
-            accentColor = selectedNavigationAccent(),
-            navigationOpticalMix = navigationOpticalMix(),
+            accentColor = if (recordingGlasmioTabs) glasmioArtworkAccent else selectedNavigationAccent(),
+            navigationOpticalMix = if (recordingGlasmioTabs) 1f else navigationOpticalMix(),
             hideSelectedForOptics = drawingHiddenNavigationForOptics,
+            targetKey = targetAdapter?.key.orEmpty(),
+            managerEnglishLabels = config.localizeNavigationLabels,
+            detachedDirectSelection = usesDetachedDirectSelectionFill(),
+            topBarTabs = activeTopBarTabs(),
+            feedCollapseActive = !recordingGlasmioTabs && usesFeedCollapseGeometry,
+            drawSelectedArtworkDirectly = recordingGlasmioTabs || followsBottomBarMaterial && !config.liquidGlassEnabled &&
+                (config.solidBarEnabled || config.blurRadius > 0f),
         )
 
     private fun foregroundNavigationClipPath(): Path {
-        val cutout = RectF(selectionRect).apply { inset(-density, -density) }
+        if (usesDetachedDirectSelectionFill()) return renderedSelectionOutline
+        if (compoundCollapseProgress > 0f) return renderedSelectionOutline
+        if (targetAdapter?.foregroundUsesRenderedSelectionOutline == true)
+            return if (targetAdapter?.foregroundRequiresSubmittedIndicatorArtwork == true && !indicatorArtworkSubmitted)
+                Path() else renderedSelectionOutline
+        val maskInset = density * (targetAdapter?.foregroundMaskInsetDp ?: 1f)
+        val cutout = RectF(selectionRect).apply { inset(-maskInset, -maskInset) }
         return Path().apply {
             setBottomBarSquircle(
                 cutout,
@@ -6355,9 +8324,14 @@ internal fun syncOpticalVisibilityCompanions() {
     }
 
     private fun navigationOpticalMix(): Float =
-        if (targetAdapter?.usesNavigationOpticalMix != true || !config.liquidGlassEnabled || !sliderEnabled) 0f
+        (if (!indicatorInteractionPolicy.rendersSelectionLens ||
+            (targetAdapter?.insetTapArtworkForegroundOnly == true && usesInsetRestingIndicator()) ||
+            targetAdapter?.usesNavigationOpticalMix != true || appNavigationState?.navigationOpticalMixEnabled() == false ||
+            !config.liquidGlassEnabled || !sliderEnabled) 0f
+        else if (targetAdapter?.persistentNavigationOpticalMix == true) 1f
         else if (touching) 1f
-        else pressProgress.coerceIn(0f, 1f)
+        else pressProgress.coerceIn(0f, 1f)) *
+            (appNavigationState?.selectionOpticalFraction() ?: 1f).coerceIn(0f, 1f)
 
 
 
@@ -6416,9 +8390,13 @@ internal fun syncOpticalVisibilityCompanions() {
 
         val sourceHeight = snapshot?.height ?: source!!.height
 
-        val firstEnabled = enabledNavigationIndices().firstOrNull() ?: return
-
-        val transform = sourceTransformForSlot(sourceWidth, sourceHeight, firstEnabled, 0)
+        val indices = enabledNavigationIndices()
+        val firstEnabled = indices.firstOrNull() ?: return
+        val feedLayout = if (usesFeedCollapseGeometry) adapterBarLayout() else null
+        val edge = io.github.offlineglass.hook.navigation.EdgeNavigationCollapse
+        val horizontalPadding = 4f * density
+        val slotWidth = edge.artworkSlotWidth(feedLayout, indices.size, horizontalPadding, tabWidthPx())
+        val transform = sourceTransformForSlot(sourceWidth, sourceHeight, firstEnabled, 0, slotWidth)
 
         val projectionCompensation = when (context.packageName) {
 
@@ -6495,13 +8473,15 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-        val slotWidth = tabWidthPx()
-
-        val horizontalPadding = 4f * density
-
         val dark = isDarkGlass()
 
-        for ((visualIndex, index) in enabledNavigationIndices().withIndex()) {
+        for ((visualIndex, index) in indices.withIndex()) {
+            val left = horizontalPadding + visualIndex * slotWidth
+            val right = left + slotWidth
+            val centerX = (left + right) / 2f
+            val savedSlot = edge.beginArtwork(canvas, feedLayout, visualIndex, indices.size,
+                index == selectedIndex, centerX, height / 2f, slotWidth, horizontalPadding)
+            if (savedSlot < 0) continue
 
             val slotTransform = sourceTransformForSlot(
 
@@ -6513,15 +8493,8 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 visualIndex,
 
+                slotWidth,
             )
-
-            val left = horizontalPadding + visualIndex * slotWidth
-
-            val right = left + slotWidth
-
-            val centerX = (left + right) / 2f
-
-            canvas.save()
 
             canvas.clipRect(left, 0f, right, height.toFloat())
 
@@ -6557,7 +8530,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 // Hidden native slots remain the click/selection targets.
 
-                canvas.restore()
+                canvas.restoreToCount(savedSlot)
 
                 continue
 
@@ -6579,7 +8552,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 }
 
-                navigationPaint.colorFilter = BlendModeColorFilter(tint, BlendMode.SRC_IN)
+                navigationPaint.colorFilter = sourceInk(tint)
 
                 navigationPaint.alpha = if (index == selectedIndex) 255 else 235
 
@@ -6613,7 +8586,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 // WeChat: draw native tabs directly (source.draw() doesn't work)
 
-                appNavigationState?.drawNativeNavigation(canvas, source!!, density)
+                appNavigationState?.drawNativeNavigation(canvas, source!!, density, drawingHiddenNavigationForOptics)
 
             } else if (canvas.isHardwareAccelerated) {
 
@@ -6654,7 +8627,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
             if (tintLayer >= 0) canvas.restoreToCount(tintLayer)
 
-            canvas.restore()
+            canvas.restoreToCount(savedSlot)
 
         }
 
@@ -6811,6 +8784,10 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
+    private fun uniformSlotTouchX(x: Float): Float =
+        activeTopBarTabs()?.toUniform(x, width, 4f * density)
+            ?: appNavigationState?.uniformSlotTouchX(x, width, 4f * density) ?: x
+
     private fun nearestSelectableIndex(rawIndex: Int): Int {
 
         val clamped = rawIndex.coerceIn(0, (slotCount - 1).coerceAtLeast(0))
@@ -6849,13 +8826,47 @@ internal fun syncOpticalVisibilityCompanions() {
 
         index in 0 until slotCount &&
 
-            config.hiddenMask and (1 shl index) != 0
+            (config.hiddenMask and (1 shl index) != 0 || targetAdapter?.isNavigationEntryDisabled(index, slotCount) == true ||
+                appNavigationState?.isNavigationEntryAvailable(index) == false)
 
 
 
-    private fun enabledNavigationIndices(): List<Int> =
+    private var cachedOrder = ""
+    private var cachedSlots = emptyList<Int>()
+    private var orderedSlots = emptyList<Int>()
+    private fun orderedNavigationSlots(slots: List<Int>): List<Int> {
+        if (config.entryOrder.isEmpty()) return slots
+        if (cachedOrder != config.entryOrder || cachedSlots != slots) {
+            cachedOrder = config.entryOrder
+            cachedSlots = slots.toList()
+            orderedSlots = io.github.offlineglass.config.orderedEntries(cachedSlots, cachedOrder)
+        }
+        return orderedSlots
+    }
 
-        (0 until slotCount).filterNot(::isNavigationEntryDisabled)
+    private var allSlotIndices: List<Int> = emptyList()
+    private var filterSlots: List<Int> = emptyList()
+    private var filterMask = 0
+    private var filteredSlots: List<Int> = emptyList()
+
+    private fun enabledNavigationIndices(layout: io.github.offlineglass.hook.adapters.AdapterBarLayout? = adapterBarLayout()): List<Int> {
+        val indices = layout?.navigationIndices ?: run {
+            if (allSlotIndices.size != slotCount) allSlotIndices = List(slotCount) { it }
+            allSlotIndices
+        }
+        // Availability can change without a configuration change. Read it
+        // once per slot, and only allocate a filtered list on actual changes.
+        if (indices.size > Int.SIZE_BITS) return orderedNavigationSlots(indices.filterNot(::isNavigationEntryDisabled))
+        var hidden = 0
+        for (i in indices.indices) if (isNavigationEntryDisabled(indices[i])) hidden = hidden or (1 shl i)
+        if (hidden == 0) return orderedNavigationSlots(indices)
+        if (filterMask != hidden || filterSlots != indices) {
+            filterSlots = indices.toList()
+            filterMask = hidden
+            filteredSlots = filterSlots.filterIndexed { position, _ -> hidden and (1 shl position) == 0 }
+        }
+        return orderedNavigationSlots(filteredSlots)
+    }
 
 
 
@@ -6928,7 +8939,82 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-    private fun performNavigationSelection(index: Int) {
+    private fun clearGlasmioTabRequest() {
+        if (glasmioColdRequest.value != null) {
+            coldTapMotionGate?.cancel()
+            glasmioColdRequest.value = null
+        }
+        requestedGlasmioTab = null
+        removeCallbacks(expireGlasmioRequest)
+    }
+
+    private fun selectSharedGlasmioTab(index: Int) {
+        if (isNavigationEntryDisabled(index)) return
+        clearGlasmioTabRequest()
+        val gate = coldTapMotionGate
+        gate?.cancel()
+        val shared = sharedGlass != null && sharedNavigation
+        if (shared && index !in nonSelectableIndices) requestedGlasmioTab = index
+
+        // A cold target is visual only until its own lens frame reaches HWUI.
+        // Start the native acknowledgement window after that handoff.
+        if (gate != null && index != selectedIndex && isFirstVisitPage(index)) {
+            firstVisitPageSwitch?.seed(selectedIndex, slotCount)
+            if (firstVisitPageSwitch?.isCommitted(index, slotCount) == false) {
+                lateinit var request: GlasmioColdRequest
+                request = GlasmioColdRequest(index) {
+                    if (glasmioColdRequest.value === request) gate.onSettledFrameDrawn()
+                }
+                if (gate.begin(900L) {
+                    glasmioColdRequest.value = null
+                    if (!shared) glasmio?.awaitPageConfirmation()
+                    dispatchGlasmioTab(index)
+                }) {
+                    glasmioColdRequest.value = request
+                    invalidate()
+                    return
+                }
+            }
+        }
+        dispatchGlasmioTab(index)
+    }
+
+    private fun dispatchGlasmioTab(index: Int) {
+        if (requestedGlasmioTab == index) postDelayed(expireGlasmioRequest, 300L)
+        performNavigationSelectionNow(index)
+        invalidate()
+    }
+
+    private fun performNavigationSelection(index: Int, directTap: Boolean = false) {
+
+        if (isNavigationEntryDisabled(index)) return
+        if (sharedGlass != null && sharedNavigation) {
+            selectSharedGlasmioTab(index)
+            return
+        }
+        val gate = coldTapMotionGate
+        gate?.cancel()
+        if (gate != null && directTap && directSelectionSlide && config.liquidGlassEnabled &&
+            !config.solidBarEnabled &&
+            isFirstVisitPage(index) && firstVisitPageSwitch?.isCommitted(index, slotCount) == false &&
+            gate.begin(if (!config.simplifyTabSwitch) 900L else 500L) {
+                performNavigationSelectionNow(index)
+                postInvalidateOnAnimation()
+            }) return
+        performNavigationSelectionNow(index)
+    }
+
+    private fun isFirstVisitPage(index: Int): Boolean =
+        primaryNavigationHost && sliderEnabled && index in 0 until slotCount && index !in nonSelectableIndices &&
+            navigationSource?.let { targetAdapter?.isFirstVisitPage(it, index, slotCount) } == true
+
+    private fun markFirstVisitDispatched(index: Int) {
+        if (isFirstVisitPage(index)) {
+            firstVisitPageSwitch?.dispatched(index, slotCount)
+        }
+    }
+
+    private fun performNavigationSelectionNow(index: Int) {
 
         if (isNavigationEntryDisabled(index)) return
 
@@ -6936,12 +9022,21 @@ internal fun syncOpticalVisibilityCompanions() {
             barAnimationPriorityUntil = SystemClock.uptimeMillis() + 240L
         }
 
+        if (index >= slotCount && targetAdapter?.ownsNavigationTap != true &&
+            adapterBarLayout()?.actionIndex == index) {
+            appNavigationState?.performTap(this, navigationSource, index, slotCount)
+            return
+        }
+
         if (targetAdapter?.ownsNavigationTap == true) {
-            if (appNavigationState?.performTap(this, navigationSource, index, slotCount) == true) {
+            if (traceOpticalWork("LiquidTab.NativeTapCPU") {
+                    appNavigationState?.performTap(this, navigationSource, index, slotCount)
+                } == true) {
                 if (targetAdapter?.commitSelectionAfterTap == true) {
                     selectedIndex = index.coerceIn(0, slotCount - 1)
                     selectionInitialized = true
                 }
+                markFirstVisitDispatched(index)
                 afterNativeNavigationClick()
                 appNavigationState?.onTapSucceeded { delay ->
                     if (delay <= 0L) postInvalidateOnAnimation()
@@ -6955,11 +9050,10 @@ internal fun syncOpticalVisibilityCompanions() {
                 index, slotCount, SystemClock.uptimeMillis(),
             ) == true
         ) {
-            compositorSurfaceStaticStreak = 0
             pendingNavigationSignature = Long.MIN_VALUE
             pendingNavigationStableFrames = 0
             navigationSnapshotFrozenUntil = 0L
-            postOnAnimation { requestOpticalSurfaceRootSurfaceFrame() }
+            postInvalidateOnAnimation()
         }
 
         // Adapters with non-View-native tabs own dispatch; the host only commits
@@ -6967,6 +9061,7 @@ internal fun syncOpticalVisibilityCompanions() {
         if (appNavigationState?.dispatchNativeNavigationTap(this, navigationSource, index, slotCount) == true ||
             targetAdapter?.dispatchNavigationTap(navigationSource, index, slotCount) == true
         ) {
+                markFirstVisitDispatched(index)
                 selectedIndex = index.coerceIn(0, slotCount - 1)
 
                 selectionInitialized = true
@@ -7031,6 +9126,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
                 selectionInitialized = true
 
+                markFirstVisitDispatched(index)
                 postInvalidateOnAnimation()
 
                 postDelayed({ postInvalidateOnAnimation() }, 80L)
@@ -7041,7 +9137,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         }
 
-        if (context.packageName == FILE_MANAGER_PACKAGE && sliderEnabled) {
+        if (context.packageName == FILE_MANAGER_PACKAGE && sliderEnabled && targetAdapter?.ownsNavigationTap != true) {
 
             // Main tab row: 最近/浏览 are the first two children of the
 
@@ -7071,6 +9167,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
             if (target?.performClick() == true) {
 
+                markFirstVisitDispatched(index)
                 afterNativeNavigationClick()
 
                 return
@@ -7085,6 +9182,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         if (item.performClick()) {
 
+            markFirstVisitDispatched(index)
             afterNativeNavigationClick()
 
             return
@@ -7101,6 +9199,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
             if (view !== item && view.isShown && view.isClickable && view.performClick()) {
 
+                markFirstVisitDispatched(index)
                 afterNativeNavigationClick()
 
                 return
@@ -7171,9 +9270,19 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-    private fun createRuntimeShader(source: String, name: String): RuntimeShader? =
-
-        runCatching { RuntimeShader(source) }
+    private fun createRuntimeShader(source: String, name: String): RuntimeShader? {
+        if (boundedContourShaders != null &&
+            (source == ROUNDED_RECT_REFRACTION_SHADER || source == ROUNDED_RECT_DISPERSION_SHADER)) {
+            val specialized = io.github.offlineglass.rendering.BoundedContourShader.specialize(source)
+            if (specialized != null) {
+                runCatching { RuntimeShader(specialized) }
+                    .onSuccess { shader -> boundedContourShaders[shader] = -1L; return shader }
+                    .onFailure { error ->
+                        Log.w(DIAGNOSTIC_TAG, "bounded contour $name unavailable; keeping original shader", error)
+                    }
+            }
+        }
+        return runCatching { RuntimeShader(source) }
 
             .onFailure { error ->
 
@@ -7184,14 +9293,30 @@ internal fun syncOpticalVisibilityCompanions() {
             }
 
             .getOrNull()
+    }
 
 
 
     private fun configureGlassEffects() {
+        if (useGlasmio || usesSharedGlasmio || sharedGlass != null) return
+        // Allocate during setup for the original renderer, never on first drag.
+        opticalNodes() // Publish before handing off to a surface worker.
+        opticsConfiguredDuringCollapse = (adapterBarLayout()?.collapseProgress ?: 0f) > 0f
+        clearIndicatorEffectCache()
+        io.github.offlineglass.rendering.LiquidMotion.configure(this,
+            config.flowHorizontalStrength, config.flowVerticalStrength)
+        lastTiltOpticsX = Float.NaN
+        lastTiltOpticsY = Float.NaN
+
+        // Effect identity can change without a new backdrop or configuration
+        // value (for example when capture padding changes). Invalidate adapter
+        // wrappers as well as the shared blur node before replacing the chain.
+        appNavigationState?.onOpticalRendererConfigurationChanged()
 
         // A solid bar never draws the captured backdrop. Avoid constructing
         // GPU blur/shader chains during tab switches or theme updates.
         if (config.solidBarEnabled) {
+            postureBackdropBlurEffect = null
             outerGlassEffect = null
             tabsBackdropEffect = null
             opticalSurfaceOuterGlassEffect = null
@@ -7212,11 +9337,14 @@ internal fun syncOpticalVisibilityCompanions() {
         // reduce only Douyin's second blur pass so captured detail survives.
         val blurRadius = config.blurRadius * density * (targetAdapter?.secondaryBlurScale ?: 1f)
 
-        val blurred = io.github.offlineglass.rendering.NativeBackdropBlur.effect(blurRadius)
+        val blurred = targetAdapter?.backdropBlurEffect(blurRadius)
+            ?: io.github.offlineglass.rendering.NativeBackdropBlur.effect(blurRadius)
+
+        postureBackdropBlurEffect = blurred
 
         sharedOpticalBlurPrepared = false
 
-        sharedOpticalBlurEffect = if (reuseOpticalBlur) blurred else null
+        sharedOpticalBlurEffect = blurred
 
         if (!config.liquidGlassEnabled) {
 
@@ -7240,27 +9368,32 @@ internal fun syncOpticalVisibilityCompanions() {
 
         if (outerLensShader == null) {
 
-            outerLensShader = createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER, "outer-retry")
+            val source = if (panelPointer != null) io.github.offlineglass.rendering.PanelPointer.source
+                else ROUNDED_RECT_REFRACTION_SHADER
+            outerLensShader = createRuntimeShader(source, "outer")
 
         }
 
-        if (combinedOuterLensShader == null) {
+        if (indicatorInteractionPolicy.rendersSelectionLens && combinedOuterLensShader == null) {
 
-            combinedOuterLensShader = createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER, "tabs-retry")
+            combinedOuterLensShader = createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER, "tabs")
 
         }
 
-        if (opticalSurfaceOuterLensShader == null) {
+        // Use host capabilities, not the current tab. Another tab may need
+        // hybrid optics immediately on selection.
+        if (opticalSurfaceOuterLensShader == null && (targetAdapter?.usesDirectOpticalBackdropMode == true ||
+                targetAdapter?.usesOpticalSurfacePipeline == true)) {
 
             opticalSurfaceOuterLensShader =
 
-                createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER, "optical-surface-outer-retry")
+                createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER, "optical-surface-outer")
 
         }
 
-        if (indicatorLensShader == null) {
+        if (indicatorInteractionPolicy.rendersSelectionLens && indicatorLensShader == null) {
 
-            indicatorLensShader = createRuntimeShader(ROUNDED_RECT_DISPERSION_SHADER, "indicator-retry")
+            indicatorLensShader = createRuntimeShader(ROUNDED_RECT_DISPERSION_SHADER, "indicator")
 
         }
 
@@ -7272,13 +9405,15 @@ internal fun syncOpticalVisibilityCompanions() {
 
         val indicator = indicatorLensShader
 
-        if (outer == null || combinedOuter == null || indicator == null || width <= 0 || height <= 0) return
+        if (outer == null || width <= 0 || height <= 0 ||
+            (indicatorInteractionPolicy.rendersSelectionLens && (combinedOuter == null || indicator == null))) return
 
 
 
-        setOuterLensUniforms(outer)
+        setOuterLensUniforms(outer, refractionHeightDp = 24f * panelRefractionDepthScale)
+        panelPointer?.bind(outer, width, height, backdropPaddingPx())
 
-        setTabsBackdropLensUniforms(combinedOuter)
+        combinedOuter?.let(::setTabsBackdropLensUniforms)
 
         opticalSurfaceOuter?.let {
 
@@ -7301,7 +9436,6 @@ internal fun syncOpticalVisibilityCompanions() {
         val outerLensEffect = RenderEffect.createRuntimeShaderEffect(outer, "content")
 
         outerGlassEffect = if (reuseOpticalBlur) outerLensEffect else
-
             RenderEffect.createChainEffect(outerLensEffect, blurred)
 
         // The compositor supplies the live base. Blur the retained optical
@@ -7324,11 +9458,10 @@ internal fun syncOpticalVisibilityCompanions() {
 
 
 
-        val tabLensEffect = RenderEffect.createRuntimeShaderEffect(combinedOuter, "content")
-
-        tabsBackdropEffect = if (reuseOpticalBlur) tabLensEffect else
-
-            RenderEffect.createChainEffect(tabLensEffect, blurred)
+        tabsBackdropEffect = combinedOuter?.let {
+            val tabLensEffect = RenderEffect.createRuntimeShaderEffect(it, "content")
+            if (reuseOpticalBlur) tabLensEffect else RenderEffect.createChainEffect(tabLensEffect, blurred)
+        }
 
         // The indicator effect is intentionally created in drawSelection.
 
@@ -7357,16 +9490,44 @@ internal fun syncOpticalVisibilityCompanions() {
         val padding = backdropPaddingPx()
 
         shader.setFloatUniform("size", width.toFloat(), height.toFloat())
+        val compound = adapterBarLayout()
+        shader.setFloatUniform("detachedGeometry", compound?.mainWidth ?: 0f,
+            compound?.let { it.actionLeft + it.actionSize / 2f } ?: 0f,
+            compound?.let { it.actionSize / 2f } ?: 0f)
 
         shader.setFloatUniform("offset", -padding, -padding)
+        shader.setFloatUniform("safeSampleBounds", padding + 0.5f, padding + 0.5f,
+            padding + width - 0.5f, padding + height - 0.5f)
 
         shader.setFloatUniform("cornerRadii", corner, corner, corner, corner)
 
-        shader.setFloatUniform("refractionHeight", refractionHeightDp * density)
+        setOuterLensMaterialUniforms(shader, refractionHeightDp, refractionAmountDp)
+    }
 
-        shader.setFloatUniform("refractionAmount", refractionAmountDp * density)
+    /** Shared optics recipe; local lenses supply their own geometry once. */
+    private fun setOuterLensMaterialUniforms(
+        shader: RuntimeShader, refractionHeightDp: Float = 24f, refractionAmountDp: Float = -24f,
+    ) {
+        shader.setFloatUniform("refractionHeight",
+            io.github.offlineglass.rendering.BottomBarRefraction.depthPx(
+                refractionHeightDp * density, height.toFloat(), density))
+
+        val refraction = refractionMultiplier()
+        shader.setFloatUniform("refractionAmount", refractionAmountDp * density *
+            (targetAdapter?.outerRefractionScale ?: 1f) * refraction)
+        shader.setFloatUniform("refractionReduction", 1f - refraction)
 
         shader.setFloatUniform("depthEffect", 0f)
+        shader.setFloatUniform("tiltBias", 0f, 0f)
+        shader.setFloatUniformExact("flowingLiquidEnabled", if (targetAdapter?.flowingLiquidEnabled == true) 1f else 0f)
+        shader.setFloatUniform("fullSurfaceWeight",
+            if (tiltRefractionEnabled && targetAdapter?.flowingLiquidEnabled == true) 1f else 0f)
+        shader.setFloatUniformExact("unifiedDropletPilot", if (targetAdapter?.unifiedDropletPilot == true) 1f else 0f)
+        shader.setFloatUniformExact("directionalRimPilot", if (targetAdapter?.directionalRimPilot == true) 1f else 0f)
+        shader.setFloatUniformExact("monotoneFlowPilot", if (targetAdapter?.directionalRimPilot == true) 1f else 0f)
+        shader.setFloatUniform("flowRipple", 0f, 0f, 1f, 0f)
+        shader.setFloatUniform("flowRebound", 0f, 0f)
+        shader.setFloatUniformExact("flowMotionEnabled", if (targetAdapter?.liquidMotionEnabled == true) 1f else 0f)
 
     }
 
@@ -7380,7 +9541,7 @@ internal fun syncOpticalVisibilityCompanions() {
 
         val rowLeft = 4f * density
 
-        val rowWidth = (width - 8f * density).coerceAtLeast(1f)
+        val rowWidth = ((adapterBarLayout()?.mainWidth ?: width.toFloat()) - 8f * density).coerceAtLeast(1f)
 
         val corner = rowHeight / 2f
 
@@ -7397,16 +9558,36 @@ internal fun syncOpticalVisibilityCompanions() {
         // the clipped row, exposing its lower curve inside the selected pill.
 
         shader.setFloatUniform("size", rowWidth, rowHeight)
+        // Hidden navigation is always one main capsule, never the compound
+        // action geometry (including after a retained shader is reconfigured).
+        shader.setFloatUniform("detachedGeometry", 0f, 0f, 0f)
 
         shader.setFloatUniform("offset", -(padding + rowLeft), -(padding + rowTop))
+        shader.setFloatUniform("safeSampleBounds", padding + rowLeft + 0.5f, padding + rowTop + 0.5f,
+            padding + rowLeft + rowWidth - 0.5f, padding + rowTop + rowHeight - 0.5f)
 
         shader.setFloatUniform("cornerRadii", corner, corner, corner, corner)
 
-        shader.setFloatUniform("refractionHeight", 24f * density)
+        // Match the manager hidden layer: opposing refraction bands must leave a neutral centre.
+        val hiddenRefractionHeight = io.github.offlineglass.rendering.BottomBarRefraction.depthPx(
+            24f * density, rowHeight, density)
+        shader.setFloatUniform("refractionHeight", hiddenRefractionHeight)
 
-        shader.setFloatUniform("refractionAmount", -24f * density)
+        shader.setFloatUniform("refractionAmount", -24f * density *
+            (targetAdapter?.outerRefractionScale ?: 1f) * refractionMultiplier())
+        shader.setFloatUniform("refractionReduction", 1f - refractionMultiplier())
 
         shader.setFloatUniform("depthEffect", 0f)
+        shader.setFloatUniform("tiltBias", 0f, 0f)
+        shader.setFloatUniformExact("flowingLiquidEnabled", if (targetAdapter?.flowingLiquidEnabled == true) 1f else 0f)
+        shader.setFloatUniform("fullSurfaceWeight",
+            if (tiltRefractionEnabled && targetAdapter?.flowingLiquidEnabled == true) indicatorPostureBlend() else 0f)
+        shader.setFloatUniformExact("unifiedDropletPilot", if (targetAdapter?.unifiedDropletPilot == true) 1f else 0f)
+        shader.setFloatUniformExact("directionalRimPilot", if (targetAdapter?.directionalRimPilot == true) 1f else 0f)
+        shader.setFloatUniformExact("monotoneFlowPilot", if (targetAdapter?.directionalRimPilot == true) 1f else 0f)
+        shader.setFloatUniform("flowRipple", 0f, 0f, 1f, 0f)
+        shader.setFloatUniform("flowRebound", 0f, 0f)
+        shader.setFloatUniformExact("flowMotionEnabled", if (targetAdapter?.liquidMotionEnabled == true) 1f else 0f)
 
     }
 
@@ -7543,7 +9724,58 @@ internal fun hasUsableBackdrop(): Boolean =
 
      */
 
-    private fun prepareLiveBackdropScene(): Boolean {
+    private fun presentingTransitionSnapshot() =
+        sharedGlass?.presentingSnapshot == true || glasmio?.presentingSnapshot == true
+
+    private fun prepareLiveBackdropScene(): Boolean =
+        presentingTransitionSnapshot() ||
+            traceOpticalWork("LiquidTab.SceneCPU") { prepareLiveBackdropSceneContent() }
+
+    private val retainedSceneValues = FloatArray(9)
+    private fun prepareRetainedNavigationBackdrop(
+        state: io.github.offlineglass.hook.adapters.AppNavigationState,
+    ): Boolean {
+        val scene = state.retainedNavigationBackdrop()
+        if (scene == null || !scene.node.hasDisplayList()) {
+            clearLiveBackdropForAdapter()
+            return false
+        }
+        val padding = backdropPaddingPx().roundToInt()
+        val expandedWidth = width + padding * 2
+        val expandedHeight = height + padding * 2
+        val location = sceneHostLocation.also(::getLocationOnScreen)
+        val base = if (isDarkGlass()) Color.BLACK else Color.WHITE
+        scene.toScreen.getValues(retainedSceneValues)
+        var signature = System.identityHashCode(scene.node).toLong()
+        signature = signature * 31 + retainedSceneValues.contentHashCode()
+        signature = signature * 31 + location[0]
+        signature = signature * 31 + location[1]
+        signature = signature * 31 + expandedWidth
+        signature = signature * 31 + expandedHeight
+        signature = signature * 31 + padding
+        signature = signature * 31 + base
+        if (signature != liveBackdropSignature || !liveBackdropNode.hasDisplayList()) {
+            liveBackdropNode.setPosition(0, 0, expandedWidth, expandedHeight)
+            val recording = liveBackdropNode.beginRecording(expandedWidth, expandedHeight)
+            try {
+                recording.drawColor(base)
+                recording.translate((padding - location[0]).toFloat(), (padding - location[1]).toFloat())
+                recording.concat(scene.toScreen)
+                recording.drawRenderNode(scene.node)
+            } finally {
+                liveBackdropNode.endRecording()
+            }
+            liveBackdropSignature = signature
+            pendingBackdropSignature = Long.MIN_VALUE
+            pendingBackdropStableFrames = 0
+        }
+        liveBackdropActive = true
+        if (sharedGlass == null && !usesSharedGlasmio && !useGlasmio && outerGlassEffect == null) configureGlassEffects()
+        return true
+    }
+
+    private fun prepareLiveBackdropSceneContent(): Boolean {
+        checkVideoTree()
         if (!config.backdropCapture || config.solidBarEnabled) {
             liveBackdropActive = false
             sharedOpticalBlurPrepared = false
@@ -7563,8 +9795,10 @@ internal fun hasUsableBackdrop(): Boolean =
 
         }
 
-        if (appNavigationState?.canReuseLiveBackdrop(selectedIndex) == true &&
-            liveBackdropNode.hasDisplayList()
+        if (!recheckAttachedScene && !hasSplitVideoScene && appNavigationState?.canReuseLiveBackdrop(selectedIndex) == true &&
+            liveBackdropNode.hasDisplayList() && liveBackdropSignature != Long.MIN_VALUE &&
+            liveBackdropNode.width == width + backdropPaddingPx().roundToInt() * 2 &&
+            liveBackdropNode.height == height + backdropPaddingPx().roundToInt() * 2
         ) {
 
             // The wrapper keeps live references to JD's existing child
@@ -7617,9 +9851,7 @@ internal fun hasUsableBackdrop(): Boolean =
 
         if (targetAdapter?.usesOpticalSurfacePipeline == true && !isOpticalSurfaceSelected()) {
 
-            opticalSurfaceSnapshotReady = false
 
-            opticalSurfaceTextureView = null
 
             if (opticalSurfaceBackdropPadding != 0f) {
 
@@ -7691,6 +9923,10 @@ internal fun hasUsableBackdrop(): Boolean =
 
         if (!isHardwareAccelerated || width <= 0 || height <= 0) return false
 
+        appNavigationState?.takeIf { it.suppliesRetainedNavigationBackdrop }?.let {
+            return prepareRetainedNavigationBackdrop(it)
+        }
+
         if (appNavigationState?.retainHomeBackdrop(selectedIndex) == true && liveBackdropNode.hasDisplayList()
 
         ) {
@@ -7717,7 +9953,7 @@ internal fun hasUsableBackdrop(): Boolean =
 
         perfSceneSweeps++
 
-        perfSceneSiblingVisits += hostIndex
+
 
         // A target app can re-enter drawing while updating its display list.
 
@@ -7733,20 +9969,41 @@ internal fun hasUsableBackdrop(): Boolean =
 
         try {
 
+        var glasmioSourceDirty = false
+        var directChildren = true
         val safeSceneViews = appNavigationState?.backdropSceneViews(content, hostIndex)
-        for (index in 0 until (safeSceneViews?.size ?: hostIndex)) {
-            val child = safeSceneViews?.get(index) ?: content.getChildAt(index)
+        // An explicit scene already identifies the only eligible child.
+        // Verify the parent still owns it (a disappearing child may retain
+        // parent during a transition), then avoid scanning all its siblings.
+        val singleSource = safeSceneViews == null && adapterScene != null
+        val candidates = safeSceneViews?.size ?: if (singleSource) {
+            if (content.indexOfChild(adapterScene) >= 0) 1 else 0
+        } else hostIndex
+        perfSceneSiblingVisits += candidates
+        for (index in 0 until candidates) {
+            val child = safeSceneViews?.get(index) ?: adapterScene ?: content.getChildAt(index)
 
 
-            if (adapterScene != null && child !== adapterScene) continue
+            // Explicit descendant scenes already select safe subtrees inside
+            // the adapter root; filtering them back to the root defeats that
+            // exclusion and can otherwise replay the glass host itself.
+            if (adapterScene != null && child !== adapterScene &&
+                !(safeSceneViews != null && appNavigationState?.backdropSceneViewsAreDescendants == true)) continue
 
-            if (child === opticalSurfaceSurfaceView) continue
+            if (child === opticalSurfaceSurfaceView || child is io.github.offlineglass.hook.glasmio.BottomEdgeBlur) continue
+            // Generic sibling capture must not recursively sample another LiquidTab
+            // surface (including an entire reconstructed top bar). Preserve explicitly
+            // selected native subtrees and adapter-owned scene contracts.
+            if (sharedGlass != null && safeSceneViews == null && adapterScene == null &&
+                (child is GlassHostLayout || child is AdapterOwnedOverlay)) continue
 
             if (child.visibility != View.VISIBLE || child.alpha <= 0.001f || child.width <= 0 || child.height <= 0) continue
 
+            // Updating the display list can clear the dirty flag. Read it first,
+            // only for the source siblings already selected by this sweep.
+            if ((glasmio != null || sharedGlass != null) && io.github.offlineglass.hook.adapters.xhs.XhsSceneDamage.sourceDirty(child))
+                glasmioSourceDirty = true
             val node = viewRenderNode(child) ?: continue
-
-            if (!node.hasDisplayList()) continue
 
             views += child
 
@@ -7775,9 +10032,15 @@ internal fun hasUsableBackdrop(): Boolean =
 
         val expandedHeight = height + padding * 2
 
-        val contentLocation = sceneContentLocation.also(content::getLocationInWindow)
-
-        val hostLocation = sceneHostLocation.also(::getLocationInWindow)
+        val contentLocation = sceneContentLocation
+        val hostLocation = sceneHostLocation
+        if (content.rootView !== rootView) {
+            content.getLocationOnScreen(contentLocation)
+            getLocationOnScreen(hostLocation)
+        } else {
+            content.getLocationInWindow(contentLocation)
+            getLocationInWindow(hostLocation)
+        }
 
         val rawOffsetX = contentLocation[0] - hostLocation[0] + padding
 
@@ -7811,7 +10074,7 @@ internal fun hasUsableBackdrop(): Boolean =
 
         val adapterSceneBase = adapterScene?.let {
             appNavigationState?.backdropSceneBaseColor(it, surfaceContainerColor(isDarkGlass()))
-        } ?: Color.TRANSPARENT
+        } ?: liveSceneBackgroundColor(content)
         signature = signature * 31L + adapterSceneBase
 
         signature = signature * 31L + expandedWidth
@@ -7833,7 +10096,8 @@ internal fun hasUsableBackdrop(): Boolean =
             signature = signature * 31L + view.height
 
             if (safeSceneViews != null) {
-                val location = IntArray(2).also(view::getLocationInWindow)
+                if (view.parent !== content) directChildren = false
+                val location = sceneChildLocation.also(view::getLocationInWindow)
                 signature = signature * 31L + location[0]
                 signature = signature * 31L + location[1]
             }
@@ -7858,7 +10122,7 @@ internal fun hasUsableBackdrop(): Boolean =
         // commits a new live backdrop for those cards (video is handled by the
         // separate Surface capture path). Keep the stability guard for every
         // other app, but let Douyin's dynamic scene submit immediately.
-        val skipStableDelay = barVisibilityAnimating || targetAdapter?.skipBackdropStableDelay == true
+        val skipStableDelay = glasmio != null || sharedGlass != null || barVisibilityAnimating || targetAdapter?.skipBackdropStableDelay == true
 
 
 
@@ -7909,35 +10173,113 @@ internal fun hasUsableBackdrop(): Boolean =
 
                 isShown && alpha > 0.001f
 
-        val sceneChanged = signature != liveBackdropSignature || !hasRetainedScene
+        // A live texture needs a fresh lens each frame, not a new command list
+        // containing the same drawRenderNode calls. Retain only direct children;
+        // nested clips and changing backgrounds stay live.
+        val inspectTransform = sharedGlass != null && directChildren &&
+            (adapterScene != null || content.background == null ||
+                content.background is android.graphics.drawable.ColorDrawable)
+        val customTransform = inspectTransform &&
+            targetAdapter?.liveBackdropTransform(content, this, preciseSceneTransform) == true
+        // Fractional player/search transforms must participate in reuse. Android
+        // Matrix.hashCode does not encode its values, so use the full matrix.
+        if (customTransform) {
+            preciseSceneTransform.getValues(sceneMatrixValues)
+            for (v in sceneMatrixValues) signature = signature * 31L + v.toRawBits()
+        }
+        val retainCommands = inspectTransform
+        if (retainCommands) {
+            signature = signature * 31 + content.scrollX
+            signature = signature * 31 + content.scrollY
+            signature = signature * 31 + System.identityHashCode(content)
+            if (adapterScene == null) {
+                val background = content.background as? android.graphics.drawable.ColorDrawable
+                signature = signature * 31 + (background?.color ?: 0)
+                signature = signature * 31 + (background?.alpha ?: 0)
+                signature = signature * 31 + System.identityHashCode(background)
+            }
+        }
+        val surfacePath = if (sharedGlass != null || glasmio != null) SurfaceSafeScene.paths(this) else null
+        val splitScene = surfacePath != null && views.any { it in surfacePath }
+        hasSplitVideoScene = splitScene
+        signature = signature * 31 + if (splitScene) 1 else 0
+        if (splitScene && surfacePath != null) {
+            // Split branches replay parent transforms explicitly. Track just
+            // those ancestors while scrolling, retaining unrelated subtrees.
+            for (v in surfacePath) {
+                signature = signature * 31 + System.identityHashCode(v)
+                signature = signature * 31 + v.scrollX
+                signature = signature * 31 + v.scrollY
+                signature = signature * 31 + v.left
+                signature = signature * 31 + v.top
+                if (!v.matrix.isIdentity) {
+                    v.matrix.getValues(sceneMatrixValues)
+                    for (value in sceneMatrixValues) signature = signature * 31 + value.toRawBits()
+                }
+            }
+        }
+        // The short reuse path above is deliberately bypassed for these probes.
+        // Only clean direct children with a fully tracked transform can reuse.
+        val refreshAttached = recheckAttachedScene && (!retainCommands || splitScene ||
+            glasmioSourceDirty || forceCompositorFrame || content.isLayoutRequested ||
+            !sharedSceneUsesRetainedNode || sharedGlass == null || isLayoutRequested)
+        recheckAttachedScene = false
+        val sceneChanged = refreshAttached || signature != liveBackdropSignature || !hasRetainedScene ||
+            (splitScene && (glasmioSourceDirty || content.isLayoutRequested))
 
-        if (sceneChanged || forceCompositorFrame) {
+        // A changing feed updates its child RenderNodes in place. Glasmio still
+        // recaptures below, but the stable parent transform needs no re-record.
+        if (sceneChanged || (forceCompositorFrame && !retainCommands)) {
 
             perfSceneReRecords++
 
             val recording = liveBackdropNode.beginRecording(expandedWidth, expandedHeight)
 
-            if (adapterScene != null) recording.drawColor(adapterSceneBase)
+            // Child RenderNodes do not include their parent's background.
+            // Blurring a transparent scene lets the original, sharp page bleed
+            // through the filtered alpha, particularly at image/scene edges.
+            // This is the source page's backing color, not extra glass tint.
+            recording.drawColor(adapterSceneBase)
 
             recording.clipRect(0f, 0f, expandedWidth.toFloat(), expandedHeight.toFloat())
 
-            recording.translate(offsetX.toFloat(), offsetY.toFloat())
+            if (customTransform || (!inspectTransform &&
+                targetAdapter?.liveBackdropTransform(content, this, preciseSceneTransform) == true)) {
+                recording.translate(padding.toFloat(), padding.toFloat())
+                recording.concat(preciseSceneTransform)
+            } else {
+                recording.translate(offsetX.toFloat(), offsetY.toFloat())
+            }
+
+            if (adapterScene == null) {
+                // Preserve non-solid backgrounds as well, in the same page
+                // coordinates as the child nodes; do not mutate drawable bounds.
+                content.background?.let { background ->
+                    recording.save()
+                    recording.translate(content.scrollX.toFloat(), content.scrollY.toFloat())
+                    background.draw(recording)
+                    recording.restore()
+                }
+            }
 
             for (index in nodes.indices) {
                 if (safeSceneViews == null) {
-                    recording.drawRenderNode(nodes[index])
+                    if (surfacePath == null) recording.drawRenderNode(nodes[index])
+                    else SurfaceSafeScene.draw(recording, views[index], nodes[index], surfacePath)
                 } else {
                     // Descendant RenderNodes include their own View transform,
                     // but need the intervening ancestor transforms in this scene.
                     recording.save()
-                    val ancestors = ArrayList<View>()
+                    val ancestors = sceneAncestorsScratch
+                    ancestors.clear()
                     var ancestor = views[index].parent as? View
                     while (ancestor != null && ancestor !== content) {
                         ancestors += ancestor
                         ancestor = ancestor.parent as? View
                     }
                     recording.translate(-content.scrollX.toFloat(), -content.scrollY.toFloat())
-                    for (parentView in ancestors.asReversed()) {
+                    for (level in ancestors.lastIndex downTo 0) {
+                        val parentView = ancestors[level]
                         recording.translate(parentView.left.toFloat(), parentView.top.toFloat())
                         recording.concat(parentView.matrix)
                         if (parentView is ViewGroup && parentView.clipChildren) {
@@ -7949,7 +10291,8 @@ internal fun hasUsableBackdrop(): Boolean =
                         }
                         recording.translate(-parentView.scrollX.toFloat(), -parentView.scrollY.toFloat())
                     }
-                    recording.drawRenderNode(nodes[index])
+                    if (surfacePath == null) recording.drawRenderNode(nodes[index])
+                    else SurfaceSafeScene.draw(recording, views[index], nodes[index], surfacePath)
                     recording.restore()
                 }
             }
@@ -7959,7 +10302,11 @@ internal fun hasUsableBackdrop(): Boolean =
             liveBackdropNode.setPosition(0, 0, expandedWidth, expandedHeight)
 
             liveBackdropSignature = signature
-
+            // Seed may have advanced the tree revision during this sweep.
+            // A later attach/detach must still invalidate the recorded paths.
+            if (surfacePath != null) {
+                videoTreeRevision = SurfaceSafeScene.recordedRevision(surfacePath, videoTreeRevision)
+            }
             appNavigationState?.onLiveBackdropRecorded(selectedIndex)
 
             // RenderEffect objects built before a replacement Activity joined
@@ -7973,7 +10320,7 @@ internal fun hasUsableBackdrop(): Boolean =
             // Effects depend on configuration and geometry, not on the current
             // feed's node identity. Keep the GPU chain across scene replacements;
             // configuration/layout updates already rebuild it explicitly.
-            if (outerGlassEffect == null) configureGlassEffects()
+            if (sharedGlass == null && !usesSharedGlasmio && !useGlasmio && outerGlassEffect == null) configureGlassEffects()
 
         }
 
@@ -7981,13 +10328,13 @@ internal fun hasUsableBackdrop(): Boolean =
 
         pendingBackdropStableFrames = 0
 
-        if (!liveBackdropLogged) {
+        if (!liveBackdropLogged && android.util.Log.isLoggable("LiquidTabBackdrop", android.util.Log.DEBUG)) {
 
             liveBackdropLogged = true
 
             val sourceDescription = views.joinToString("|") { view ->
 
-                val location = IntArray(2).also(view::getLocationInWindow)
+                val location = sceneChildLocation.also(view::getLocationInWindow)
 
                 "${view.javaClass.name}@${location[0]},${location[1]} frame=${view.left},${view.top},${view.width}x${view.height}"
 
@@ -8006,13 +10353,40 @@ internal fun hasUsableBackdrop(): Boolean =
         }
 
         liveBackdropActive = true
-
-        // Douyin owns the video bitmap through its low-cadence PixelCopy
+        glasmio?.sceneReady(true, signature, sceneChanged || glasmioSourceDirty || forceCompositorFrame)
+        sharedGlass?.let { panel ->
+            val video = appNavigationState?.videoBackdrop()
+            val generation = video?.bitmap?.takeUnless { it.isRecycled }?.generationId ?: 0
+            val blocked = video != null && appNavigationState?.blocksBackdropSampling == true
+            // The bitmap is drawn by value. Only reuse the source recording when
+            // the captured frame, crop, host mapping and sampling policy all match.
+            val videoChanged = video != lastSharedVideo || generation != lastSharedVideoGeneration ||
+                blocked != lastSharedVideoBlocked || (video != null && (sceneChanged ||
+                    hostLocation[0] != lastSharedVideoX || hostLocation[1] != lastSharedVideoY))
+            lastSharedVideoX = hostLocation[0]
+            lastSharedVideoY = hostLocation[1]
+            lastSharedVideo = video
+            lastSharedVideoGeneration = generation
+            lastSharedVideoBlocked = blocked
+            val usesRetainedNode = targetAdapter?.usesDirectOpticalBackdropMode != true
+            val sourceChanged = videoChanged || usesRetainedNode != sharedSceneUsesRetainedNode
+            // A dirty child must refresh the actual HWUI input this traversal.
+            // A stable, direct scene can keep the enclosing Compose layer pointing
+            // to that same input. Never treat a captured bitmap as a live node.
+            val stable = !sourceChanged && !sceneChanged && hasRetainedScene && usesRetainedNode
+            sharedDirectScene = retainCommands && !splitScene && video == null && usesRetainedNode
+            panel.sceneReady(true, signature, sourceChanged || sceneChanged || glasmioSourceDirty || forceCompositorFrame,
+                retained = stable && !glasmioSourceDirty,
+                inputOnly = stable && glasmioSourceDirty && hasLiveSharedInput())
+            sharedSceneUsesRetainedNode = usesRetainedNode
+        }
+        // Douyin owns the video bitmap through its adapter sampling path
 
         // pipeline; it is composited under the live scene in drawBackdropContent,
 
         // so it must survive the scene commit.
 
+        discardSoftwareSpare()
         backdrop?.recycle()
         backdrop = null
 
@@ -8023,6 +10397,7 @@ internal fun hasUsableBackdrop(): Boolean =
             nodes.clear()
 
             views.clear()
+            sceneAncestorsScratch.clear()
 
             sceneSweepInProgress = false
 
@@ -8038,34 +10413,18 @@ internal fun hasUsableBackdrop(): Boolean =
         }.getOrNull()
     }
 
+    internal fun retainedBackdropNodeForAdapter(view: View): RenderNode? =
+        runCatching { retainedRenderNodeField?.get(view) as? RenderNode }
+            .getOrNull()?.takeIf { it.hasDisplayList() }
+
     private fun viewRenderNode(view: View): RenderNode? {
 
-        if (targetAdapter?.allowRenderNodeRefresh != true) {
+        if (sharedGlass != null || targetAdapter?.allowRenderNodeRefresh != true || !view.isDirty) {
 
-            // JD's 新品 feed is drawn by an obfuscated custom renderer
-
-            // (currently d6.core.c40). updateDisplayListIfDirty() is not a
-
-            // passive getter for that renderer: invoking it again from our
-
-            // pre-draw backdrop pass makes its video-preview/card display list
-
-            // alternate between populated and empty. The actively playing
-
-            // video remains stable because it is composed separately.
-
-            //
-
-            // Reuse the RenderNode already produced by Android's normal draw
-
-            // traversal without recording a second display list for generic apps.
-
-            val retained = runCatching {
-                retainedRenderNodeField?.get(view) as? RenderNode
-            }.getOrNull()
-            if (retained?.hasDisplayList() == true || targetAdapter?.retainsExistingBackdropRenderNode == true) {
-                return retained
-            }
+            // Replaying JD's native preview renderer on a cache miss can
+            // alternate its display list between populated and empty.
+            retainedBackdropNodeForAdapter(view)?.let { return it }
+            if (targetAdapter?.retainsExistingBackdropRenderNode == true) return null
 
         }
 
@@ -8073,7 +10432,7 @@ internal fun hasUsableBackdrop(): Boolean =
 
             XposedHelpers.callMethod(view, "updateDisplayListIfDirty") as? RenderNode
 
-        }.getOrNull()
+        }.getOrNull()?.takeIf { it.hasDisplayList() }
 
     }
 
@@ -8081,6 +10440,110 @@ internal fun hasUsableBackdrop(): Boolean =
 
     private var outerRecordedWidth = 0
     private var outerRecordedHeight = 0
+
+    private val actionGlassNode get() = opticalNodes().obtain(OpticalLayer.ACTION_GLASS)
+    private var actionGlassShader: RuntimeShader? = null
+    private var actionGlassEffect: RenderEffect? = null
+    private class LocalGlassEffectKey(val config: GlassConfig, val width: Float, val height: Float,
+        val padding: Int, val tiltAt: Long, val mainRadius: Float, val hostHeight: Int, val blur: RenderEffect?)
+    private var actionGlassKey: LocalGlassEffectKey? = null
+    private val mainGlassNode get() = opticalNodes().obtain(OpticalLayer.MAIN_GLASS)
+    private val mainAmbientOutline get() = classicLighting().mainAmbientOutline
+    private val actionAmbientOutline get() = actionLighting().actionAmbientOutline
+    private val hiddenMainOutline get() = classicLighting().hiddenMainOutline
+    private val hiddenMaterialFillOutline get() = classicLighting().hiddenMaterialFillOutline
+    private var mainGlassShader: RuntimeShader? = null
+    private var mainGlassEffect: RenderEffect? = null
+    private var mainGlassKey: LocalGlassEffectKey? = null
+
+    /** The action's filter is not the whole bar filtered again under a tiny clip.
+     * Its padded local input, lens origin and safe sample rectangle agree. This
+     * prevents displaced rim samples from falling outside the filtered child's
+     * requested region and leaving only an unaffected window in the centre. */
+    private fun drawLocalActionGlass(canvas: Canvas, bounds: RectF, mainPanel: Boolean = false) {
+        if (!canvas.isHardwareAccelerated || !config.liquidGlassEnabled) {
+            drawOuterGlass(canvas)
+            return
+        }
+        val node = if (mainPanel) mainGlassNode else actionGlassNode
+        val shader = (if (mainPanel) mainGlassShader else actionGlassShader)
+            ?: createRuntimeShader(ROUNDED_RECT_REFRACTION_SHADER,
+                if (mainPanel) "detached-main" else "detached-action")?.also {
+                    if (mainPanel) mainGlassShader = it else actionGlassShader = it
+                }
+        if (shader == null) { drawOuterGlass(canvas); return }
+        val padding = backdropPaddingPx().roundToInt()
+        val w = (bounds.width().roundToInt() + padding * 2).coerceAtLeast(1)
+        val h = (bounds.height().roundToInt() + padding * 2).coerceAtLeast(1)
+        // Record the sampled pixels, not sharedOpticalBlurNode. drawSelection
+        // later re-records that mutable node at the MAIN panel's narrower size;
+        // drawRenderNode retains a reference, not a snapshot of those pixels.
+        // The right action must own its padded input and Gaussian blur, while
+        // still reusing the same captured bitmap.
+        expandedBackdropRect.set(0f, 0f, (width + padding * 2).toFloat(), (height + padding * 2).toFloat())
+        val inputs = if (mainPanel) localMainInputRecording else localActionInputRecording
+        val pureLiveInput = liveBackdropActive && liveBackdropNode.hasDisplayList() &&
+            appNavigationState?.videoBackdrop() == null &&
+            !(targetAdapter?.usesDirectOpticalBackdropMode == true && opticalSurfaceSurfacePipelineActive &&
+                backdrop?.let { !it.isRecycled } == true)
+        if (pureLiveInput) {
+            // This branch of drawBackdropContent is exactly one live node reference.
+            // Keep each action's own padded blur input; never alias the main-row filter.
+            recordIndicatorInput(node, liveBackdropNode, inputs, w, h,
+                -bounds.left, -bounds.top, 1f, 1f, 0f, 0f)
+        } else {
+            // Bitmap/video/adapter composition may change independently of geometry.
+            // Preserve its original recording cadence and source handoff.
+            inputs.clear()
+            val recording = node.beginRecording(w, h)
+            try {
+                recording.translate(-bounds.left, -bounds.top)
+                drawBackdropContent(recording, expandedBackdropRect)
+            } finally { node.endRecording() }
+        }
+        node.setPosition((bounds.left - padding).roundToInt(), (bounds.top - padding).roundToInt(),
+            (bounds.left - padding).roundToInt() + w, (bounds.top - padding).roundToInt() + h)
+        val mainRadius = if (mainPanel) outerCornerRadiusPx() else 0f
+        val oldKey = if (mainPanel) mainGlassKey else actionGlassKey
+        val boundsWidth = bounds.width()
+        val boundsHeight = bounds.height()
+        var effect = if (mainPanel) mainGlassEffect else actionGlassEffect
+        val blur = sharedOpticalBlurEffect
+        val materialChanged = oldKey == null || oldKey.config != config || oldKey.hostHeight != height
+        if (effect == null || materialChanged || oldKey == null || oldKey.width != boundsWidth ||
+            oldKey.height != boundsHeight || oldKey.padding != padding || oldKey.tiltAt != lastTiltOpticsAt ||
+            oldKey.mainRadius != mainRadius || oldKey.blur !== blur) {
+            val key = LocalGlassEffectKey(config, boundsWidth, boundsHeight, padding, lastTiltOpticsAt, mainRadius, height, blur)
+            if (compoundCollapseProgress == 0f || materialChanged || effect == null) {
+                setOuterLensMaterialUniforms(shader)
+                shader.setFloatUniform("detachedGeometry", 0f, 0f, 0f)
+            }
+            shader.setFloatUniform("size", boundsWidth, boundsHeight)
+            if (oldKey?.padding != padding || effect == null)
+                shader.setFloatUniform("offset", -padding.toFloat(), -padding.toFloat())
+            val radius = if (mainPanel) mainRadius else min(boundsWidth, boundsHeight) / 2f
+            shader.setFloatUniform("cornerRadii", radius, radius, radius, radius)
+            shader.setFloatUniform("safeSampleBounds", padding + 0.5f, padding + 0.5f,
+                padding + boundsWidth - 0.5f, padding + boundsHeight - 0.5f)
+            if (compoundCollapseProgress == 0f || materialChanged || oldKey?.tiltAt != lastTiltOpticsAt || effect == null) {
+                val strength = targetAdapter?.tiltRefractionStrength ?: io.github.offlineglass.rendering.PostureGlass.STRENGTH
+                shader.setFloatUniform("tiltBias",
+                    if (tiltRefractionEnabled && lastTiltOpticsX.isFinite()) -lastTiltOpticsX * strength else 0f,
+                    if (tiltRefractionEnabled && lastTiltOpticsY.isFinite()) -lastTiltOpticsY * strength else 0f)
+                io.github.offlineglass.rendering.PostureGlass.sync(shader, this, tiltRefractionEnabled)
+            }
+            val lens = RenderEffect.createRuntimeShaderEffect(shader, "content")
+            // reuseOpticalBlur describes the mutable main-row blur cache. Its
+            // immutable effect can be shared, but this action's input cannot.
+            effect = blur?.let {
+                RenderEffect.createChainEffect(lens, it)
+            } ?: lens
+            if (mainPanel) { mainGlassEffect = effect; mainGlassKey = key }
+            else { actionGlassEffect = effect; actionGlassKey = key }
+            node.setRenderEffect(effect)
+        }
+        canvas.drawRenderNode(node)
+    }
 
 internal fun drawOuterGlass(canvas: Canvas) {
 
@@ -8122,6 +10585,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
                 backdrop, expandedWidth, expandedHeight, outerRenderNode.hasDisplayList(),
             )
             val needsRecord = appNavigationState?.forceLiveBackdropFrame(selectedIndex) == true ||
+                (reuseOpticalBlur && config.liquidGlassEnabled && !sharedOpticalBlurPrepared) ||
                 outerRecordedWidth != expandedWidth || outerRecordedHeight != expandedHeight ||
                 (stateNeedsRecord ?: (!reusable || !outerRenderNode.hasDisplayList()))
 
@@ -8182,7 +10646,14 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
     private fun drawSelectionWithFade(canvas: Canvas, dark: Boolean) {
 
-        val fade = appNavigationState?.hostChromeAlpha(this, selectedIndex) ?: 1f
+        val navigation = appNavigationState
+        val selectionAlpha = navigation?.selectionVisibilityAlpha() ?: 1f
+        if (selectionAlpha <= 0f) {
+            renderedSelectionOutline.rewind()
+            indicatorArtworkSubmitted = false
+            return
+        }
+        val fade = (navigation?.hostChromeAlpha(this, selectedIndex) ?: 1f) * selectionAlpha
 
         if (fade >= 1f) {
 
@@ -8214,7 +10685,208 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
 
 
-    private fun drawSelection(canvas: Canvas, dark: Boolean) {
+    private val indicatorMaskPaint get() = classicLens().indicatorMaskPaint
+    private val indicatorOutsidePath get() = classicLens().indicatorOutsidePath
+    private val indicatorMaskBounds get() = classicLens().indicatorMaskBounds
+    private val indicatorInteractionLight get() = classicLens().indicatorInteractionLight
+    private fun supportsInsetTapOutline(): Boolean =
+        followsBottomBarMaterial && targetAdapter?.supportsInsetTapOutline != false &&
+            indicatorInteractionPolicy.expandsOnInteraction &&
+            indicatorInteractionPolicy.rendersSelectionLens && config.liquidGlassEnabled &&
+            !config.solidBarEnabled
+
+    private fun usesInsetRestingIndicator(): Boolean =
+        supportsInsetTapOutline()
+
+    private fun indicatorSmoothing(): Float = if (usesInsetRestingIndicator()) {
+        config.cornerSmoothing
+    }
+        else if (targetAdapter?.concentricIndicatorExpansion == true) -1f else io.github.offlineglass.rendering.BottomBarIndicatorStyle.indicatorCurve(
+        visualSlotCount(), pressProgress, targetAdapter?.indicatorCornerSmoothing ?:
+        if (targetAdapter?.continuousIndicatorMask == true)
+            -kotlin.math.abs(config.cornerSmoothing) else config.cornerSmoothing)
+
+    /** During the enlarged gesture lens, keep navigation artwork out of the
+     * refracted sample and paint it once at its stable foreground coordinates. */
+    private fun isIndicatorGestureExpanded(): Boolean =
+        indicatorInteractionPolicy.expandsOnInteraction && (touching || pressProgress > 0.001f)
+
+    /** Only the expanded bottom thumb is sharp; panels and the hidden glass keep their own material. */
+    private fun usesSharpExpandedIndicator(): Boolean =
+        followsBottomBarMaterial && config.liquidGlassEnabled && isIndicatorGestureExpanded()
+
+    private var indicatorLensContourWidth = Float.NaN
+    private var indicatorLensContourHeight = Float.NaN
+    private var indicatorLensContourRadius = Float.NaN
+    private var indicatorLensContourSmoothing = Float.NaN
+    private val indicatorLensContour get() = classicLens().indicatorLensContour
+    private var indicatorLensContourOrientation = 1f
+    private val indicatorEffectInputs get() = classicInputs().indicatorEffectInputs
+    private var retainedIndicatorLensEffect: RenderEffect? = null
+    private var retainedIndicatorBlur: RenderEffect? = null
+    private var retainedIndicatorBlurLens: RenderEffect? = null
+    private var retainedIndicatorBlurChain: RenderEffect? = null
+    private val indicatorInputRecording get() = classicInputs().indicatorInputRecording
+    private var collapseIndicatorEffectTracked = false
+    private var collapseIndicatorEffect: RenderEffect? = null
+    private val specularInputRecording get() = classicInputs().specularInputRecording
+    private val localMainInputRecording get() = classicInputs().localMainInputRecording
+    private val localActionInputRecording get() = classicInputs().localActionInputRecording
+    private val collapseBlurInputRecording get() = classicInputs().collapseBlurInputRecording
+    private val collapseHiddenInputRecording get() = classicInputs().collapseHiddenInputRecording
+    private val settledCollapseSceneInputs get() = classicInputs().settledCollapseSceneInputs
+    private var settledCollapseTabsEffect: RenderEffect? = null
+    private var settledCollapseBlurEffect: RenderEffect? = null
+    private var collapseHiddenEffect: RenderEffect? = null
+    private var collapseTabsCompositing: Boolean? = null
+    private var collapseBlurEffect: RenderEffect? = null
+
+    private fun clearIndicatorEffectCache() {
+        mountedClassicInputs?.indicatorEffectInputs?.clear()
+        submittedRestingOutline = null
+        retainedIndicatorLensEffect = null
+        retainedIndicatorBlur = null
+        retainedIndicatorBlurLens = null
+        retainedIndicatorBlurChain = null
+        collapseIndicatorEffectTracked = false
+        collapseIndicatorEffect = null
+    }
+
+    /** Keep live child RenderNode references; only the wrapper's transform is recorded here.
+     * Child content/blur/tint changes remain live and never wait for this key to change.
+     */
+    private fun recordIndicatorInput(node: RenderNode, source: RenderNode,
+        inputs: io.github.offlineglass.rendering.ExactRenderInputs,
+        w: Int, h: Int, centerX: Float, centerY: Float,
+        scaleX: Float, scaleY: Float, sourceX: Float, sourceY: Float,
+        foldIdentityTranslationKey: Boolean = false) {
+        inputs.set(0, w.toFloat()); inputs.set(1, h.toFloat())
+        inputs.set(4, scaleX); inputs.set(5, scaleY)
+        if (foldIdentityTranslationKey && scaleX == 1f && scaleY == 1f) {
+            // Keep the original recording (including its own clip and the
+            // original two Canvas transforms). Only compare the matrix key.
+            io.github.offlineglass.rendering.FeedCollapseScene.stageTranslationKey(
+                inputs, centerX, centerY, sourceX, sourceY,
+            )
+        } else {
+            inputs.set(2, centerX); inputs.set(3, centerY)
+            inputs.set(6, sourceX); inputs.set(7, sourceY)
+        }
+        if (node.hasDisplayList() && inputs.matches(source)) return
+        inputs.clear()
+        val recording = node.beginRecording(w, h)
+        try {
+            recording.translate(centerX, centerY)
+            recording.scale(1f / scaleX, 1f / scaleY)
+            recording.translate(-sourceX, -sourceY)
+            recording.drawRenderNode(source)
+        } finally {
+            node.endRecording()
+        }
+        inputs.commit(source)
+        perfNodeRecords++
+    }
+
+    private fun submitIndicatorEffect(effect: RenderEffect?) {
+        val collapsing = compoundCollapseProgress > 0f
+        if (!collapsing || !collapseIndicatorEffectTracked || collapseIndicatorEffect !== effect)
+            indicatorRenderNode.setRenderEffect(effect)
+        collapseIndicatorEffectTracked = collapsing
+        collapseIndicatorEffect = if (collapsing) effect else null
+    }
+
+    private fun syncIndicatorLensContour(shader: RuntimeShader, w: Float, h: Float, radius: Float) {
+        io.github.offlineglass.rendering.PostureGlass.sync(shader, this, tiltRefractionEnabled)
+        val matchesSelection = w == selectionRect.width() && h == selectionRect.height()
+        val settledCircle = compoundCircleProgress >= 1f && matchesSelection
+        val smoothing = if (settledCircle) 0f else indicatorSmoothing()
+        val rest = if (usesInsetRestingIndicator() && matchesSelection && !settledCircle) {
+            prepareSelectionOutline(radius)
+            restingOutline
+        } else null
+        val local = rest != null && indicatorVerticalSpring != null && insetActiveOutset > 0.001f &&
+            localExpandedBase === rest && localExpandedOutset == insetActiveOutset
+        val contourWidth = if (local) insetBaseWidth + 2f * insetActiveOutset else w
+        val contourHeight = if (local) insetBaseHeight + 2f * insetActiveOutset else h
+        if (indicatorLensContourWidth != contourWidth || indicatorLensContourHeight != contourHeight ||
+            indicatorLensContourRadius != radius || indicatorLensContourSmoothing != smoothing ||
+            measuredRestingOutline !== rest) {
+            val path = Path().apply {
+                if (local) {
+                    set(localExpandedInset)
+                    offset(insetActiveOutset, insetActiveOutset)
+                } else if (settledCircle) {
+                    // Match the visible inset circle, not the previous frame's
+                    // retained continuous corner. Keep the same lens recipe.
+                    addOval(0f, 0f, w, h, Path.Direction.CW)
+                } else if (rest != null) {
+                    set(selectionPath)
+                    offset(-selectionRect.left, -selectionRect.top)
+                } else setBottomBarSquircle(RectF(0f, 0f, w, h), radius, smoothing)
+            }
+            measuredRestingOutline = rest
+            val measure = android.graphics.PathMeasure(path, true)
+            val pathLength = measure.length
+            val point = FloatArray(2)
+            val indicatorLensContour = this.indicatorLensContour
+            for (i in 0 until 64) {
+                measure.getPosTan(pathLength * i / 64f, point, null)
+                indicatorLensContour[i * 2] = point[0]
+                indicatorLensContour[i * 2 + 1] = point[1]
+            }
+            var area = 0f
+            for (i in 0 until 64) {
+                val j = (i + 1) % 64
+                area += indicatorLensContour[i * 2] * indicatorLensContour[j * 2 + 1] -
+                    indicatorLensContour[j * 2] * indicatorLensContour[i * 2 + 1]
+            }
+            indicatorLensContourOrientation = if (area >= 0f) 1f else -1f
+            boundedContourBounds?.update(indicatorLensContour)
+            boundedContourRevision++
+            indicatorLensContourWidth = contourWidth
+            indicatorLensContourHeight = contourHeight
+            indicatorLensContourRadius = radius
+            indicatorLensContourSmoothing = smoothing
+        }
+        val uniforms = exactBloomWork?.getOrPut(shader) {
+            io.github.offlineglass.rendering.ExactOpticalUniformCache(shader)
+        }
+        if (uniforms != null) {
+            uniforms.floats("continuousShape", 1f)
+            uniforms.floats("shapeOrientation", indicatorLensContourOrientation)
+            uniforms.array("shapePoints", indicatorLensContour)
+        } else {
+            shader.setFloatUniform("continuousShape", 1f)
+            shader.setFloatUniform("shapeOrientation", indicatorLensContourOrientation)
+            shader.setFloatUniform("shapePoints", indicatorLensContour)
+        }
+        // Submit acceleration data with the same point-array generation, separately for every shader.
+        // Old/non-opted-in shaders have no added uniforms and are untouched.
+        val submitted = boundedContourShaders?.get(shader)
+        if (boundedContourShaders != null && boundedContourBounds != null &&
+            submitted != null && submitted != boundedContourRevision) {
+            shader.setFloatUniform("contourSearchEnabled", 0f)
+            shader.setFloatUniform("contourGroupBounds", boundedContourBounds.boxes)
+            shader.setFloatUniform("contourSearchEnabled", if (boundedContourBounds.isEnabled) 1f else 0f)
+            boundedContourShaders[shader] = boundedContourRevision
+        }
+    }
+
+    private fun drawSelection(canvas: Canvas, dark: Boolean) =
+        traceOpticalWork("LiquidTab.SelectionCPU") { drawSelectionContent(canvas, dark) }
+
+    private fun drawSelectionContent(canvas: Canvas, dark: Boolean) {
+        renderedSelectionOutline.rewind()
+        indicatorArtworkSubmitted = false
+
+        // Within this draw only, clip, fill and AA mask can share one outline.
+        // Do not retain it across frames or across native-indicator drawing.
+        val reuseSelectionOutline = targetAdapter?.key == "xhs" ||
+            (targetAdapter?.foregroundUsesRenderedSelectionOutline == true && usesInsetRestingIndicator())
+        var selectionOutlineReady = false
+        // Legal stops and the hidden source row use the main panel width.
+        // The enlarged lens itself must overhang either end without a hard clip.
+        updateRestingTint()
 
         // Selection bars (file manager action mode) render the liquid glass
 
@@ -8224,40 +10896,111 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         if (slotCount <= 0 || width <= 0) return
 
-        val slotWidth = tabWidthPx()
+        val horizontalPadding = 4f * density * (targetAdapter?.indicatorInsetScale ?: 1f)
 
-        val horizontalPadding = 4f * density
+        val naturalSlotWidth = if (targetAdapter?.foregroundUsesRenderedSelectionOutline == true &&
+            horizontalPadding == 4f * density) tabWidthPx() else
+            (((adapterBarLayout()?.mainWidth ?: width.toFloat()) - 2f * horizontalPadding).coerceAtLeast(1f) /
+                visualSlotCount().coerceAtLeast(1))
 
-        val centerX = horizontalPadding + (indicatorPosition + 0.5f) * slotWidth
+        val position = if (adapterBarLayout() != null) indicatorPosition.coerceIn(0f, (visualSlotCount() - 1).toFloat()) else indicatorPosition
+        val naturalCenter = horizontalPadding + (position + 0.5f) * naturalSlotWidth
+        val feedLayout = if (usesFeedCollapseGeometry) adapterBarLayout() else null
+        val indicatorGeometry = traceOpticalWork("LiquidTab.Selection.GeometryLookup") {
+            if (feedLayout != null) {
+                val slots = visualSlotCount().coerceAtLeast(1).toFloat()
+                val edge = io.github.offlineglass.hook.navigation.EdgeNavigationCollapse
+                return@traceOpticalWork edge.selectedCenter(feedLayout, (position + .5f) / slots, horizontalPadding) to
+                    edge.selectedWidth(feedLayout, slots, horizontalPadding)
+            }
+            val adaptive = activeTopBarTabs()?.indicator(naturalCenter, naturalSlotWidth, width, horizontalPadding)
+            appNavigationState?.indicatorHorizontalGeometry(adaptive?.first ?: naturalCenter,
+                adaptive?.second ?: naturalSlotWidth) ?: adaptive
+        }
+        val slotWidth = indicatorGeometry?.second ?: naturalSlotWidth
+        val centerX = indicatorGeometry?.first ?: naturalCenter
 
         val navCenterY: Float
 
         val navHeight: Float
 
-        val adapterNavigationGeometry = appNavigationState?.navigationBarGeometry()
-        if (adapterNavigationGeometry != null) {
+        val adapterNavigationGeometry = traceOpticalWork("LiquidTab.Selection.GeometryLookup") {
+            appNavigationState?.navigationBarGeometry()
+        }
+        if (adapterNavigationGeometry != null && (compoundCollapseProgress == 0f || animatedPanelCornerExtent != null)) {
             navCenterY = adapterNavigationGeometry.centerY()
             navHeight = adapterNavigationGeometry.height()
+        } else if (compoundCollapseProgress > 0f) {
+            navCenterY = compoundMainRect.centerY()
+            navHeight = compoundMainRect.height()
 
         } else {
 
             navCenterY = height / 2f
 
-            navHeight = height.toFloat()
+            navHeight = adapterBarLayout()?.mainHeight ?: height.toFloat()
 
         }
 
-        val centerY = navCenterY
+        // One translated geometry feeds the visible path, lens node, rim and
+        // foreground mask. The panel, hidden source and native artwork stay fixed.
+        val expandedFraction = 1f - compoundCollapseProgress
+        val dragVerticalOffset = if (config.liquidGlassEnabled && !config.solidBarEnabled)
+            indicatorVerticalOffset * expandedFraction else 0f
+        // Half the extension shifts the pivot, keeping the opposite edge at
+        // its translated position. Reuse the lens's existing inverse transform.
+        val verticalExtension = dragVerticalOffset * 0.5f
+        val centerY = navCenterY + dragVerticalOffset + verticalExtension * 0.5f
+        if (indicatorVerticalSpring != null && io.github.offlineglass.BuildConfig.DEBUG &&
+            android.os.Trace.isEnabled()) {
+            android.os.Trace.setCounter("LiquidTab.Selection.VerticalOffsetMilliPx",
+                (dragVerticalOffset * 1000f).toLong())
+        }
 
-        val baseHalfWidth = slotWidth.coerceAtLeast(1f) / 2f
+        var baseHalfWidth = slotWidth.coerceAtLeast(1f) / 2f
 
-        val baseHalfHeight = (navHeight - 8f * density).coerceAtLeast(1f) / 2f
+        var baseHalfHeight = (navHeight - 2f * horizontalPadding).coerceAtLeast(1f) / 2f
+        insetBaseWidth = baseHalfWidth * 2f
+        insetBaseHeight = baseHalfHeight * 2f
 
-        val velocity = indicatorVelocity / 10f
+        val expands = indicatorInteractionPolicy.expandsOnInteraction
+        val velocity = if (expands) indicatorVelocity / 10f else 0f
 
-        val scaleX = indicatorScaleX / (1f - (velocity * 0.75f).coerceIn(-0.2f, 0.2f))
+        var scaleX = if (expands) indicatorScaleX / (1f - (velocity * 0.75f).coerceIn(-0.2f, 0.2f)) else 1f
 
-        val scaleY = indicatorScaleY * (1f - (velocity * 0.25f).coerceIn(-0.2f, 0.2f))
+        var scaleY = if (expands) indicatorScaleY * (1f - (velocity * 0.25f).coerceIn(-0.2f, 0.2f)) else 1f
+        insetActiveOutset = if (expands && usesInsetRestingIndicator())
+            io.github.offlineglass.rendering.BottomBarDynamics.indicatorOutset(insetBaseHeight, indicatorScaleY) *
+                expandedFraction else 0f
+        if (expands && (usesInsetRestingIndicator() || targetAdapter?.concentricIndicatorExpansion == true)) {
+            // Parallel expansion, not anisotropic scaling of a completed pill:
+            // width, height and radius gain the same radial outset. Corner
+            // centres stay fixed and the optical input remains host-local.
+            val outset = if (usesInsetRestingIndicator()) insetActiveOutset else
+                baseHalfHeight * (indicatorScaleY - 1f) * (targetAdapter?.concentricIndicatorExpansionGain ?: 1f) *
+                    expandedFraction
+            baseHalfWidth += outset
+            baseHalfHeight += outset
+            // Preserve transient velocity-driven stretch after the parallel
+            // expansion. At zero velocity these return to exactly 1, retaining
+            // the concentric steady outline without making the drag rigid.
+            scaleX = io.github.offlineglass.rendering.BottomBarDynamics.stretchX(indicatorVelocity)
+            scaleY = io.github.offlineglass.rendering.BottomBarDynamics.stretchY(indicatorVelocity)
+        } else if (expands && followsBottomBarMaterial && targetAdapter?.supportsInsetTapOutline == false) {
+            // Match the common outward growth in pixels without using its Path
+            // offset. Keep these adapters' legacy rounded mask and optical input.
+            val outset = (baseHalfHeight * (indicatorScaleY - 1f)).coerceAtLeast(0f)
+            scaleX = (1f + outset / baseHalfWidth) *
+                io.github.offlineglass.rendering.BottomBarDynamics.stretchX(indicatorVelocity)
+            scaleY = (1f + outset / baseHalfHeight) *
+                io.github.offlineglass.rendering.BottomBarDynamics.stretchY(indicatorVelocity)
+        }
+
+        if (compoundCollapseProgress > 0f) {
+            scaleX = 1f + (scaleX - 1f) * expandedFraction
+            scaleY = 1f + (scaleY - 1f) * expandedFraction
+        }
+        scaleY += abs(verticalExtension) / (2f * baseHalfHeight)
 
         val visualLeft = centerX - baseHalfWidth * scaleX
 
@@ -8293,7 +11036,30 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         )
 
-        val radius = selectionRect.height() * (config.cornerRadiusPercent / 100f)
+        val radius = if (usesInsetRestingIndicator()) {
+            // Resting slots already share the same horizontal and vertical inset.
+            // Use the panel's effective radius minus that inset on all four slots.
+            val panelWidth = adapterBarLayout()?.mainWidth ?: width.toFloat()
+            val panelRadius = outerCornerRadiusPx().coerceAtMost(min(panelWidth, navHeight) / 2f)
+            (panelRadius - horizontalPadding).coerceIn(0f, min(selectionRect.width(), selectionRect.height()) / 2f)
+        } else selectionRect.height() * (config.cornerRadiusPercent / 100f)
+
+        if (glasmioColdRequest.value == null && !touching && abs(indicatorPosition - dragTarget) <= 0.001f &&
+            !pressSpring.isRunning && !scaleXSpring.isRunning && !scaleYSpring.isRunning)
+            coldTapMotionGate?.onSettledFrameDrawn()
+
+        if (usesDetachedDirectSelectionFill()) {
+            opticalSurfaceNativeIndicatorView?.visibility = View.INVISIBLE
+            prepareSelectionOutline(radius)
+            renderedSelectionTransform.setScale(scaleX, scaleY, centerX, centerY)
+            selectionPath.transform(renderedSelectionTransform, renderedSelectionOutline)
+            val accent = if (config.customAccentEnabled) config.customAccentColor else Color.WHITE
+            val tintScale = (targetAdapter?.restingIndicatorTintScale(config) ?: 1f).coerceIn(0f, 1f)
+            fillPaint.color = indicatorFill(dark, accent, 0.10f * tintScale)
+            drawRestingIndicatorFill(canvas, renderedSelectionOutline, dark)
+            selectionRect.set(visualLeft, visualTop, visualRight, visualBottom)
+            return
+        }
 
         syncOpticalSurfaceNativeIndicator(
 
@@ -8315,15 +11081,79 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         val transformedLayer = canvas.save()
 
+        val clipSampledNavigation = appNavigationState?.clipsSampledNavigationToIndicator() == true &&
+            usesInsetRestingIndicator()
+        if (clipSampledNavigation) {
+            prepareSelectionOutline(radius)
+            renderedSelectionTransform.setScale(scaleX, scaleY, centerX, centerY)
+            selectionPath.transform(renderedSelectionTransform, renderedSelectionOutline)
+        }
+
         canvas.scale(scaleX, scaleY, centerX, centerY)
+        val fillOnly = appNavigationState?.drawsSelectionFillOnly() == true
+        val opticalFraction = if (fillOnly) 0f else
+            (appNavigationState?.selectionOpticalFraction() ?: 1f).coerceIn(0f, 1f)
+        if (opticalFraction < 1f) {
+            // Blend the resting material and the current optical scene locally.
+            val accent = if (config.customAccentEnabled) config.customAccentColor else Color.WHITE
+            val tintScale = (targetAdapter?.restingIndicatorTintScale(config) ?: 1f).coerceIn(0f, 1f)
+            fillPaint.color = indicatorFill(dark, accent, 0.10f * tintScale * (1f - opticalFraction))
+            prepareSelectionOutline(radius)
+            drawRestingIndicatorFill(canvas, selectionPath, dark)
+            if (opticalFraction <= 0f) {
+                canvas.restoreToCount(transformedLayer)
+                return
+            }
+        }
+        val opticalLayer = if (opticalFraction < 1f)
+            canvas.saveLayerAlpha(
+                selectionRect.left - 32f * density, selectionRect.top - 32f * density,
+                selectionRect.right + 32f * density, selectionRect.bottom + 32f * density,
+                (opticalFraction * 255f).roundToInt(),
+            ) else -1
+        val drawInteractionLighting = config.indicatorInteractionLightEnabled ||
+            !isIndicatorGestureExpanded()
+        if (config.indicatorInteractionLightEnabled) traceOpticalWork("LiquidTab.Selection.OuterLight") {
+            val outline = if (usesInsetRestingIndicator() && pressProgress > 0.001f) {
+                prepareSelectionOutline(radius)
+                selectionPath
+            } else null
+            indicatorInteractionLight.outer(canvas, selectionRect, radius, density, dark, pressProgress, outline)
+        }
+        val continuousMask = indicatorInteractionPolicy.rendersSelectionLens &&
+            targetAdapter?.continuousIndicatorMask == true
+        val indicatorLayer = if (continuousMask) traceOpticalWork("LiquidTab.Selection.MaskLayer") {
+            indicatorMaskBounds.set(selectionRect)
+            indicatorMaskBounds.inset(-2f, -2f)
+            // saveLayer bounds describe an allocation, not an output clip.
+            // The source now contains the full resting panel. Keep its replay
+            // and the DST_OUT eraser local so neither can replace the already
+            // painted panel/action outside this lens on hardware canvases.
+            // Only output is clipped: sampled-node blur padding stays intact.
+            canvas.clipRect(indicatorMaskBounds)
+            canvas.saveLayer(indicatorMaskBounds, null)
+        } else -1
+
 
 
 
         val runtime = indicatorLensShader
+        val hybridScene = usesOpticalSurfaceHybridBackdrop()
+        val pageBackdropAvailable = hasUsableBackdrop()
+        val artworkOnlyLens = !pageBackdropAvailable && config.liquidGlassEnabled &&
+            appNavigationState?.usesArtworkOnlyIndicatorLens == true
+        val continuousReturn = continuousIndicatorReturnEnabled()
+        val showHiddenTabs = appNavigationState?.drawHiddenTabsInIndicatorScene(hybridScene) ?: !hybridScene
+        val continuousGlassSource = continuousReturn && showHiddenTabs && !hybridScene &&
+            !opticalSurfaceSurfacePipelineActive
 
-        if (!config.solidBarEnabled && hasUsableBackdrop() && canvas.isHardwareAccelerated &&
+        // Fixed-size top channels use the already rendered panel as their glass.
+        // Skip hidden-row recording, sampled specular, combined scene and extra lens.
+        if (indicatorInteractionPolicy.rendersSelectionLens &&
+            !config.solidBarEnabled && (pageBackdropAvailable || artworkOnlyLens) && canvas.isHardwareAccelerated &&
 
-            (!usesOpticalSurfaceHybridBackdrop() || targetAdapter?.usesDirectOpticalBackdropMode == true)
+            (!usesOpticalSurfaceHybridBackdrop() || targetAdapter?.usesDirectOpticalBackdropMode == true ||
+                targetAdapter?.samplesPanelHighlightInIndicator == true)
 
         ) {
 
@@ -8333,7 +11163,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 val scenePaddingInt = scenePadding.roundToInt()
 
-                val sceneWidth = width + scenePaddingInt * 2
+                val sceneWidth = (adapterBarLayout()?.mainRight?.roundToInt() ?: width) + scenePaddingInt * 2
 
                 val sceneHeight = height + scenePaddingInt * 2
 
@@ -8354,16 +11184,139 @@ internal fun drawOuterGlass(canvas: Canvas) {
                     backdrop, navigationSnapshot, navigationSnapshotSignature, sceneWidth, sceneHeight,
                     dark, indicatorCombinedNode.hasDisplayList(),
                 )
-                val combinedNeedsRecord = if (!reusableScene) true
-                    else stateNeedsRecord ?: !indicatorCombinedNode.hasDisplayList()
+                val suppressSampleTint = touching || (pressProgress > 0.001f && !returningRestingTint)
+                val gestureExpandedForScene = isIndicatorGestureExpanded()
+                val continuousSample = continuousGlassSource ||
+                    (usesInsetRestingIndicator() && targetAdapter?.insetTapArtworkForegroundOnly == true)
+                // The unfiltered underlay stays stable during the handoff; the
+                // retained blurred panel fades in using the existing release clock.
+                val sharpExpandedIndicator = usesSharpExpandedIndicator()
+                val sharpUnderlay = sharpExpandedIndicator ||
+                    (followsBottomBarMaterial && (gestureExpandedForScene || continuousReturn) && !continuousSample)
+                val trialPanelMix = if (continuousReturn)
+                    io.github.offlineglass.rendering.IndicatorReturnPolicy.mix(
+                        restingTintProgress, touching, returningRestingTint,
+                        outerRenderNode.hasDisplayList())
+                    else 0f
+                val retainReturn = !continuousSample && reusableScene && continuousReturn && showHiddenTabs &&
+                    returningRestingTint && !touching && restingTintProgress < 1f &&
+                    tabsBackdropEffect != null && appNavigationState?.retainsIndicatorReturnLayers == true
+                val returnLayers = if (retainReturn) {
+                    indicatorReturnLayers ?: IndicatorReturnLayers().also { indicatorReturnLayers = it }
+                } else null
+                // Keep navigation artwork in the enlarged pill's optical
+                // source. The pill's posture vector is frozen during gestures
+                // below, so sampled icons/labels refract without drifting.
+                val includeNavigationInIndicator = showHiddenTabs &&
+                    (appNavigationState?.includeNavigationInIndicatorScene(
+                        opticalSurfaceSurfacePipelineActive,
+                    ) ?: !opticalSurfaceSurfacePipelineActive)
+                val cacheSettledCollapse = targetAdapter?.reuseSettledCollapseScene == true &&
+                    compoundCollapseProgress == 1f && liveBackdropActive && liveBackdropNode.hasDisplayList() &&
+                    !opticalSurfaceSurfacePipelineActive && appNavigationState?.videoBackdrop() == null &&
+                    !artworkOnlyLens && !touching && pressProgress <= 0.001f && !gestureExpandedForScene &&
+                    !clipSampledNavigation && !retainReturn && tabsBackdropEffect != null
+                val settledSceneMatches = if (cacheSettledCollapse) {
+                    settledCollapseSceneInputs.set(0, sceneWidth.toFloat())
+                    settledCollapseSceneInputs.set(1, sceneHeight.toFloat())
+                    settledCollapseSceneInputs.set(2, compoundMainRect.width())
+                    settledCollapseSceneInputs.set(3, compoundMainRect.height())
+                    settledCollapseSceneInputs.set(4, if (dark) 1f else 0f)
+                    settledCollapseSceneInputs.set(5, selectedIndex.toFloat())
+                    settledCollapseSceneInputs.set(6, resources.displayMetrics.scaledDensity)
+                    settledCollapseSceneInputs.set(7, if (sharpUnderlay) 1f else 0f)
+                    settledCollapseSceneInputs.set(8, navigationOpticalMix())
+                    settledCollapseSceneInputs.matches(config) && indicatorCombinedNode.hasDisplayList() &&
+                        settledCollapseTabsEffect === tabsBackdropEffect &&
+                        settledCollapseBlurEffect === sharedOpticalBlurEffect
+                } else {
+                    mountedClassicInputs?.settledCollapseSceneInputs?.clear()
+                    settledCollapseTabsEffect = null
+                    settledCollapseBlurEffect = null
+                    false
+                }
+                val combinedNeedsRecord = if (clipSampledNavigation ||
+                    combinedIndicatorContinuousSample != continuousSample ||
+                    combinedIndicatorNavigationClipped != clipSampledNavigation ||
+                    (!reusableScene && !settledSceneMatches) || combinedRetainedReturn != retainReturn ||
+                    (followsBottomBarMaterial &&
+                        combinedIndicatorGestureExpanded != gestureExpandedForScene) ||
+                    (!retainReturn && continuousReturn && combinedIndicatorPanelMix != trialPanelMix) ||
+                    combinedIndicatorTintSuppressed != suppressSampleTint ||
+                    (!retainReturn && combinedIndicatorRestingTint != restingTintProgress) ||
+                    combinedIndicatorNavigationIncluded != includeNavigationInIndicator ||
+                    (targetAdapter?.insetTapArtworkForegroundOnly == true &&
+                        combinedIndicatorNavigationMix != navigationOpticalMix())) true
+                    else if (settledSceneMatches) false else stateNeedsRecord ?: !indicatorCombinedNode.hasDisplayList()
 
                 if (combinedNeedsRecord) {
-
+                    if (io.github.offlineglass.BuildConfig.DEBUG && targetAdapter?.key == "xhs" && android.os.Trace.isEnabled()) {
+                        val reason = if (!reusableScene) "ReuseDisabled" else "Invalidation"
+                        traceOpticalWork("LiquidTab.Selection.RecordReason." + reason) {}
+                    }
+                    traceOpticalWork("LiquidTab.Selection.BackgroundRecord") {
                     perfNodeRecords++
 
                     val combinedCanvas = indicatorCombinedNode.beginRecording(sceneWidth, sceneHeight)
 
-                    drawBackdropContent(combinedCanvas, expandedBackdropRect)
+                    // A composed panel is a different optical input, not just
+                    // another tint. Blend it during release instead of replacing
+                    // the complete scene on the last spring frame (WeChat).
+                    val panelBackdropMix = if (continuousSample) {
+                        0f
+                    } else if (continuousReturn) {
+                        trialPanelMix
+                    } else if (!touching && returningRestingTint &&
+                        appNavigationState?.indicatorUsesPanelBackdrop() == true &&
+                        outerRenderNode.hasDisplayList()) {
+                        restingTintProgress * (1f - pressProgress.coerceIn(0f, 1f))
+                    } else 0f
+                    // Keep this underneath even at mix=1: the resting panel is
+                    // transparent outside its outline while the lens may still
+                    // be shrinking beyond it. Dropping it exposes a blank rim.
+                    if (!artworkOnlyLens && (continuousReturn || panelBackdropMix < 1f)) {
+                        // Leave the lower scene fully covered. Fading BOTH layers
+                        // with SRC_OVER produces only 75% coverage at the midpoint.
+                        // The underlay is the first draw into a fresh node. A fully
+                        // opaque isolation layer here copies the same pixels twice.
+                        val layer = if (continuousReturn ||
+                            (compoundCollapseProgress > 0f && panelBackdropMix == 0f)) -1 else combinedCanvas.saveLayerAlpha(0f, 0f,
+                            sceneWidth.toFloat(), sceneHeight.toFloat(),
+                            ((1f - panelBackdropMix) * 255f).toInt())
+                        // A raised thumb refracts the raw feed outside the
+                        // hidden material. Inside that row keep the live blur.
+                        drawSharedOpticalBackdrop(combinedCanvas, expandedBackdropRect,
+                            forceBlur = config.blurRadius > 0f,
+                            skipBlur = sharpUnderlay)
+                        if (layer >= 0) combinedCanvas.restoreToCount(layer)
+                    }
+                    if (tabsBackdropNode.alpha != 1f) tabsBackdropNode.alpha = 1f
+                    if (collapseTabsCompositing != retainReturn) {
+                        tabsBackdropNode.setUseCompositingLayer(retainReturn, null)
+                        collapseTabsCompositing = retainReturn
+                    }
+                    if (returnLayers != null) {
+                        val panel = returnLayers.panel
+                        if (!panel.hasDisplayList() || panel.width != sceneWidth ||
+                            panel.height != sceneHeight || returnLayers.panelPadding != scenePaddingInt) {
+                            returnLayers.panelPadding = scenePaddingInt
+                            panel.setPosition(0, 0, sceneWidth, sceneHeight)
+                            val panelCanvas = panel.beginRecording(sceneWidth, sceneHeight)
+                            panelCanvas.translate(scenePaddingInt.toFloat(), scenePaddingInt.toFloat())
+                            panelCanvas.drawRenderNode(outerRenderNode)
+                            panel.endRecording()
+                        }
+                        combinedCanvas.drawRenderNode(panel)
+                    } else if (panelBackdropMix > 0f) {
+                        val layer = combinedCanvas.saveLayerAlpha(0f, 0f,
+                            sceneWidth.toFloat(), sceneHeight.toFloat(),
+                            (panelBackdropMix * 255f).toInt())
+                        combinedCanvas.save()
+                        combinedCanvas.translate(scenePaddingInt.toFloat(), scenePaddingInt.toFloat())
+                        combinedCanvas.drawRenderNode(outerRenderNode)
+                        combinedCanvas.restore()
+                        combinedCanvas.restoreToCount(layer)
+                    }
 
         // The promotion page already keeps a live, native-blurred navigation row
 
@@ -8371,10 +11324,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         // lens duplicates the static foreground icons (especially while dragging).
 
-        val showHiddenTabs = appNavigationState?.drawHiddenTabsInIndicatorScene(
-            usesOpticalSurfaceHybridBackdrop(),
-        ) ?: !usesOpticalSurfaceHybridBackdrop()
-        if (showHiddenTabs) {
+        if (showHiddenTabs || targetAdapter?.samplesPanelHighlightInIndicator == true) {
 
             drawHiddenTabsBackdrop(
 
@@ -8388,15 +11338,37 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 sceneHeight,
 
-                includeNavigation = appNavigationState?.includeNavigationInIndicatorScene(
-                    opticalSurfaceSurfacePipelineActive,
-                ) ?: !opticalSurfaceSurfacePipelineActive,
+                includeNavigation = includeNavigationInIndicator,
+                includeBackdrop = !artworkOnlyLens && showHiddenTabs &&
+                    (continuousGlassSource || (!continuousSample && (retainReturn || panelBackdropMix < 1f))),
+                backdropAlpha = 1f - panelBackdropMix,
+                returnLayers = returnLayers,
+                preserveRestingTint = continuousReturn || appNavigationState?.persistentRestingIndicatorFill == true,
+                navigationInputClip = if (clipSampledNavigation) renderedSelectionOutline else null,
+                continuousSample = continuousSample,
+                boundedMaterialFill = continuousGlassSource,
+                boundHiddenBlur = continuousGlassSource && sharpExpandedIndicator && config.blurRadius > 0f,
 
             )
 
         }
 
                     indicatorCombinedNode.endRecording()
+                    }
+                    if (cacheSettledCollapse) {
+                        settledCollapseSceneInputs.commit(config)
+                        settledCollapseTabsEffect = tabsBackdropEffect
+                        settledCollapseBlurEffect = sharedOpticalBlurEffect
+                    }
+                    combinedIndicatorTintSuppressed = suppressSampleTint
+                    combinedIndicatorRestingTint = restingTintProgress
+                    combinedIndicatorNavigationIncluded = includeNavigationInIndicator
+                    combinedIndicatorNavigationClipped = clipSampledNavigation
+                    combinedIndicatorContinuousSample = continuousSample
+                    combinedIndicatorNavigationMix = navigationOpticalMix()
+                    combinedIndicatorGestureExpanded = gestureExpandedForScene
+                    combinedIndicatorPanelMix = trialPanelMix
+                    combinedRetainedReturn = retainReturn
 
                     if (reusableScene) {
                         appNavigationState?.onCombinedIndicatorSceneRecorded(
@@ -8405,8 +11377,21 @@ internal fun drawOuterGlass(canvas: Canvas) {
                     }
 
                 }
+                if (returnLayers != null) {
+                    // A posture/effect change updates the filter without replaying
+                    // capture or navigation recording just to animate opacity.
+                    returnLayers.updateHiddenEffect(tabsBackdropNode, tabsBackdropEffect)
+                    val mixChanged = returnLayers.applyMix(tabsBackdropNode, trialPanelMix,
+                        io.github.offlineglass.rendering.IndicatorReturnPolicy.mix(
+                            restingTintProgress, touching, returningRestingTint, true))
+                    if (mixChanged && !combinedNeedsRecord) perfRetainedMixOnly++
+                }
 
 
+
+                val separateSpecular = (followsBottomBarMaterial || targetAdapter?.samplesPanelHighlightInIndicator == true) &&
+                    config.liquidGlassEnabled && config.outlineEnabled && pressProgress > .001f &&
+                    recordSampledIndicatorFinish(scenePadding, sceneWidth, sceneHeight, dark)
 
                 // Apply the lens to a pill-sized layer so the transformed
 
@@ -8434,12 +11419,6 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
 
 
-                indicatorRenderNode.setPosition(nodeLeft, nodeTop, nodeRight, nodeBottom)
-
-                perfNodeRecords++
-
-                val recordingCanvas = indicatorRenderNode.beginRecording(nodeWidth, nodeHeight)
-
                 // miuix-blur's LayerBackdrop applies the inverse of
 
                 // drawBackdrop.layerBlock before capturing each backdrop.
@@ -8458,21 +11437,13 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 val localCenterY = centerY - nodeTop
 
-                recordingCanvas.translate(localCenterX, localCenterY)
 
-                recordingCanvas.scale(1f / scaleX, 1f / scaleY)
-
-                recordingCanvas.translate(
-
-                    -(centerX + scenePaddingInt),
-
-                    -(centerY + scenePaddingInt),
-
-                )
-
-                recordingCanvas.drawRenderNode(indicatorCombinedNode)
-
-                indicatorRenderNode.endRecording()
+                if (separateSpecular) {
+                    sampledSpecularLens.setPosition(nodeLeft, nodeTop, nodeRight, nodeBottom)
+                    recordIndicatorInput(sampledSpecularLens, sampledSpecularSource, specularInputRecording,
+                        nodeWidth, nodeHeight, localCenterX, localCenterY, scaleX, scaleY,
+                        centerX + scenePaddingInt, centerY + scenePaddingInt)
+                }
 
                 val hybridBackdrop = usesOpticalSurfaceHybridBackdrop()
 
@@ -8484,9 +11455,12 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 // lens at rest to preserve liquid refraction and dispersion.
 
-                val lensProgress = if (!config.liquidGlassEnabled) {
+                val lensProgress = if (!config.liquidGlassEnabled || suppressDirectSelectionLens()) {
 
                     0f
+
+                } else if (config.simplifyTabSwitch && directSelectionSlide && !touching && !hybridBackdrop) {
+                    0.35f
 
                 } else if (hybridBackdrop) {
 
@@ -8506,13 +11480,16 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 }
 
+                traceOpticalWork("LiquidTab.Selection.InputPrepare") {
+                    indicatorRenderNode.setPosition(nodeLeft, nodeTop, nodeRight, nodeBottom)
+                    recordIndicatorInput(indicatorRenderNode, indicatorCombinedNode, indicatorInputRecording,
+                        nodeWidth, nodeHeight, localCenterX, localCenterY, scaleX, scaleY,
+                        centerX + scenePaddingInt, centerY + scenePaddingInt,
+                        foldIdentityTranslationKey = compoundCollapseProgress > 0f)
+                }
+
+                traceOpticalWork("LiquidTab.Selection.EffectPrepare") {
                 if (runtime != null && lensProgress > 0.001f) {
-
-                    runtime.setFloatUniform("size", selectionRect.width(), selectionRect.height())
-
-                    runtime.setFloatUniform("offset", -localPaddingX, -localPaddingY)
-
-                    runtime.setFloatUniform("cornerRadii", radius, radius, radius, radius)
 
                     val refractionHeight = if (hybridBackdrop) {
 
@@ -8534,30 +11511,114 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                     }
 
-                    runtime.setFloatUniform("refractionHeight", refractionHeight)
+                    val effectiveAmount = refractionAmount * refractionMultiplier()
 
-                    runtime.setFloatUniform("refractionAmount", refractionAmount)
+                    // The radial centre vector is aspect-ratio dependent. On
+                    // a wide pill it displaces the sampled corner horizontally
+                    // more than vertically, defeating concentric expansion.
+                    // Use the contour normal alone for the parallel-outline trial.
+                    val depthEffect = if (targetAdapter?.concentricIndicatorExpansion == true) 0f else 1f
+                    val chromaticAberration = io.github.offlineglass.rendering.indicatorChromaticAberration(
+                        pressProgress, active = targetAdapter?.activeIndicatorDispersion ?: 0.40f)
 
-                    runtime.setFloatUniform("depthEffect", 1f)
+                    // Keep the bar's page-content refraction posture-aware,
+                    // while making the enlarged indicator a stable lens.
+                    // This prevents its sampled navigation artwork from
+                    // shifting with the device tilt during press/drag.
+                    val postureX: Float
+                    val postureY: Float
+                    val postureBlend = indicatorPostureBlend()
+                    // The ordinary indicator's extra lens disappears at rest.
+                    // Fade its view-ray offset with that lens as well: restoring
+                    // full posture here would retain a displacement until the
+                    // final frame, then jump when setRenderEffect(null) runs.
+                    // The hidden material's own posture restores independently
+                    // from ACTION_UP via indicatorPostureBlend().
+                    val lensPostureBlend = postureBlend * if (!hybridBackdrop &&
+                        targetAdapter?.restingOpticalMix == null) {
+                        lensProgress.coerceIn(0f, 1f)
+                    } else 1f
+                    if (lensPostureBlend <= 0f || !tiltRefractionEnabled ||
+                        !config.liquidGlassEnabled || config.solidBarEnabled) {
+                        postureX = 0f
+                        postureY = 0f
+                    } else {
+                        var tiltX = BloomTiltTracker.refractionX
+                        var tiltY = BloomTiltTracker.refractionY
+                        when (display?.rotation) {
+                            android.view.Surface.ROTATION_90 -> { val previous = tiltX; tiltX = -tiltY; tiltY = previous }
+                            android.view.Surface.ROTATION_180 -> { tiltX = -tiltX; tiltY = -tiltY }
+                            android.view.Surface.ROTATION_270 -> { val previous = tiltX; tiltX = tiltY; tiltY = -previous }
+                        }
+                        val strength = targetAdapter?.tiltRefractionStrength
+                            ?: io.github.offlineglass.rendering.PostureGlass.STRENGTH
+                        postureX = -tiltX * strength * lensPostureBlend
+                        postureY = -tiltY * strength * lensPostureBlend
+                    }
+                    // Cache the immutable effect, not its sampled pixels. A live
+                    // background remains live even if all optical parameters match.
+                    // No thresholds/quantization: every changed float bit rebuilds.
+                    indicatorEffectInputs.set(0, selectionRect.width())
+                    indicatorEffectInputs.set(1, selectionRect.height())
+                    indicatorEffectInputs.set(2, -localPaddingX)
+                    indicatorEffectInputs.set(3, -localPaddingY)
+                    indicatorEffectInputs.set(4, radius)
+                    indicatorEffectInputs.set(5, indicatorSmoothing())
+                    indicatorEffectInputs.set(6, refractionHeight)
+                    indicatorEffectInputs.set(7, effectiveAmount)
+                    indicatorEffectInputs.set(8, depthEffect)
+                    indicatorEffectInputs.set(9, chromaticAberration)
+                    indicatorEffectInputs.set(10, postureX)
+                    indicatorEffectInputs.set(11, postureY)
+                    indicatorEffectInputs.set(12, if (usesInsetRestingIndicator()) 1f else 0f)
+                    // Preserve lifecycle registration even when the snapshot is reusable.
+                    io.github.offlineglass.rendering.PostureGlass.track(this, tiltRefractionEnabled)
+                    var lensEffect = retainedIndicatorLensEffect
+                    // The foreground mask already uses the current selection path.
+                    // Also invalidate the lens snapshot when the panel geometry
+                    // changes that path without changing its scalar lens uniforms.
+                    val synchronizedOutline = if (targetAdapter?.foregroundUsesRenderedSelectionOutline == true &&
+                        usesInsetRestingIndicator()) {
+                        prepareSelectionOutline(radius)
+                        restingOutline
+                    } else null
+                    if (lensEffect == null || !indicatorEffectInputs.matches(runtime) ||
+                        submittedRestingOutline !== synchronizedOutline) {
+                        mountedClassicInputs?.indicatorEffectInputs?.clear()
+                        runtime.setFloatUniform("size", selectionRect.width(), selectionRect.height())
+                        runtime.setFloatUniform("offset", -localPaddingX, -localPaddingY)
+                        runtime.setFloatUniform("cornerRadii", radius, radius, radius, radius)
+                        syncIndicatorLensContour(runtime, selectionRect.width(), selectionRect.height(), radius)
+                        runtime.setFloatUniform("refractionHeight", refractionHeight)
+                        runtime.setFloatUniform("refractionAmount", effectiveAmount)
+                        runtime.setFloatUniform("depthEffect", depthEffect)
+                        runtime.setFloatUniform("chromaticAberration", chromaticAberration)
+                        runtime.setFloatUniform("postureTilt", postureX, postureY)
+                         lensEffect = traceOpticalWork("LiquidTab.Selection.EffectBuild") {
+                             RenderEffect.createRuntimeShaderEffect(runtime, "content")
+                         }
+                        retainedIndicatorLensEffect = lensEffect
+                        submittedRestingOutline = synchronizedOutline
+                        indicatorEffectInputs.commit(runtime)
+                        perfEffectRebuilds++
+                    }
+                    if (separateSpecular) sampledSpecularLens.setRenderEffect(lensEffect)
 
-                    runtime.setFloatUniform("chromaticAberration", 0.5f)
+                    submitIndicatorEffect(
 
-                    val lensEffect = RenderEffect.createRuntimeShaderEffect(runtime, "content")
-
-                    indicatorRenderNode.setRenderEffect(
-
-                        if (hybridBackdrop) {
-
-                            RenderEffect.createChainEffect(
-
-                                lensEffect,
-
-                                io.github.offlineglass.rendering.NativeBackdropBlur.effect(
-                                    config.blurRadius * density * (targetAdapter?.secondaryBlurScale ?: 1f),
-                                ),
-
+                        if (hybridBackdrop && !usesSharpExpandedIndicator()) {
+                            val blur = targetAdapter?.backdropBlurEffect(
+                                config.blurRadius * density * (targetAdapter?.secondaryBlurScale ?: 1f),
+                            ) ?: io.github.offlineglass.rendering.NativeBackdropBlur.effect(
+                                config.blurRadius * density,
                             )
-
+                            if (retainedIndicatorBlurChain == null || retainedIndicatorBlur !== blur ||
+                                retainedIndicatorBlurLens !== lensEffect) {
+                                retainedIndicatorBlurChain = RenderEffect.createChainEffect(lensEffect, blur)
+                                retainedIndicatorBlur = blur
+                                retainedIndicatorBlurLens = lensEffect
+                            }
+                            retainedIndicatorBlurChain
                         } else {
 
                             lensEffect
@@ -8572,71 +11633,83 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                     // omitted when its animated dimensions reach zero.
 
-                    indicatorRenderNode.setRenderEffect(null)
+                    submitIndicatorEffect(null)
+                    if (compoundCollapseProgress == 0f || separateSpecular)
+                        mountedOptics?.get(OpticalLayer.SAMPLED_SPECULAR_LENS)?.setRenderEffect(null)
 
                 }
 
-                indicatorRenderNode.alpha = if (hybridBackdrop) 0.34f else 1f
+                }
+                val indicatorAlpha = if (hybridBackdrop) 0.34f else 1f
+                if (indicatorRenderNode.alpha != indicatorAlpha) indicatorRenderNode.alpha = indicatorAlpha
 
-                selectionPath.setBottomBarSquircle(selectionRect, radius, config.cornerSmoothing)
+                prepareSelectionOutline(radius)
+                selectionOutlineReady = true
 
+                traceOpticalWork("LiquidTab.Selection.Submit") {
                 val composed = appNavigationState?.drawSelectionBackdrop(
                     canvas, selectionPath, selectedIndex,
                 ) { canvas.drawRenderNode(indicatorRenderNode) } == true
                 if (!composed) {
                     canvas.save()
-                    canvas.clipPath(selectionPath)
+                    if (!continuousMask) canvas.clipPath(selectionPath)
                     canvas.drawRenderNode(indicatorRenderNode)
                     canvas.restore()
                 }
+                if (separateSpecular) {
+                    // Same displacement/scale, but specular is composited AFTER
+                    // the blurred material. No extra height transform or rim mask.
+                    canvas.save()
+                    if (!continuousMask) canvas.clipPath(selectionPath)
+                    canvas.drawRenderNode(sampledSpecularLens)
+                    canvas.restore()
+                }
+                }
+                indicatorArtworkSubmitted = includeNavigationInIndicator && navigationOpticalMix() > 0f
 
+            }.onFailure { error ->
+                // A native tab draw can fail while its View tree is being
+                // replaced. Always close recordings so the next touch can
+                // rebuild optics instead of permanently losing the lens.
+                runCatching { mountedOptics?.get(OpticalLayer.INDICATOR_COMBINED)?.endRecording() }
+                runCatching { mountedOptics?.get(OpticalLayer.INDICATOR_RENDER)?.endRecording() }
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - lastIndicatorOpticsFailureAt > 2_000L) {
+                    lastIndicatorOpticsFailureAt = now
+                    android.util.Log.e("LiquidTabOptics", "Indicator recording failed: ${context.packageName}", error)
+                }
             }
 
         }
 
 
 
-        val idleAlpha = 0.10f * (1f - pressProgress)
-
-        val pressedAlpha = 0.03f * pressProgress
+        // Apply the selected-state tint to the output outline, so its opacity
+        // is independent of which background pixels the lens displaces.
+        val idleAlpha = when {
+            !indicatorInteractionPolicy.expandsOnInteraction -> 0.10f
+            continuousReturn && !continuousGlassSource -> 0f
+            touching || (pressProgress > 0.001f && !returningRestingTint) -> 0f
+            else -> 0.10f * restingTintProgress
+        }
 
         val accent = if (config.customAccentEnabled) config.customAccentColor else Color.WHITE
 
-        fillPaint.color = when {
+        fillPaint.color = indicatorFill(dark, accent,
+            idleAlpha * (targetAdapter?.restingIndicatorTintScale(config) ?: 1f).coerceIn(0f, 1f))
 
-            config.selectedAccent -> Color.argb(
-
-                (idleAlpha * 255f).toInt(),
-
-                Color.red(accent),
-
-                Color.green(accent),
-
-                Color.blue(accent),
-
-            )
-
-            dark -> Color.argb((idleAlpha * 255f).toInt(), 255, 255, 255)
-
-            else -> Color.argb((idleAlpha * 255f).toInt(), 0, 0, 0)
-
+        traceOpticalWork("LiquidTab.Selection.ShapeFill") {
+        if (!reuseSelectionOutline || !selectionOutlineReady) {
+            prepareSelectionOutline(radius)
         }
 
-        selectionPath.setBottomBarSquircle(selectionRect, radius, config.cornerSmoothing)
-
-        canvas.drawPath(selectionPath, fillPaint)
-
-        if (pressedAlpha > 0f) {
-
-            fillPaint.color = Color.argb((pressedAlpha * 255f).toInt(), 0, 0, 0)
-
-            canvas.drawPath(selectionPath, fillPaint)
-
+        drawRestingIndicatorFill(canvas, selectionPath, dark)
         }
 
 
 
-        if (config.liquidGlassEnabled) {
+
+        if (config.liquidGlassEnabled && drawInteractionLighting) {
 
             if (config.outlineEnabled) {
 
@@ -8648,7 +11721,15 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 // energy in dark mode. The outer panel and light mode are intact.
 
-                val indicatorBloomAlpha = pressProgress * if (dark) 0.48f else 1f
+                traceOpticalWork("LiquidTab.Selection.Bloom") {
+                val indicatorBloomAlpha = io.github.offlineglass.rendering.indicatorHighlightAlpha(
+                    pressProgress, dark) * (2f * config.darkBarHighlightStrength)
+                if (!reuseSelectionOutline || !selectionOutlineReady) {
+                    prepareSelectionOutline(radius)
+                    selectionOutlineReady = true
+                }
+                val bloomClip = canvas.save()
+                canvas.clipPath(selectionPath)
 
                 drawBloomStroke(
 
@@ -8663,25 +11744,85 @@ internal fun drawOuterGlass(canvas: Canvas) {
                     90f,
 
                     indicatorBloomShader,
+                    featherInside = true,
+                    featherEdgePath = selectionPath,
 
                 )
+                canvas.restoreToCount(bloomClip)
+                }
 
             }
 
-            if (context.packageName == QQ_PACKAGE || targetAdapter?.indicatorInnerShadow == true) {
-
-                drawIndicatorInnerShadow(canvas, radius)
-
+            if (!touching && (pressProgress <= 0.001f || returningRestingTint) &&
+                (context.packageName == QQ_PACKAGE || targetAdapter?.indicatorInnerShadow == true)) {
+                val tintLayer = if (restingTintProgress < 1f) canvas.saveLayerAlpha(
+                    selectionRect.left - 8f * density, selectionRect.top - 8f * density,
+                    selectionRect.right + 8f * density, selectionRect.bottom + 8f * density,
+                    (restingTintProgress * 255f).roundToInt(),
+                ) else -1
+                traceOpticalWork("LiquidTab.Selection.InnerShadow") {
+                    drawIndicatorInnerShadow(canvas, radius)
+                }
+                if (tintLayer >= 0) canvas.restoreToCount(tintLayer)
             } else {
-
-                drawLiquidIndicatorLighting(canvas, dark, radius)
-
+                traceOpticalWork("LiquidTab.Selection.LiquidLighting") {
+                    drawLiquidIndicatorLighting(canvas, dark, radius, restingTintProgress)
+                }
             }
 
         }
 
+
+        if (dark) {
+            canvas.save()
+            canvas.clipPath(selectionPath)
+            if (config.indicatorInteractionLightEnabled) traceOpticalWork("LiquidTab.Selection.InnerLight") {
+                indicatorInteractionLight.inner(canvas, selectionRect, pressProgress)
+            }
+            canvas.restore()
+        }
+        if (continuousMask) traceOpticalWork("LiquidTab.Selection.MaskLayer") {
+            // Mask the completed optics once, with AA under the same animation transform.
+            if (!reuseSelectionOutline) {
+                prepareSelectionOutline(radius)
+            }
+            indicatorOutsidePath.reset()
+            indicatorOutsidePath.fillType = Path.FillType.EVEN_ODD
+            // Keep the AA edge of the eraser outside the saved layer. An outer
+            // path coincident with its bounds leaves fractional DST_OUT coverage
+            // along the rectangular FBO edge, visible as a chromatic hairline.
+            indicatorOutsidePath.addRect(
+                indicatorMaskBounds.left - 8f,
+                indicatorMaskBounds.top - 8f,
+                indicatorMaskBounds.right + 8f,
+                indicatorMaskBounds.bottom + 8f,
+                Path.Direction.CW,
+            )
+            indicatorOutsidePath.addPath(selectionPath)
+            canvas.drawPath(indicatorOutsidePath, indicatorMaskPaint)
+            canvas.restoreToCount(indicatorLayer)
+        }
+        if (targetAdapter?.foregroundUsesRenderedSelectionOutline == true || compoundCollapseProgress > 0f) {
+            renderedSelectionTransform.setScale(scaleX, scaleY, centerX, centerY)
+            selectionPath.transform(renderedSelectionTransform, renderedSelectionOutline)
+        }
+        if (opticalLayer >= 0) canvas.restoreToCount(opticalLayer)
         canvas.restoreToCount(transformedLayer)
 
+        if (followsBottomBarMaterial && config.liquidGlassEnabled &&
+            config.outlineEnabled && !config.solidBarEnabled && pressProgress > 0.001f) {
+            // Draw on the final outline, outside the optical recording. Apply
+            // the scale to the path, not the pen, so drag stretch stays thin.
+            if (targetAdapter?.foregroundUsesRenderedSelectionOutline != true) {
+                renderedSelectionTransform.setScale(scaleX, scaleY, centerX, centerY)
+                selectionPath.transform(renderedSelectionTransform, renderedSelectionOutline)
+            }
+            expandedIndicatorRimPaint.strokeWidth =
+                io.github.offlineglass.rendering.BottomBarIndicatorStyle.expandedRimStrokeDp(dark) * density
+            expandedIndicatorRimPaint.alpha =
+                io.github.offlineglass.rendering.BottomBarIndicatorStyle.expandedRimAlpha(dark, pressProgress)
+            canvas.drawPath(renderedSelectionOutline, expandedIndicatorRimPaint)
+        }
 
 
         // Touch hit-testing follows the visually transformed pill, while the
@@ -8708,37 +11849,49 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         includeNavigation: Boolean = true,
 
+        includeBackdrop: Boolean = true,
+        backdropAlpha: Float = 1f,
+        returnLayers: IndicatorReturnLayers? = null,
+        preserveRestingTint: Boolean = false,
+        navigationInputClip: Path? = null,
+        continuousSample: Boolean = false,
+        boundedMaterialFill: Boolean = false,
+        boundHiddenBlur: Boolean = false,
+
     ) {
 
-        val effect = tabsBackdropEffect ?: return
+        if (includeBackdrop) {
+            // The indicator applies its own lens after composing this input.
+            // Refracting the short hidden row first folds feed edges twice.
+            val effect = tabsBackdropEffect ?: return
+            val rowOffset = hiddenMaterialOffsetY()
+            val liveInput = if (returnLayers == null) collapseLiveInput(expandedBackdropRect) else null
+            if (tabsBackdropNode.width != expandedWidth || tabsBackdropNode.height != expandedHeight)
+                tabsBackdropNode.setPosition(0, 0, expandedWidth, expandedHeight)
+            if (liveInput != null) {
+                // The wrapper retains a live child, not an image. If the
+                // feed scrolls after the bar settles, the child still redraws.
+                recordIndicatorInput(tabsBackdropNode, liveInput, collapseHiddenInputRecording,
+                    expandedWidth, expandedHeight, 0f, -rowOffset, 1f, 1f, 0f, 0f)
+                if (collapseHiddenEffect !== effect) tabsBackdropNode.setRenderEffect(effect)
+                collapseHiddenEffect = effect
+            } else {
+                // Video, bitmap, and special adapter sources may change
+                // independently. Keep their original recording cadence.
+                mountedClassicInputs?.collapseHiddenInputRecording?.clear()
+                collapseHiddenEffect = null
+                perfNodeRecords++
+                val tabsCanvas = tabsBackdropNode.beginRecording(expandedWidth, expandedHeight)
+                try {
+                    tabsCanvas.translate(0f, -rowOffset)
+                    drawSharedOpticalBackdrop(tabsCanvas, expandedBackdropRect)
+                } finally { tabsBackdropNode.endRecording() }
+                tabsBackdropNode.setRenderEffect(effect)
+            }
+            if (tabsBackdropNode.translationY != rowOffset) tabsBackdropNode.translationY = rowOffset
+        }
 
-        // Keep the captured coordinate space identical to the final indicator
 
-        // pass. The previous row-slice node shifted the effect by one padding
-
-        // radius, which made the lens sample the light edge pixels and turn
-
-        // into an opaque white blob while being dragged.
-
-        tabsBackdropNode.setPosition(0, 0, expandedWidth, expandedHeight)
-
-        perfNodeRecords++
-
-        val tabsCanvas = tabsBackdropNode.beginRecording(expandedWidth, expandedHeight)
-
-        drawSharedOpticalBackdrop(tabsCanvas, expandedBackdropRect)
-
-        tabsBackdropNode.endRecording()
-
-        tabsBackdropNode.setRenderEffect(effect)
-
-
-
-        val rowHeight = (height - 8f * density).coerceAtLeast(1f)
-
-        val rowTop = (height - rowHeight) / 2f
-
-        val rowRadius = rowHeight / 2f
 
         val horizontalInset = 4f * density
 
@@ -8750,69 +11903,97 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         // exposed a second curved boundary inside the stationary pill.
 
-        val rowRect = RectF(
+        val hiddenMaterialBounds = RectF().also { setHiddenMaterialBounds(it, padding) }
+        val rowRect = if (continuousSample) RectF(0f, 0f, expandedWidth.toFloat(), expandedHeight.toFloat())
+            else hiddenMaterialBounds
+        val hiddenOutline = hiddenMainOutline
+        if (continuousSample) {
+            hiddenOutline.rewind()
+            hiddenOutline.addRect(rowRect, Path.Direction.CW)
+        } else setHiddenMaterialContour(hiddenOutline, hiddenMaterialBounds)
 
-            padding + horizontalInset,
-
-            padding + rowTop,
-
-            padding + width - horizontalInset,
-
-            padding + rowTop + rowHeight,
-
-        )
-
-        // This is an internal sampling mask, not the visible pill outline.
-
-        // If it exactly coincides with the final indicator path, the two
-
-        // antialiased edges multiply their fractional alpha (especially on
-
-        // AndroidX's three-segment inward corner) and expose a translucent
-
-        // crescent. Give the sampled row a tiny bleed; drawSelection still
-
-        // applies the exact configured squircle as the final clip.
-
-        val samplingBleed = 1.5f * density
-
-        rowRect.inset(-samplingBleed, -samplingBleed)
-
-        selectionPath.setBottomBarSquircle(
-
-            rowRect,
-
-            rowRect.height() * (config.cornerRadiusPercent / 100f),
-
-            config.cornerSmoothing,
-
-        )
+        val materialFillOutline = if (boundedMaterialFill) {
+            setHiddenMaterialContour(hiddenMaterialFillOutline, hiddenMaterialBounds)
+            hiddenMaterialFillOutline
+        } else hiddenOutline
 
         combinedCanvas.save()
 
-        combinedCanvas.clipPath(selectionPath)
+        combinedCanvas.clipPath(hiddenOutline)
 
-        combinedCanvas.drawRenderNode(tabsBackdropNode)
+        val backdropLayer = if (returnLayers == null && includeBackdrop && backdropAlpha < 1f)
+            combinedCanvas.saveLayerAlpha(rowRect, (backdropAlpha * 255f).toInt()) else -1
+        if (includeBackdrop) {
+            // Limit only the blur, not the padding, selected artwork or light.
+            // This is a clip on the existing node, not a second blur/render pass.
+            val blurClip = if (boundHiddenBlur) combinedCanvas.save() else -1
+            if (boundHiddenBlur) combinedCanvas.clipPath(materialFillOutline)
+            combinedCanvas.drawRenderNode(tabsBackdropNode)
+            if (blurClip >= 0) combinedCanvas.restoreToCount(blurClip)
+        }
 
 
 
-        fillPaint.color = surfaceContainerColor(dark)
+        val defaultFill = surfaceContainerColor(dark)
+        fillPaint.color = adapterSurfaceOpacity(
+            targetAdapter?.glassSurfaceFillColor(dark, selectedIndex, defaultFill) ?: defaultFill)
 
-        combinedCanvas.drawPath(selectionPath, fillPaint)
+        // Only the resting optical source carries the panel tint. The enlarged
+        // pressed/dragged lens keeps its blurred backdrop and sampled specular,
+        // but must not darken/lighten the feed before refraction. This does not
+        // change the visible panel's independently rendered surface fill.
+        if (!preserveRestingTint && includeBackdrop && !touching && (pressProgress <= 0.001f || returningRestingTint)) {
+            fillPaint.alpha = (fillPaint.alpha * restingTintProgress).toInt()
+            drawRestingIndicatorFill(combinedCanvas, hiddenOutline, dark)
+        }
+        if (backdropLayer >= 0) combinedCanvas.restoreToCount(backdropLayer)
+        // The panel RenderNode contains the optical background, not its visible
+        // material fill. Keep resting material outside the backdrop crossfade,
+        // or a sampled-scene change can erase it while the thumb is stationary.
+        val expanded = isIndicatorGestureExpanded()
+        val retainExpandedFill = appNavigationState?.retainHiddenSourceFillWhileExpanded != false
+        val sourceFill = when {
+            continuousSample && preserveRestingTint && !retainExpandedFill -> 1f
+            (preserveRestingTint && !expanded) || (expanded && retainExpandedFill) -> 1f
+            else -> 0f
+        }
+        if (sourceFill > 0f) {
+            fillPaint.color = adapterSurfaceOpacity(
+                targetAdapter?.glassSurfaceFillColor(dark, selectedIndex, defaultFill) ?: defaultFill)
+            fillPaint.alpha = (fillPaint.alpha * sourceFill).roundToInt()
+            drawRestingIndicatorFill(combinedCanvas, materialFillOutline, dark)
+        }
+        if (returnLayers != null) {
+            val lift = returnLayers.lift
+            lift.setPosition(0, 0, expandedWidth, expandedHeight)
+            val liftCanvas = lift.beginRecording(expandedWidth, expandedHeight)
+            fillPaint.color = io.github.offlineglass.rendering.BottomBarIndicatorStyle.restingFill(
+                dark, config.selectedAccent,
+                if (config.customAccentEnabled) config.customAccentColor else Color.WHITE, 1f)
+            if (!config.solidBarEnabled && targetAdapter?.glassSurfaceFillBlendMode(dark) != null) {
+                fillPaint.color = surfaceContainerColor(dark) or Color.BLACK
+            }
+            liftCanvas.drawPath(hiddenOutline, fillPaint)
+            lift.endRecording()
+            combinedCanvas.drawRenderNode(lift)
+        } else if (!boundedMaterialFill && continuousIndicatorReturnEnabled() && !touching) {
+            val lift = io.github.offlineglass.rendering.IndicatorReturnPolicy.mix(
+                restingTintProgress, touching, returningRestingTint, true)
+            if (lift > 0f) {
+                fillPaint.color = indicatorFill(dark,
+                    if (config.customAccentEnabled) config.customAccentColor else Color.WHITE, 0.10f * lift)
+                drawRestingIndicatorFill(combinedCanvas, materialFillOutline, dark)
+            }
+        }
 
-
-
-        // InteractiveHighlight is part of the captured hidden row as well.
-
+        // Navigation optics use host-local coordinates inside the padded
+        // sampling canvas. Preserve this transform even without a spotlight;
+        // its paired restore is required for the optical recording to finish.
         combinedCanvas.save()
-
         combinedCanvas.translate(padding, padding)
 
-        drawInteractiveHighlight(combinedCanvas)
-
-
-
         if (includeNavigation) {
+            if (navigationInputClip != null) combinedCanvas.clipPath(navigationInputClip)
 
             drawingHiddenNavigationForOptics = targetAdapter?.usesNavigationOpticalMix == true
 
@@ -8833,26 +12014,20 @@ internal fun drawOuterGlass(canvas: Canvas) {
                 if (targetAdapter?.usesNavigationOpticalMix == true) {
                     val opticalMix = navigationOpticalMix()
                     if (opticalMix > 0f) {
-                        val layer = combinedCanvas.saveLayerAlpha(
+                        val layer = if (compoundCollapseProgress > 0f && opticalMix >= 1f) -1 else combinedCanvas.saveLayerAlpha(
                             0f, 0f, width.toFloat(), height.toFloat(),
                             (opticalMix * 255f).roundToInt().coerceIn(0, 255),
                         )
-                        drawScaledNavigationSource(combinedCanvas, 1f + 0.2f * pressProgress)
-                        combinedCanvas.restoreToCount(layer)
+                        drawScaledNavigationSource(combinedCanvas, 1f)
+                        if (layer >= 0) combinedCanvas.restoreToCount(layer)
                     }
                 } else {
-                    drawScaledNavigationSource(combinedCanvas, 1f + 0.2f * pressProgress)
+                    drawScaledNavigationSource(combinedCanvas, 1f)
                 }
 
             } else {
 
-                hiddenTabsTintPaint.colorFilter = BlendModeColorFilter(
-
-                    selectedNavigationAccent(),
-
-                    BlendMode.SRC_IN,
-
-                )
+                hiddenTabsTintPaint.colorFilter = sourceInk(selectedNavigationAccent())
 
                 val tintLayer = combinedCanvas.saveLayer(
 
@@ -8868,7 +12043,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 )
 
-                drawScaledNavigationSource(combinedCanvas, 1f + 0.2f * pressProgress)
+                drawScaledNavigationSource(combinedCanvas, 1f)
 
                 combinedCanvas.restoreToCount(tintLayer)
 
@@ -8888,6 +12063,94 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         combinedCanvas.restore()
 
+    }
+
+    private fun hiddenMaterialOffsetY(): Float =
+        if (compoundCollapseProgress > 0f || animatedPanelCornerExtent != null)
+            compoundMainRect.centerY() - height / 2f else 0f
+
+    private fun setHiddenMaterialBounds(row: RectF, padding: Float) {
+        val inset = 4f * density
+        val panelHeight = if (animatedPanelCornerExtent != null) compoundMainRect.height() else height.toFloat()
+        val rowHeight = (panelHeight - 8f * density).coerceAtLeast(1f)
+        val rowTop = (height - rowHeight) / 2f + hiddenMaterialOffsetY()
+        val layout = adapterBarLayout()
+        row.set(padding + (layout?.mainLeft ?: 0f) + inset, padding + rowTop,
+            padding + (layout?.mainRight ?: width.toFloat()) - inset,
+            padding + rowTop + rowHeight)
+        // Keep the existing overlap: two coincident antialiased clips can
+        // expose a translucent crescent. This is the painted material contour,
+        // not the outer lens clip or the area of the padded source recording.
+        val materialBleed = 1.5f * density
+        row.inset(-materialBleed, -materialBleed)
+    }
+
+    private fun hiddenMaterialRadius(bounds: RectF): Float =
+        bounds.height() * (config.cornerRadiusPercent / 100f)
+
+    private val collapseHiddenContour by lazy(LazyThreadSafetyMode.NONE) { Path() }
+    private val collapseHiddenContourBounds by lazy(LazyThreadSafetyMode.NONE) { RectF() }
+    private var collapseHiddenContourRadius = Float.NaN
+    private var collapseHiddenContourSmoothing = Float.NaN
+
+    private fun setHiddenMaterialContour(path: Path, bounds: RectF) {
+        val radius = hiddenMaterialRadius(bounds)
+        val smoothing = config.cornerSmoothing
+        if (compoundCollapseProgress == 0f) {
+            path.setBottomBarSquircle(bounds, radius, smoothing)
+            return
+        }
+        if (collapseHiddenContourBounds != bounds || collapseHiddenContourRadius != radius ||
+            collapseHiddenContourSmoothing != smoothing) {
+            collapseHiddenContour.setBottomBarSquircle(bounds, radius, smoothing)
+            collapseHiddenContourBounds.set(bounds)
+            collapseHiddenContourRadius = radius
+            collapseHiddenContourSmoothing = smoothing
+        }
+        path.set(collapseHiddenContour)
+    }
+
+    private val sampledFinishRow get() = classicInputs().sampledFinishRow
+    private val sampledFinishContour get() = classicInputs().sampledFinishContour
+    private val sampledFinishInputs get() = classicInputs().sampledFinishInputs
+
+    private fun recordSampledIndicatorFinish(padding: Float,
+        expandedWidth: Int, expandedHeight: Int, dark: Boolean): Boolean {
+        val row = sampledFinishRow
+        // Sample the edge from the exact contour used for the hidden fill.
+        // The independent recording changes only when this edge changes.
+        setHiddenMaterialBounds(row, padding)
+        if (row.isEmpty) return false
+        val ink = io.github.offlineglass.rendering.GlassEdgeHighlight
+        val progress = pressProgress.coerceIn(0f, 1f)
+        val alpha = ink.panelLightAlpha(dark, config.darkBarHighlightStrength, usesOpticalSurfaceHybridBackdrop())
+        val transparency = ink.hiddenTransparency(ink.transparency, progress)
+        val radius = hiddenMaterialRadius(row)
+        val key = sampledFinishInputs
+        key.set(0, row.left); key.set(1, row.top); key.set(2, row.right); key.set(3, row.bottom)
+        key.set(4, radius); key.set(5, config.cornerSmoothing); key.set(6, alpha); key.set(7, transparency)
+        key.set(8, progress); key.set(9, if (dark) 1f else 0f); key.set(10, displayRotationCompat().toFloat())
+        key.set(11, if (config.postureEffectsEnabled) BloomTiltTracker.gravityX else 0f)
+        key.set(12, if (config.postureEffectsEnabled) BloomTiltTracker.gravityY else 0f)
+        key.set(13, density)
+        if (sampledSpecularSource.hasDisplayList() && sampledSpecularSource.width == expandedWidth &&
+            sampledSpecularSource.height == expandedHeight && key.matches(sampledSpecularSource)) return true
+        traceOpticalWork("LiquidTab.Selection.HighlightRecord") {
+            sampledSpecularSource.setPosition(0, 0, expandedWidth, expandedHeight)
+            setHiddenMaterialContour(sampledFinishContour, row)
+            val specularCanvas = sampledSpecularSource.beginRecording(expandedWidth, expandedHeight)
+            try {
+                specularCanvas.clipPath(sampledFinishContour)
+                drawBloomStroke(specularCanvas, row, radius, alpha, 0f, sampledPanelBloomShader,
+                    featherInside = true, featherEdgePath = sampledFinishContour, edgeTransparency = transparency)
+                ink.drawPanelHairline(specularCanvas, sampledFinishContour, panelHairlinePaint,
+                    density, dark, progress, strokeDp = ink.HIDDEN_BLACK_HAIRLINE_STROKE_DP)
+            } finally {
+                sampledSpecularSource.endRecording()
+            }
+            key.commit(sampledSpecularSource)
+        }
+        return true
     }
 
 
@@ -8919,13 +12182,14 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         // WeChat lift, shared with the initial layout and side insets.
 
-        val wanted = glassHostBottomMarginPx(content, config) + ((targetAdapter?.hostLiftDp ?: 0f) * density).toInt()
+        val wanted = glassHostBottomMarginPx(content, config) + ((targetAdapter?.hostLiftDp ?: 0f) * density).toInt() +
+            bottomBarMarginIncrease(content)
 
         // With fewer than four tabs the bar keeps the 4-slot per-slot width
 
         // (slider length unchanged) and simply shortens, staying centred.
 
-        val wantedWidth = symmetricGlassHostWidthPx(
+        val baseWidth = symmetricGlassHostWidthPx(
 
             content,
 
@@ -8937,6 +12201,8 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         )
 
+        val panelWidth = appNavigationState?.hostPanelWidth(baseWidth) ?: baseWidth
+        val wantedWidth = fitBottomBarWidth(content, panelWidth, visualSlotCount())
         if (params.bottomMargin != wanted || params.width != wantedWidth) {
 
             params.bottomMargin = wanted
@@ -9003,33 +12269,74 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
 
 
-    private fun drawSharedOpticalBackdrop(canvas: Canvas, destination: RectF) {
+    private fun collapseLiveInput(
+        destination: RectF, forceBlur: Boolean = false, skipBlur: Boolean = false,
+    ): RenderNode? {
+        if (compoundCollapseProgress <= 0f || !liveBackdropActive || !liveBackdropNode.hasDisplayList() ||
+            destination.left != 0f || destination.top != 0f ||
+            opticalSurfaceSurfacePipelineActive || appNavigationState?.videoBackdrop() != null) return null
+        val effect = sharedOpticalBlurEffect
+        if (skipBlur || (!reuseOpticalBlur && !forceBlur) || !config.liquidGlassEnabled || effect == null)
+            return liveBackdropNode
+        val w = (width + (destination.height() - height).coerceAtLeast(0f)).roundToInt().coerceAtLeast(1)
+        val h = destination.height().roundToInt().coerceAtLeast(1)
+        recordIndicatorInput(sharedOpticalBlurNode, liveBackdropNode, collapseBlurInputRecording,
+            w, h, 0f, 0f, 1f, 1f, 0f, 0f)
+        if (sharedOpticalBlurNode.width != w || sharedOpticalBlurNode.height != h)
+            sharedOpticalBlurNode.setPosition(0, 0, w, h)
+        if (collapseBlurEffect !== effect) {
+            sharedOpticalBlurNode.setRenderEffect(effect)
+            collapseBlurEffect = effect
+        }
+        // The ordinary bitmap/expanded renderer still owns its own preparation.
+        sharedOpticalBlurPrepared = false
+        return sharedOpticalBlurNode
+    }
+
+    private fun drawSharedOpticalBackdrop(canvas: Canvas, destination: RectF, forceBlur: Boolean = false, skipBlur: Boolean = false) {
+        if (canvas.isHardwareAccelerated) {
+            val liveInput = collapseLiveInput(destination, forceBlur, skipBlur)
+            if (liveInput != null) {
+                canvas.drawRenderNode(liveInput)
+                return
+            }
+        }
+        // A detached main panel is a crop of the full captured host, not a
+        // horizontally compressed copy of the host including its action.
+        // Keep the shared node in capture coordinates for both panel and lens;
+        // callers' RenderNode bounds/paths perform the actual left-panel crop.
+        val sampledDestination = if (adapterBarLayout() != null) RectF(
+            destination.left, destination.top,
+            destination.left + width + (destination.height() - height).coerceAtLeast(0f),
+            destination.bottom,
+        ) else destination
 
         val effect = sharedOpticalBlurEffect
 
-        if (!reuseOpticalBlur || !config.liquidGlassEnabled || effect == null || !canvas.isHardwareAccelerated) {
+        if (skipBlur || (!reuseOpticalBlur && !forceBlur) || !config.liquidGlassEnabled || effect == null || !canvas.isHardwareAccelerated) {
 
-            drawBackdropContent(canvas, destination)
+            drawBackdropContent(canvas, sampledDestination)
 
             return
 
         }
 
-        val w = destination.width().roundToInt().coerceAtLeast(1)
+        val w = sampledDestination.width().roundToInt().coerceAtLeast(1)
 
         val h = destination.height().roundToInt().coerceAtLeast(1)
 
         val currentBackdrop = backdrop
-
         val needsRecord = appNavigationState?.opticalBlurNodeNeedsRecord(
             sharedOpticalBlurPrepared, currentBackdrop, w, h, effect,
         ) ?: !sharedOpticalBlurPrepared
 
         if (needsRecord) {
+            mountedClassicInputs?.collapseBlurInputRecording?.clear()
+            collapseBlurEffect = null
 
             val recording = sharedOpticalBlurNode.beginRecording(w, h)
 
-            drawBackdropContent(recording, destination)
+            drawBackdropContent(recording, sampledDestination)
 
             sharedOpticalBlurNode.endRecording()
 
@@ -9073,10 +12380,6 @@ internal fun drawOuterGlass(canvas: Canvas) {
         appNavigationState?.onContentScroll()
     }
 
-    internal fun resetCompositorSamplingCadence() {
-        compositorSurfaceStaticStreak = 0
-        compositorSurfaceVsyncTick = 0
-    }
 
 
 
@@ -9137,118 +12440,26 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
      */
 
-    /**
-
-     * Weibo recreates its navigation hierarchy while a page is settling.  The
-
-     * source row is therefore used only as a controller and badge provider;
-
-     * copying any of its artwork allows feed cards, avatar strips and Weibo's
-
-     * blue selected disk to leak into the retained bitmap after repeated drags.
-
-     */
-    private val configSyncReceiver = object : android.content.BroadcastReceiver() {
-
-        override fun onReceive(ctx: android.content.Context?, intent: android.content.Intent?) {
-
-            if (intent?.action != io.github.offlineglass.config.ConfigContract.ACTION_CONFIG_RESPONSE) return
-
-            val extras = intent.extras ?: return
-
-            val packageName = extras.getString(io.github.offlineglass.config.ConfigContract.KEY_PACKAGE).orEmpty()
-
-            if (packageName != context.packageName) return
-
-            val pushed = GlassConfig.fromBundle(extras)
-
-            HookConfigReader.acceptPushedConfig(packageName, pushed)
-
-            val updated = packageConfig(pushed)
-
-            if (updated != config) applyLiveConfig(updated)
-
-        }
-
+    internal fun onHostConfig(snapshot: GlassConfig) {
+        val updated = packageConfig(snapshot)
+        if (updated != config) applyLiveConfig(updated)
     }
-
-
 
     private fun registerConfigSyncBroadcast() {
-
-        if (configSyncBroadcastRegistered) return
-
+        if (configSubscription != null) return
         runCatching {
-
-            context.registerReceiver(
-
-                configSyncReceiver,
-
-                android.content.IntentFilter(
-
-                    io.github.offlineglass.config.ConfigContract.ACTION_CONFIG_RESPONSE,
-
-                ),
-
-                io.github.offlineglass.config.ConfigContract.CONFIG_SYNC_PERMISSION,
-
-                null,
-
-                Context.RECEIVER_EXPORTED,
-
-            )
-
-            configSyncBroadcastRegistered = true
-
-            context.sendBroadcast(
-
-                android.content.Intent(
-
-                    io.github.offlineglass.config.ConfigContract.ACTION_CONFIG_REQUEST,
-
-                )
-
-                    .setComponent(
-
-                        android.content.ComponentName(
-
-                            MODULE_PACKAGE,
-
-                            "$MODULE_PACKAGE.config.ConfigRequestReceiver",
-
-                        ),
-
-                    )
-
-                    .putExtra(
-
-                        io.github.offlineglass.config.ConfigContract.EXTRA_REQUEST_PACKAGE,
-
-                        context.packageName,
-
-                    ),
-
-            )
-
+            val subscription = HostConfigSubscription.subscribe(this)
+            configSubscription = subscription
+            val hostRef = WeakReference(this)
+            HookConfigReader.requestHostSync(context) { snapshot ->
+                val host = hostRef.get()
+                if (host != null && host.isAttachedToWindow && host.configSubscription === subscription &&
+                    snapshot != null) host.onHostConfig(snapshot)
+            }
         }.onFailure {
-
             XposedBridge.log("[OfflineGlass][ConfigSync] register/request failed: $it")
-
         }
-
     }
-
-
-
-    private fun unregisterConfigSyncBroadcast() {
-
-        runCatching { context.unregisterReceiver(configSyncReceiver) }
-
-        configSyncBroadcastRegistered = false
-
-    }
-
-
 
     /**
 
@@ -9264,649 +12475,27 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
      */
     /** Keep Weibo's independent reward envelope above the floating bar. */
-    private fun suppressNativeMeituanTakeoutBottomBar(source: ViewGroup?) {
 
-        if (context.packageName != MEITUAN_TAKEOUT_PACKAGE || source == null) return
 
-        // The app's native scroll-show can fade the TitleIndicator back in on
 
-        // the order/profile pages; install-time alpha=0 is never re-asserted
 
-        // elsewhere, so enforce it every pass like the other adapters.
 
-        if (source.alpha != 0f) source.alpha = 0f
 
-        // Hierarchy (from uiautomator dump):
 
-        //   content
 
-        //   ├── pager_container                       [full width, stops above the bar]
 
-        //   ├── navigation_bar_margin_layout_container [opaque native strip]
 
-        //   ├── indicator_bg_container                [TitleIndicator + tab_line]
 
-        //   └── GlassHostLayout (this host)
-
-        // 1) Make every wrapper between TitleIndicator and the activity content
-
-        //    transparent. These strips only span the bottom band, so clearing
-
-        //    them never touches page content.
-
-        var node: ViewGroup? = source.parent as? ViewGroup
-
-        var guard = 0
-
-        while (node != null && guard++ < 6 && node.id != android.R.id.content) {
-
-            if (node.background != null) {
-
-                meituanTakeoutChainRestoreCount++
-
-                node.background = null
-
-            }
-
-            if (node.backgroundTintList != null) node.backgroundTintList = null
-
-            if (node.foreground != null) node.foreground = null
-
-            // Sibling decoration layers (tab_line, home indicator paints) that
-
-            // live inside the same strip container.
-
-            for (index in 0 until node.childCount) {
-
-                val layer = node.getChildAt(index)
-
-                if (layer === source || layer === this) continue
-
-                if (layer.background != null) layer.background = null
-
-                if (layer.foreground != null) layer.foreground = null
-
-            }
-
-            node = node.parent as? ViewGroup
-
-        }
-
-        // 2) Extend the page pager to the window bottom. Meituan Takeout
-
-        //    reserves the native bar's height inside pager_container, so once
-
-        //    the native strip is transparent the reserved band exposes the
-
-        //    window background ("white residual bar" over the feed). Restore
-
-        //    full-bleed like the Meituan main app's id="main" treatment.
-
-        val content = node as? ViewGroup ?: (source.rootView.findViewById<ViewGroup>(android.R.id.content))
-
-        if (content != null) {
-
-            for (index in 0 until content.childCount) {
-
-                val child = content.getChildAt(index)
-
-                if (child === this || child === source) continue
-
-                val idName = runCatching {
-
-                    if (child.id == View.NO_ID) null else child.resources.getResourceEntryName(child.id)
-
-                }.getOrNull() ?: continue
-
-                if (idName != "pager_container") continue
-
-                val params = child.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
-
-                var changed = false
-
-                if (params.height != ViewGroup.LayoutParams.MATCH_PARENT) {
-
-                    params.height = ViewGroup.LayoutParams.MATCH_PARENT
-
-                    changed = true
-
-                    meituanTakeoutPagerRestoreCount++
-
-                }
-
-                if (params.bottomMargin != 0) {
-
-                    params.bottomMargin = 0
-
-                    changed = true
-
-                }
-
-                if (changed) {
-
-                    child.layoutParams = params
-
-                    child.requestLayout()
-
-                    content.requestLayout()
-
-                }
-
-                break
-
-            }
-
-        }
-
-        // 3) The white residual band is painted by indicator_bg_container, a
-
-        //    sibling branch under content (it hosts the tab_line hairline; the
-
-        //    TitleIndicator itself lives under navigation_bar_margin_layout_
-
-        //    container). The parent-chain walk above never reaches it.
-
-        //    On the promotion tabs (神券/活动) the app re-applies the strip's
-
-        //    background every few frames, so per-frame clearing raced with the
-
-        //    re-apply and produced a flickering white band. Make the container
-
-        //    INVISIBLE instead: an invisible view never paints, no matter how
-
-        //    often the app swaps its background. Clicks are unaffected - the
-
-        //    glass host sits above it and forwards synthesized touches to the
-
-        //    TitleIndicator itself.
-
-        if (content != null) {
-
-            for (index in 0 until content.childCount) {
-
-                val sibling = content.getChildAt(index)
-
-                if (sibling === this || sibling === source) continue
-
-                if (meituanTakeoutIdName(sibling) != "indicator_bg_container") continue
-
-                meituanTakeoutIndicatorBg = sibling
-
-                if (sibling.visibility == View.VISIBLE) {
-
-                    meituanTakeoutBgRestoreCount++
-
-                    sibling.visibility = View.INVISIBLE
-
-                }
-
-                if (sibling is ViewGroup) {
-
-                    for (childIndex in 0 until sibling.childCount) {
-
-                        val inner = sibling.getChildAt(childIndex)
-
-                        if (inner !== source && meituanTakeoutIdName(inner) == "tab_line" &&
-
-                            inner.visibility == View.VISIBLE
-
-                        ) {
-
-                            meituanTakeoutTabLineRestoreCount++
-
-                            inner.visibility = View.INVISIBLE
-
-                        }
-
-                    }
-
-                }
-
-            }
-
-        }
-
-        val now = SystemClock.uptimeMillis()
-
-        if (now - meituanTakeoutSuppressDiagAt > 10_000L) {
-
-            meituanTakeoutSuppressDiagAt = now
-
-            logMeituanTakeoutSuppressDiag(source)
-
-        }
-
-    }
-
-
-
-    private var meituanTakeoutSuppressDiagAt = 0L
-
-
-
-    private var meituanTakeoutBgRestoreCount = 0
-
-    private var meituanTakeoutTabLineRestoreCount = 0
-
-    private var meituanTakeoutChainRestoreCount = 0
-
-    private var meituanTakeoutPagerRestoreCount = 0
-
-    private var meituanTakeoutIndicatorBg: View? = null
-
-    private var compositorSurfaceProbeScheduled = false
-
-    private var compositorSurfaceProbeRunning = false
-
-    private var compositorSurfaceVsyncTick = 0
-
-    private var compositorSurfaceStaticStreak = 0
-
-    private var compositorSurfaceCopyCount = 0
-
-    private var compositorSurfaceRenderCount = 0
-
-    private var compositorSurfacePerfLogAt = 0L
-
-    private var lastSurfaceRenderDark: Boolean? = null
-
-
-
-    /**
-
-     * Single vsync-aligned driver for compositor-readback backdrops (Meituan
-
-     * Takeout's tabs and other adapter-selected pages). The former pipeline
-
-     * requeued an unconditional
-
-     * PixelCopy on every animation frame, which taxed the compositor and
-
-     * dropped frames. Here the copy itself is demand-scheduled: every vsync
-
-     * while the strip keeps changing, and one cheap probe every 8th vsync
-
-     * once the page has been still for a dozen samples. Motion therefore
-
-     * samples at full display rate �?the glass refraction tracks the feed's
-
-     * own frame rate instead of stepping at half rate during fast scrolls �?
-
-     * while still pages fall back to the deep 8-vsync probe stride. The
-
-     * in-flight copy guard self-throttles the cadence whenever the GPU
-
-     * readback cannot keep up, so cost never exceeds what the pipeline can
-
-     * actually sustain. Touch input and bar motion pin the fast cadence so
-
-     * scrolling never resumes on a stale backdrop. Bar animations never wait
-
-     * on copies �?dispatchDraw's surface-render branch repaints at full frame
-
-     * rate from the cached backdrop bitmap.
-
-     */
-
-    private fun scheduleCompositorSurfaceProbe() {
-
-        if (compositorSurfaceProbeScheduled) return
-
-        compositorSurfaceProbeScheduled = true
-
-        if (!compositorSurfaceProbeRunning) {
-
-            compositorSurfaceProbeRunning = true
-
-            android.util.Log.i(
-
-                "WmGlassDiag",
-
-                "surfaceProbe: start pkg=" + context.packageName + " tab=" + selectedIndex,
-
-            )
-
-        }
-
-        postOnAnimation {
-
-            compositorSurfaceProbeScheduled = false
-
-            if (!opticalSurfaceSurfacePipelineActive &&
-                appNavigationState?.maintainsCompositorSamplingWithoutSurface() != true
-            ) {
-
-                compositorSurfaceProbeRunning = false
-
-                // An adapter may leave the pipeline active after a tab switch.
-                // Without this reset the re-entered tab's first
-
-                // copy would wait out the stale 8-vsync backoff stride.
-
-                compositorSurfaceStaticStreak = 0
-
-                compositorSurfaceVsyncTick = 0
-
-                return@postOnAnimation
-
-            }
-
-            requestOpticalSurfaceRootSurfaceFrame()
-
-            val now = SystemClock.uptimeMillis()
-
-            if (now - compositorSurfacePerfLogAt > 5_000L) {
-
-                compositorSurfacePerfLogAt = now
-
-                android.util.Log.i(
-
-                    "WmGlassDiag",
-
-                    "surfacePerf pkg=" + context.packageName +
-
-                        " copies=" + compositorSurfaceCopyCount +
-
-                        " renders=" + compositorSurfaceRenderCount +
-
-                        " streak=" + compositorSurfaceStaticStreak,
-
-                )
-
-            }
-
-            scheduleCompositorSurfaceProbe()
-
-        }
-
-    }
-
-
-
-    private fun compositorSurfaceCopyDue(): Boolean {
-        compositorSurfaceVsyncTick++
-        val backoff = compositorSurfaceStaticStreak >= 12 &&
-            !touching && !isBarVisualStateAnimating() &&
-            SystemClock.uptimeMillis() >= (appNavigationState?.contentMotionHoldUntil() ?: 0L)
-        val stride = if (backoff) {
-            // Step down gradually: the first backoff tier halves the wake-up
-            // interval so a scroll that starts right after the page settles is
-            // detected within ~2 vsyncs instead of averaging 4-8. Long-idle
-            // pages still settle to the same deep stride as before, so the
-            // steady-state cost is unchanged.
-            if (compositorSurfaceStaticStreak >= 36) 8 else 4
-        } else 1
-        return compositorSurfaceVsyncTick % stride == 0
-    }
 
 
     /** Throttled dump of the native bar chain: pinpoints which layer still
 
      *  paints the white residual strip when background clearing is not enough. */
 
-    private fun logMeituanTakeoutSuppressDiag(source: ViewGroup) {
-
-        val sb = StringBuilder("suppressDiag source=").append(source.javaClass.simpleName)
-
-        var node: ViewGroup? = source.parent as? ViewGroup
-
-        var guard = 0
-
-        while (node != null && guard++ < 6 && node.id != android.R.id.content) {
-
-            sb.append(" up").append(guard)
-
-                .append("=").append(node.javaClass.simpleName)
-
-                .append("/id=").append(meituanTakeoutIdName(node))
-
-                .append("/").append(node.width).append("x").append(node.height)
-
-                .append("@y").append(node.top)
-
-                .append("/bg=").append(node.background?.javaClass?.simpleName ?: "null")
-
-                .append("/fg=").append(node.foreground?.javaClass?.simpleName ?: "null")
-
-                .append("/alpha=").append(node.alpha)
-
-            node = node.parent as? ViewGroup
-
-        }
-
-        val content = source.rootView.findViewById<ViewGroup>(android.R.id.content)
-
-        if (content != null) {
-
-            sb.append(" contentChildren=").append(content.childCount)
-
-            for (index in 0 until content.childCount) {
-
-                val child = content.getChildAt(index)
-
-                sb.append(" c").append(index)
-
-                    .append("=").append(child.javaClass.simpleName)
-
-                    .append("/id=").append(meituanTakeoutIdName(child))
-
-                    .append("/").append(child.width).append("x").append(child.height)
-
-                    .append("@y").append(child.top)
-
-                    .append("/bg=").append(child.background?.javaClass?.simpleName ?: "null")
-
-                    .append("/vis=").append(child.visibility)
-
-                    .append("/alpha=").append(child.alpha)
-
-            }
-
-        }
-
-        sb.append(" restoreCounters bg=").append(meituanTakeoutBgRestoreCount)
-
-            .append(" tabLine=").append(meituanTakeoutTabLineRestoreCount)
-
-            .append(" chain=").append(meituanTakeoutChainRestoreCount)
-
-            .append(" pager=").append(meituanTakeoutPagerRestoreCount)
-
-            .append(" indicatorBgVis=").append(meituanTakeoutIndicatorBg?.visibility ?: -1)
-
-        android.util.Log.i("WmGlassDiag", sb.toString())
-
-    }
-
-
-
-    private fun meituanTakeoutIdName(view: View): String = runCatching {
-
-        if (view.id == View.NO_ID) "none" else view.resources.getResourceEntryName(view.id)
-
-    }.getOrDefault("err")
-
-    /** Adapter entry point for the shared optical surface renderer. */
     internal fun updateOpticalSurfacePipeline(enabled: Boolean) {
         val renderBackdrop = enabled && !config.solidBarEnabled && config.backdropCapture
         updateOpticalSurfaceSurfaceRenderer(renderBackdrop)
         updateOpticalSurfaceNativeBlur(renderBackdrop && !opticalSurfaceSurfacePipelineActive)
-    }
-
-
-
-    private fun adjustMeituanTakeoutScrollSafety() {
-
-        if (context.packageName != MEITUAN_TAKEOUT_PACKAGE || width <= 0 || height <= 0) return
-
-        val onProfile = selectedIndex == MEITUAN_TAKEOUT_PROFILE_INDEX
-
-        val now = SystemClock.uptimeMillis()
-
-        if (onProfile && now - lastMeituanTakeoutScrollProbe < MEITUAN_TAKEOUT_SCROLL_PROBE_INTERVAL_MS) return
-
-        lastMeituanTakeoutScrollProbe = now
-
-
-
-        if (!onProfile) {
-
-            for ((view, base) in meituanTakeoutScrollBasePaddings) {
-
-                if (!view.isAttachedToWindow) continue
-
-                if (view.paddingLeft != base[0] || view.paddingTop != base[1] ||
-
-                    view.paddingRight != base[2] || view.paddingBottom != base[3]
-
-                ) {
-
-                    view.setPadding(base[0], base[1], base[2], base[3])
-
-                    view.requestLayout()
-
-                }
-
-            }
-
-            return
-
-        }
-
-
-
-        // While the bar is scroll-hidden on this page, keep the last applied
-
-        // padding so the layout does not jump when the bar reappears.
-
-        val hostRect = Rect()
-
-        if (!getGlobalVisibleRect(hostRect)) return
-
-        val gap = globalGlassBottomGapPx(this)
-
-        val wantedItemBottom = hostRect.top - gap
-
-
-
-        val candidates = ArrayList<ViewGroup>()
-
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += (rootView as? ViewGroup ?: return) to 0
-
-        while (stack.isNotEmpty()) {
-
-            val (view, depth) = stack.removeLast()
-
-            if (view === this || view === navigationSource) continue
-
-            if (view is ViewGroup) {
-
-                val className = view.javaClass.name
-
-                val scrollLike = className.contains("ScrollView") ||
-
-                    className.contains("RecyclerView") ||
-
-                    className.contains("NestedScroll")
-
-                if (scrollLike && view.visibility == View.VISIBLE) {
-
-                    val rect = Rect()
-
-                    if (view.getGlobalVisibleRect(rect) && rect.top < hostRect.top &&
-
-                        rect.bottom > hostRect.top
-
-                    ) {
-
-                        if (candidates.none { isDescendantOf(view, it) }) {
-
-                            candidates += view
-
-                        }
-
-                    }
-
-                }
-
-                if (depth < 28) {
-
-                    for (index in view.childCount - 1 downTo 0) {
-
-                        stack += view.getChildAt(index) to depth + 1
-
-                    }
-
-                }
-
-            }
-
-        }
-
-
-
-        val active = HashSet<View>(candidates)
-
-        for ((view, base) in meituanTakeoutScrollBasePaddings) {
-
-            if (!view.isAttachedToWindow || view in active) continue
-
-            if (view.paddingLeft != base[0] || view.paddingTop != base[1] ||
-
-                view.paddingRight != base[2] || view.paddingBottom != base[3]
-
-            ) {
-
-                view.setPadding(base[0], base[1], base[2], base[3])
-
-                view.requestLayout()
-
-            }
-
-        }
-
-        for (view in candidates) {
-
-            val rect = Rect()
-
-            if (!view.getGlobalVisibleRect(rect)) continue
-
-            val base = meituanTakeoutScrollBasePaddings.getOrPut(view) {
-
-                intArrayOf(
-
-                    view.paddingLeft,
-
-                    view.paddingTop,
-
-                    view.paddingRight,
-
-                    view.paddingBottom,
-
-                )
-
-            }
-
-            val required = (rect.bottom - wantedItemBottom).coerceAtLeast(base[3])
-
-            if (view.paddingLeft != base[0] || view.paddingTop != base[1] ||
-
-                view.paddingRight != base[2] || view.paddingBottom != required
-
-            ) {
-
-                view.setPadding(base[0], base[1], base[2], required)
-
-                view.clipToPadding = false
-
-                view.requestLayout()
-
-            }
-
-        }
-
     }
 
 
@@ -9977,11 +12566,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
     /**
 
-     * Render the liquid bar in an independent Surface. PixelCopy can then read
-
-     * the application's root surface without recursively copying the glass or
-
-     * asking a custom page renderer to produce a second display list.
+     * Render in an independent Surface only with a ready adapter-owned frame.
 
      */
 
@@ -9993,7 +12578,10 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         ) return
 
-        val compositorEnabled = enabled && !config.solidBarEnabled && config.backdropCapture &&
+        val preparesWindowCapture = appNavigationState?.preparesOpticalSurfaceForWindowCapture() == true
+        val compositorEnabled = enabled && sharedGlass == null && !config.solidBarEnabled && config.backdropCapture &&
+            (preparesWindowCapture || appNavigationState?.videoBackdrop()?.bitmap?.isRecycled == false) &&
+            appNavigationState?.allowsOpticalSurfacePipeline() != false &&
             (targetAdapter?.keepsOpticalSurfaceDuringBarAnimation == true || !barVisibilityAnimating)
 
         val content = parent as? FrameLayout ?: return
@@ -10025,6 +12613,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
                         opticalSurfaceSurfaceReady = true
 
                         if (wantsRootSurfaceOpticalPipeline() &&
+                            appNavigationState?.allowsOpticalSurfacePipeline() != false &&
                             (targetAdapter?.keepsOpticalSurfaceDuringBarAnimation == true || !barVisibilityAnimating) &&
                             appNavigationState?.directOpticalBackdropActive() != true
 
@@ -10038,15 +12627,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                             updateOpticalSurfaceNativeBlur(false)
 
-                            if (usesCompositorSurfaceProbe()) {
-
-                                scheduleCompositorSurfaceProbe()
-
-                            } else {
-
-                                requestOpticalSurfaceRootSurfaceFrame()
-
-                            }
+                            queueOpticalSurfaceRender()
 
                         }
 
@@ -10068,7 +12649,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                         if (opticalSurfaceSurfacePipelineActive) {
 
-                            requestOpticalSurfaceRootSurfaceFrame()
+                            queueOpticalSurfaceRender()
 
                         }
 
@@ -10084,7 +12665,6 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                         appNavigationState?.onOpticalSurfaceFrameInvalidated()
 
-                        opticalSurfaceRootCopyInFlight = false
 
                     }
 
@@ -10110,27 +12690,14 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
             if (opticalSurfaceSurfaceReady) {
 
-                appNavigationState?.onOpticalSurfacePipelineEnabled(opticalSurfaceSurfacePipelineActive)
-
+                val wasActive = opticalSurfaceSurfacePipelineActive
                 opticalSurfaceSurfacePipelineActive = true
 
                 updateOpticalSurfaceNativeBlur(false)
 
-                if (usesCompositorSurfaceProbe()) {
-
-                    // The probe loop is the single copy driver; requesting
-
-                    // directly here as well would double-count the vsync tick
-
-                    // and break the cadence stride.
-
-                    scheduleCompositorSurfaceProbe()
-
-                } else {
-
-                    requestOpticalSurfaceRootSurfaceFrame()
-
-                }
+                // A window capture adapter publishes and queues each new sample.
+                // Pre-draw should not queue another buffer with the same pixels.
+                if (!preparesWindowCapture || !wasActive) queueOpticalSurfaceRender()
 
             }
 
@@ -10139,10 +12706,11 @@ internal fun drawOuterGlass(canvas: Canvas) {
             if (targetAdapter?.usesDirectOpticalBackdropMode == true) {
                 if (appNavigationState?.enterDirectOpticalBackdrop(
                         surface, opticalSurfaceSurfacePipelineActive,
-                    ) != true) return
-                opticalSurfaceSurfacePipelineActive = false
-                opticalSurfaceRootCopyInFlight = false
-                return
+                    ) == true) {
+                    opticalSurfaceSurfacePipelineActive = false
+                    invalidate()
+                    return
+                }
 
             }
 
@@ -10150,11 +12718,10 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
             opticalSurfaceSurfacePipelineActive = false
 
-            opticalSurfaceRootCopyInFlight = false
 
             surface.visibility = View.GONE
 
-            surface.holder.surface.takeIf(Surface::isValid)?.let {
+            if (!preparesWindowCapture) surface.holder.surface.takeIf(Surface::isValid)?.let {
 
                 runCatching {
 
@@ -10249,203 +12816,10 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
     private fun opticalSurfaceSurfaceOverflowPx(): Int =
 
-        (32f * density).roundToInt()
+        ((targetAdapter?.opticalSurfaceOverflowDp ?: 32f) * density).roundToInt()
 
 
 
-    private fun requestOpticalSurfaceRootSurfaceFrame(afterFrameCommit: Boolean = false) {
-        if (config.solidBarEnabled || !config.backdropCapture) return
-        if (SystemClock.uptimeMillis() < barAnimationPriorityUntil) return
-        if (appNavigationState?.requiresSampledBackdrop() == false) return
-        // A ready adapter-owned Surface frame already supplies the glass pixels.
-        // Root PixelCopy cannot include that layer and would compete for no gain.
-        if (appNavigationState?.needsSurfaceBackdrop() == true &&
-            appNavigationState?.videoBackdrop()?.bitmap?.let { !it.isRecycled } == true
-        ) return
-        if (!opticalSurfaceSurfacePipelineActive || !opticalSurfaceSurfaceReady ||
-            opticalSurfaceRootCopyInFlight || width <= 0 || height <= 0
-        ) return
-        if (!afterFrameCommit && usesCompositorSurfaceProbe() && !compositorSurfaceCopyDue()) return
-        val root = rootView
-        if (!afterFrameCommit && appNavigationState?.scheduleOpticalSurfaceCopy(root) {
-                requestOpticalSurfaceRootSurfaceFrame(afterFrameCommit = true)
-            } == true) return
-        val viewRoot = runCatching {
-            XposedHelpers.callMethod(root, "getViewRootImpl")
-        }.getOrNull() ?: return
-        val sourceSurface = readPrivateField(viewRoot, "mSurface")
-            as? Surface ?: return
-        if (!sourceSurface.isValid) return
-
-        val rootLocation = IntArray(2).also(root::getLocationInWindow)
-        val hostLocation = IntArray(2).also(::getLocationInWindow)
-        val localLeft = hostLocation[0] - rootLocation[0]
-        val localTop = hostLocation[1] - rootLocation[1]
-        val desiredPadding = 24f * density
-        val availablePadding = minOf(
-            desiredPadding,
-            localLeft.toFloat(),
-            localTop.toFloat(),
-            (root.width - localLeft - width).toFloat(),
-            (root.height - localTop - height).toFloat(),
-        ).coerceAtLeast(0f)
-        if (abs(availablePadding - opticalSurfaceBackdropPadding) >= 1f) {
-            opticalSurfaceBackdropPadding = availablePadding
-            configureGlassEffects()
-        }
-        val padding = availablePadding.roundToInt()
-        val captureGeometry = targetAdapter?.opticalCaptureGeometry(
-            root.width, root.height, localLeft, localTop, width, height, padding,
-        )
-        if (targetAdapter?.usesDirectOpticalBackdropMode == true && captureGeometry == null) return
-        val sourceRect = captureGeometry?.sourceRect ?: Rect(
-            localLeft - padding,
-            localTop - padding,
-            localLeft + width + padding,
-            localTop + height + padding,
-        )
-        if (sourceRect.width() <= 0 || sourceRect.height() <= 0) return
-        val targetWidth = captureGeometry?.targetWidth
-            ?: max(1, (sourceRect.width() / CAPTURE_DOWNSCALE).roundToInt())
-        val targetHeight = captureGeometry?.targetHeight
-            ?: max(1, (sourceRect.height() / CAPTURE_DOWNSCALE).roundToInt())
-        val requestedBarSource = captureGeometry?.barSource
-        val current = backdrop
-        val reusable = opticalSurfaceRootCopyScratch?.takeIf {
-            !it.isRecycled && it !== current &&
-                it.width == targetWidth && it.height == targetHeight
-        }
-        val target = reusable ?: Bitmap.createBitmap(
-            targetWidth,
-            targetHeight,
-            Bitmap.Config.ARGB_8888,
-        )
-        if (reusable != null) opticalSurfaceRootCopyScratch = null
-        opticalSurfaceRootCopyInFlight = true
-        // Adapter-selected pages deliver their copy
-        // callbacks on a dedicated thread: the strip compare and the full
-        // glass render used to run on the UI thread every vsync, competing
-        // with the app's own feed rendering and reading as insufficient bar
-        // frame rate during fast scrolls.
-        val copyHandler = appNavigationState?.opticalSurfaceCopyHandler() ?: if (usesCompositorSurfaceProbe()) {
-            compositorPixelCopyHandler ?: HandlerThread("LiquidTab-Compositor-PixelCopy").let { thread ->
-                thread.start()
-                compositorPixelCopyThread = thread
-                Handler(thread.looper).also { compositorPixelCopyHandler = it }
-            }
-        } else {
-            opticalSurfacePixelCopyHandler
-        }
-        runCatching {
-            PixelCopy.request(
-                sourceSurface,
-                sourceRect,
-                target,
-                { result ->
-                    var copySlotReleased = false
-                    try {
-                        glassPerfLogTick()
-                        if (result == PixelCopy.SUCCESS && opticalSurfaceSurfacePipelineActive) {
-                            val previous = backdrop
-                            appNavigationState?.onOpticalBackdropCaptured(requestedBarSource)
-                            backdrop = target
-                            if (previous !== target) {
-                                opticalSurfaceRootCopyScratch?.takeUnless(Bitmap::isRecycled)?.recycle()
-                                opticalSurfaceRootCopyScratch = previous
-                            }
-                            val stripChanged = previous == null || previous.isRecycled ||
-                                !previous.sameAs(target)
-                            if (context.packageName == MEITUAN_TAKEOUT_PACKAGE ||
-                                targetAdapter?.countsOpticalCompositorCopies == true ||
-                                targetAdapter?.usesOpticalSurfacePipeline == true
-                            ) {
-                                compositorSurfaceCopyCount++
-                                if (stripChanged) {
-                                    compositorSurfaceStaticStreak = 0
-                                } else {
-                                    compositorSurfaceStaticStreak++
-                                }
-                            }
-                            if (stripChanged) appNavigationState?.onOpticalBackdropChanged()
-                            if (appNavigationState?.overlapsOpticalCopyAndRender() == true) {
-                                // The published target remains read-only. The next copy
-                                // writes only the retired scratch buffer; callbacks and
-                                // rendering remain serialized on the adapter worker.
-                                copySlotReleased = true
-                                opticalSurfaceRootCopyInFlight = false
-                                appNavigationState?.onOpticalSurfaceCopyCompleted(root) {
-                                    requestOpticalSurfaceRootSurfaceFrame(afterFrameCommit = true)
-                                }
-                            }
-                            val barAnimating = isBarVisualStateAnimating()
-                            if (stripChanged || barAnimating || isDarkGlass() != lastSurfaceRenderDark) {
-                                if (targetAdapter?.deferOpticalRenderDuringBarAnimation == true && barAnimating) {
-                                    // During a bar gesture/transition the UI frame
-                                    // pump owns Surface submission. The copy thread
-                                    // only publishes the newest backdrop, avoiding
-                                    // duplicate lock contention without dropping an
-                                    // animation or optical update.
-                                    postInvalidateOnAnimation()
-                                } else {
-                                    compositorSurfaceRenderCount++
-                                    renderOpticalSurfaceSurface()
-                                }
-                            }
-                        } else if (target !== backdrop) {
-                            opticalSurfaceRootCopyScratch?.takeUnless(Bitmap::isRecycled)?.recycle()
-                            opticalSurfaceRootCopyScratch = target
-                        }
-                    } finally {
-                        // An overlapped request may already own the slot. Do not
-                        // clear its guard when the preceding render completes.
-                        if (!copySlotReleased) opticalSurfaceRootCopyInFlight = false
-                        if (!copySlotReleased && result == PixelCopy.SUCCESS && opticalSurfaceSurfacePipelineActive) {
-                            appNavigationState?.onOpticalSurfaceCopyCompleted(root) {
-                                requestOpticalSurfaceRootSurfaceFrame(afterFrameCommit = true)
-                            }
-                        }
-                    }
-                },
-                copyHandler,
-            )
-        }.onFailure {
-            opticalSurfaceRootCopyInFlight = false
-            if (target !== backdrop) {
-                opticalSurfaceRootCopyScratch?.takeUnless(Bitmap::isRecycled)?.recycle()
-                opticalSurfaceRootCopyScratch = target
-            }
-        }
-    }
-
-
-
-    private fun readPrivateField(instance: Any, name: String): Any? {
-
-        var type: Class<*>? = instance.javaClass
-
-        while (type != null) {
-
-            val field = runCatching { type.getDeclaredField(name) }.getOrNull()
-
-            if (field != null) {
-
-                return runCatching {
-
-                    field.isAccessible = true
-
-                    field.get(instance)
-
-                }.getOrNull()
-
-            }
-
-            type = type.superclass
-
-        }
-
-        return null
-
-    }
 
 
 
@@ -10453,17 +12827,25 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
     private fun isBarVisualStateAnimating(): Boolean =
 
-        touching || pressProgress > 0.001f || interactiveHighlightProgress > 0.001f ||
+        touching || pressProgress > 0.001f || restingTintAnimator?.isRunning == true ||
 
             barVisibilityAnimating || abs(panelDragOffset) > 0.001f ||
+            abs(indicatorVerticalOffset) > 0.001f ||
 
             abs(indicatorPosition - dragTarget) > 0.001f ||
 
             abs(indicatorScaleX - 1f) > 0.001f || abs(indicatorScaleY - 1f) > 0.001f
 
 
+    internal fun isSelectionMotionRunning(): Boolean =
+        isBarVisualStateAnimating() || indicatorVerticalSpring?.isRunning == true ||
+            mountedSprings?.run {
+                position.isRunning || velocity.isRunning || press.isRunning || scaleX.isRunning ||
+                    scaleY.isRunning || panelOffset.isRunning
+            } == true
+
     internal fun queueOpticalSurfaceRender() {
-        val renderHandler = appNavigationState?.opticalSurfaceCopyHandler() ?: compositorPixelCopyHandler
+        val renderHandler = appNavigationState?.opticalSurfaceCopyHandler()
         if (appNavigationState?.queueOpticalSurfaceRender(
                 renderHandler,
                 active = { opticalSurfaceSurfacePipelineActive },
@@ -10486,17 +12868,14 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         if (!surface.holder.surface.isValid) return
 
-        // Renders are invoked both from dispatchDraw (UI thread) and from the
-
-        // PixelCopy callback (compositor thread for JD, Meituan Takeout, and
-
-        // compositor-backed pages).
+        // Adapter frame delivery and UI animation both use this renderer.
 
         // The shared RenderNodes must never be recorded concurrently.
 
         synchronized(surfaceRenderLock) {
 
-            // JD's backdrop bitmap is immutable between PixelCopy deliveries.
+
+            // Adapter-published backdrops stay immutable between deliveries.
 
             // Slider springs may render several frames against that same frame;
 
@@ -10574,7 +12953,6 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 val dark = isDarkGlass()
 
-                lastSurfaceRenderDark = dark
 
                 drawGlassPanel(canvas, dark)
 
@@ -10610,6 +12988,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
             } finally {
 
                 surface.holder.unlockCanvasAndPost(canvas)
+
 
                 if (appNavigationState?.onOpticalSurfaceFrameRendered() == true) postInvalidateOnAnimation()
 
@@ -10648,6 +13027,12 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
         if (targetAdapter?.usesNativeOpticalBlur != true) return
 
+        // Disabling a never-created fallback must not allocate two invisible
+        // hardware layers. Missing framework capabilities are stable per Class;
+        // do not rediscover/throw on every promotion-page frame on other ROMs.
+        if (!enabled && opticalSurfaceNativeBlurView == null && opticalSurfaceNativeIndicatorView == null) return
+        if (enabled && !nativeBlurMethodsAvailable()) return
+
         val content = parent as? FrameLayout ?: return
 
         var blur = opticalSurfaceNativeBlurView
@@ -10676,7 +13061,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                     radius = { outerCornerRadiusPx() },
 
-                    smoothing = { config.cornerSmoothing },
+                    smoothing = { indicatorSmoothing() },
 
                 )
 
@@ -10723,6 +13108,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
                     radius = { height * (config.cornerRadiusPercent / 100f) },
 
                     smoothing = { config.cornerSmoothing },
+                    glasmio = targetAdapter?.useGlasmioContour == true,
 
                 )
 
@@ -10836,6 +13222,13 @@ internal fun drawOuterGlass(canvas: Canvas) {
     ) {
 
         val indicator = opticalSurfaceNativeIndicatorView ?: return
+        // A live capture lets the shared lens own material and sampled specular;
+        // never double-paint the native fallback underneath the shared lens.
+        if (!indicatorInteractionPolicy.rendersSelectionLens || usesSharpExpandedIndicator() ||
+            (targetAdapter?.samplesPanelHighlightInIndicator == true && hasUsableBackdrop())) {
+            indicator.visibility = View.INVISIBLE
+            return
+        }
 
         if (!usesOpticalSurfaceHybridBackdrop() || !opticalSurfaceNativeIndicatorActive) {
 
@@ -10887,7 +13280,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
 
 
-        if (!config.liquidGlassEnabled) {
+        if (!config.liquidGlassEnabled || suppressDirectSelectionLens()) {
 
             indicator.setRenderEffect(null)
 
@@ -10900,6 +13293,7 @@ internal fun drawOuterGlass(canvas: Canvas) {
         }
 
         val shader = opticalSurfaceNativeIndicatorShader ?: return
+        syncIndicatorLensContour(shader, baseWidth.toFloat(), baseHeight.toFloat(), radius)
 
         val effectSignature =
 
@@ -10909,7 +13303,8 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
                 (pressProgress * 100f).roundToInt().toLong() xor
 
-                ((radius * 100f).roundToInt().toLong() shl 8)
+                ((radius * 100f).roundToInt().toLong() shl 8) xor
+                (refractionMultiplier().toRawBits().toLong() shl 24)
 
         if (effectSignature == opticalSurfaceNativeIndicatorEffectSignature) return
 
@@ -10922,7 +13317,6 @@ internal fun drawOuterGlass(canvas: Canvas) {
         shader.setFloatUniform("offset", 0f, 0f)
 
         shader.setFloatUniform("cornerRadii", radius, radius, radius, radius)
-
         shader.setFloatUniform(
 
             "refractionHeight",
@@ -10935,13 +13329,14 @@ internal fun drawOuterGlass(canvas: Canvas) {
 
             "refractionAmount",
 
-            -lerp(14f, 19f, pressProgress) * density * lensProgress,
+            -lerp(14f, 19f, pressProgress) * density * lensProgress * refractionMultiplier(),
 
         )
 
         shader.setFloatUniform("depthEffect", 1f)
 
-        shader.setFloatUniform("chromaticAberration", 0.42f)
+        shader.setFloatUniform("chromaticAberration",
+            io.github.offlineglass.rendering.indicatorChromaticAberration(pressProgress, 0.42f))
 
         indicator.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
 
@@ -11236,7 +13631,7 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         val blurRadius = 8f * density * progress
 
-        selectionPath.setBottomBarSquircle(selectionRect, radius, config.cornerSmoothing)
+        prepareSelectionOutline(radius)
 
         runCatching {
 
@@ -11316,11 +13711,17 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
      */
 
-    private fun drawLiquidIndicatorLighting(canvas: Canvas, dark: Boolean, radius: Float) {
+    private fun drawLiquidIndicatorLighting(canvas: Canvas, dark: Boolean, radius: Float, opacity: Float) {
+        if (opacity <= 0f) return
+        // These are synthetic full-pill white/black/coloured fills, not the
+        // sampled optical refraction or dispersion. They must not tint an active
+        // lens in either theme, including the release-to-rest animation.
+        if (indicatorInteractionPolicy.expandsOnInteraction &&
+            (touching || (pressProgress > 0.001f && !returningRestingTint))) return
 
-        val progress = pressProgress.coerceIn(0f, 1f)
+        val progress = if (returningRestingTint) 0f else pressProgress.coerceIn(0f, 1f)
 
-        selectionPath.setBottomBarSquircle(selectionRect, radius, config.cornerSmoothing)
+        prepareSelectionOutline(radius)
 
         canvas.save()
 
@@ -11334,15 +13735,15 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         val liftAlpha = if (dark) {
 
-            0.012f + 0.024f * progress
+            io.github.offlineglass.rendering.BottomBarIndicatorStyle.idleLiftAlpha(true) + 0.024f * progress
 
         } else {
 
-            0.008f + 0.022f * progress
+            io.github.offlineglass.rendering.BottomBarIndicatorStyle.idleLiftAlpha(false) + 0.022f * progress
 
         }
 
-        lightingPaint.color = Color.argb((liftAlpha * 255f).toInt(), 255, 255, 255)
+        lightingPaint.color = Color.argb((liftAlpha * opacity * 255f).roundToInt(), 255, 255, 255)
 
         canvas.drawPath(selectionPath, lightingPaint)
 
@@ -11354,11 +13755,11 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         val blackAlpha = if (dark) {
 
-            0.13f + 0.14f * progress
+            io.github.offlineglass.rendering.BottomBarIndicatorStyle.idleShadeAlpha(true) + 0.14f * progress
 
         } else {
 
-            0.04f + 0.08f * progress
+            io.github.offlineglass.rendering.BottomBarIndicatorStyle.idleShadeAlpha(false) + 0.08f * progress
 
         }
 
@@ -11366,15 +13767,21 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         lightingPaint.blendMode = BlendMode.SRC_OVER
 
-        lightingPaint.color = Color.argb((blackAlpha * 255f).toInt(), 0, 0, 0)
+        lightingPaint.color = Color.argb((blackAlpha * opacity * 255f).roundToInt(), 0, 0, 0)
+        val boundedSyntheticLight = compoundCollapseProgress > 0f &&
+            width > 0 && height > 0 && !selectionRect.isEmpty
 
         if (canvas.isHardwareAccelerated) {
 
-            indicatorShadowNode.setPosition(0, 0, width, height)
-
             perfNodeRecords++
-
-            val shadowCanvas = indicatorShadowNode.beginRecording(width, height)
+            val shadowCanvas = if (boundedSyntheticLight) {
+                io.github.offlineglass.rendering.CollapsedSyntheticLighting.begin(
+                    indicatorShadowNode, width, height, selectionRect.left, selectionRect.right, blackBlur,
+                )
+            } else {
+                indicatorShadowNode.setPosition(0, 0, width, height)
+                indicatorShadowNode.beginRecording(width, height)
+            }
 
             shadowCanvas.drawPath(selectionPath, lightingPaint)
 
@@ -11394,8 +13801,6 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         }
 
-
-
         val colorBlur = lerp(0.3f, 0.6f, progress) * density
 
         val offset = lerp(0.25f, 1.1f, progress) * density
@@ -11406,11 +13811,16 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         val causticsCanvas = if (canvas.isHardwareAccelerated) {
 
-            indicatorCausticsNode.setPosition(0, 0, width, height)
-
             perfNodeRecords++
-
-            indicatorCausticsNode.beginRecording(width, height)
+            if (boundedSyntheticLight) {
+                io.github.offlineglass.rendering.CollapsedSyntheticLighting.begin(
+                    indicatorCausticsNode, width, height, selectionRect.left - offset,
+                    selectionRect.right + offset * 0.9f, colorBlur,
+                )
+            } else {
+                indicatorCausticsNode.setPosition(0, 0, width, height)
+                indicatorCausticsNode.beginRecording(width, height)
+            }
 
         } else {
 
@@ -11418,29 +13828,29 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         }
 
-        val blueAlpha = 0.035f * progress + if (dark) 0.025f else 0.018f
+        val blueAlpha = 0.035f * progress + io.github.offlineglass.rendering.BottomBarIndicatorStyle.idleBlueAlpha(dark)
 
-        lightingPaint.color = Color.argb((blueAlpha * 255f).toInt(), 0x64, 0xC8, 0xFF)
+        lightingPaint.color = Color.argb((blueAlpha * opacity * 255f).roundToInt(), 0x64, 0xC8, 0xFF)
 
         lightingRect.set(selectionRect)
 
         lightingRect.offset(-offset, negativeOffset)
 
-        lightingPath.setBottomBarSquircle(lightingRect, radius, config.cornerSmoothing)
+        lightingPath.setBottomBarSquircle(lightingRect, radius, indicatorSmoothing())
 
         causticsCanvas.drawPath(lightingPath, lightingPaint)
 
 
 
-        val pinkAlpha = 0.03f * progress + if (dark) 0.020f else 0.016f
+        val pinkAlpha = 0.03f * progress + io.github.offlineglass.rendering.BottomBarIndicatorStyle.idlePinkAlpha(dark)
 
-        lightingPaint.color = Color.argb((pinkAlpha * 255f).toInt(), 0xFF, 0xA0, 0xD8)
+        lightingPaint.color = Color.argb((pinkAlpha * opacity * 255f).roundToInt(), 0xFF, 0xA0, 0xD8)
 
         lightingRect.set(selectionRect)
 
         lightingRect.offset(offset * 0.9f, negativeOffset * 0.5f)
 
-        lightingPath.setBottomBarSquircle(lightingRect, radius, config.cornerSmoothing)
+        lightingPath.setBottomBarSquircle(lightingRect, radius, indicatorSmoothing())
 
         causticsCanvas.drawPath(lightingPath, lightingPaint)
 
@@ -11488,47 +13898,18 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
 
 
-    private fun drawInteractiveHighlight(canvas: Canvas) {
-
-        val progress = interactiveHighlightProgress
-
-        if (progress <= 0.001f) return
-
-        fillPaint.shader = null
-
-        fillPaint.blendMode = BlendMode.PLUS
-
-        fillPaint.color = Color.argb((0.06f * progress * 255f).toInt(), 255, 255, 255)
-
-        canvas.drawRect(outerRect, fillPaint)
-
-        fillPaint.shader = RadialGradient(
-
-            (4f * density + (indicatorPosition + 0.5f) * tabWidthPx() + translationX)
-
-                .coerceIn(0f, width.toFloat()),
-
-            height / 2f,
-
-            height * 1.2f,
-
-            Color.argb((0.12f * progress * 255f).toInt(), 255, 255, 255),
-
-            Color.TRANSPARENT,
-
-            Shader.TileMode.CLAMP,
-
-        )
-
-        canvas.drawRect(outerRect, fillPaint)
-
-        fillPaint.shader = null
-
-        fillPaint.blendMode = null
-
+    /** Native accessory surfaces share the panel's settings and device-tilt light. */
+    internal fun drawAccessoryPanelHighlight(canvas: Canvas, target: RectF, radius: Float, edge: Path) {
+        if (!config.outlineEnabled) return
+        val save = canvas.save()
+        canvas.clipPath(edge)
+        drawBloomStroke(canvas, target, radius,
+            (0.58f * config.darkBarHighlightStrength).coerceAtMost(1f),
+            0f, outerBloomShader, featherInside = true, featherEdgePath = edge)
+        io.github.offlineglass.rendering.GlassEdgeHighlight.drawPanelHairline(
+            canvas, edge, panelHairlinePaint, density, isDarkGlass())
+        canvas.restoreToCount(save)
     }
-
-
 
     private fun drawBloomStroke(
 
@@ -11542,11 +13923,29 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         rotation: Float,
 
-        shader: RuntimeShader?,
+        restingShader: RuntimeShader?,
+
+        strokeWidthDp: Float = 1f,
+
+        featherInside: Boolean = false,
+        featherEdgePath: Path? = null,
+        edgeTransparency: Float = io.github.offlineglass.rendering.GlassEdgeHighlight.transparency,
+        animatedShader: RuntimeShader? = null,
+        circle: Boolean = false,
+        darkTint: Int? = null,
 
     ) {
+        if (target === outerRect && adapterBarLayout() != null) {
+            drawBloomStroke(canvas, compoundMainRect, radius, alpha, rotation, restingShader, strokeWidthDp,
+                featherInside, featherEdgePath, edgeTransparency, darkTint = darkTint)
+            drawBloomStroke(canvas, compoundActionRect, compoundActionRect.height() / 2f, alpha, rotation, restingShader, strokeWidthDp,
+                edgeTransparency = edgeTransparency, darkTint = darkTint)
+            return
+        }
 
-        if (alpha <= 0f || target.isEmpty || shader == null || !canvas.isHardwareAccelerated) return
+        val highlightAlpha = if (target === compoundActionRect)
+            alpha * (adapterBarLayout()?.actionHighlightScale ?: 1f) else alpha
+        if (highlightAlpha <= 0f || target.isEmpty || restingShader == null || !canvas.isHardwareAccelerated) return
 
         runCatching {
 
@@ -11558,17 +13957,48 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
             val halfHeight = height / 2f
 
-            shader.setFloatUniform("halfView", halfWidth, halfHeight)
+            if (featherEdgePath != null) {
+                // The main panel already clips to this very same contour.
+                lightingPath.set(featherEdgePath)
+                lightingPath.offset(-target.left, -target.top)
+            } else {
+                lightingRect.set(0f, 0f, width, height)
+                if (target === compoundMainRect && compoundCircleProgress >= 1f) {
+                    lightingPath.rewind()
+                    lightingPath.addOval(lightingRect, Path.Direction.CW)
+                } else lightingPath.setBottomBarSquircle(lightingRect, radius, when {
+                    restingShader === indicatorBloomShader -> indicatorSmoothing()
+                    target === compoundMainRect -> compoundMainSmoothing()
+                    else -> config.cornerSmoothing
+                })
+            }
+            val reach = 4.25f * density * strokeWidthDp
+            val shader = animatedShader?.takeIf {
+                runCatching {
+                    io.github.offlineglass.rendering.GlassEdgeHighlight.prepareAnimatedPanelEdge(
+                        it, lightingPath, reach, circle
+                    )
+                }.getOrDefault(false)
+            } ?: restingShader
 
-            shader.setFloatUniform("highlightAlpha", alpha)
-
-            shader.setColorUniform("strokeColor", Color.WHITE)
-
-            shader.setFloatUniform("strokeAlphaMul", 0.12f)
-
-            setBloomLight(shader, "1", rotation, primary = true)
-
-            setBloomLight(shader, "2", rotation, primary = false)
+            val uniformCache = exactBloomWork?.let { caches ->
+                synchronized(caches) { caches.getOrPut(shader) {
+                    io.github.offlineglass.rendering.ExactOpticalUniformCache(shader)
+                } }
+            }
+            if (uniformCache == null) {
+                shader.setFloatUniform("halfView", halfWidth, halfHeight)
+                shader.setFloatUniform("highlightAlpha", highlightAlpha)
+                shader.setColorUniform("strokeColor", Color.WHITE)
+                shader.setFloatUniform("strokeAlphaMul", 0.12f)
+            } else {
+                uniformCache.floats("halfView", halfWidth, halfHeight)
+                uniformCache.floats("highlightAlpha", highlightAlpha)
+                uniformCache.color("strokeColor", Color.WHITE)
+                uniformCache.floats("strokeAlphaMul", 0.12f)
+            }
+            setBloomLight(shader, "1", rotation, primary = true, uniformCache)
+            setBloomLight(shader, "2", rotation, primary = false, uniformCache)
 
 
 
@@ -11576,23 +14006,54 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
             bloomPaint.style = Paint.Style.STROKE
 
-            bloomPaint.strokeWidth = density
+            bloomPaint.strokeWidth = density * strokeWidthDp
 
-            lightingRect.set(0f, 0f, width, height)
-
-            lightingPath.setBottomBarSquircle(lightingRect, radius, config.cornerSmoothing)
-
-            canvas.save()
-
-            canvas.translate(target.left, target.top)
-
-            canvas.drawPath(lightingPath, bloomPaint)
-
-            canvas.restore()
-
-            bloomPaint.shader = null
-
-            bloomPaint.style = Paint.Style.FILL
+            val save = canvas.save()
+            val originalBloomAlpha = bloomPaint.alpha
+            try {
+                canvas.translate(target.left, target.top)
+                val dark = isDarkGlass()
+                val drawn = if (shader === animatedShader) {
+                    traceOpticalWork("LiquidTab.Panel.AnimatedEdge") {
+                        io.github.offlineglass.rendering.GlassEdgeHighlight.drawContinuousLight(
+                            canvas, lightingPath, bloomPaint, shader, reach, dark, edgeTransparency, circle, darkTint
+                        )
+                    }
+                } else {
+                    io.github.offlineglass.rendering.GlassEdgeHighlight.drawContinuousLight(
+                        canvas, lightingPath, bloomPaint, shader, reach, dark, edgeTransparency, darkTint = darkTint
+                    )
+                }
+                if (drawn) return@runCatching
+                bloomPaint.alpha = io.github.offlineglass.rendering.GlassEdgeHighlight.fallbackLightAlpha(originalBloomAlpha, dark, edgeTransparency)
+                if (dark && darkTint != null) bloomPaint.colorFilter = android.graphics.LightingColorFilter(darkTint, 0)
+                shader.setFloatUniform("whiteLight", if (dark) 0f else 1f)
+                if (featherInside) {
+                    if (featherEdgePath == null) canvas.clipPath(lightingPath)
+                    // The shader redistributes brightness from the core into
+                    // wider shoulders, all extending inward from the same edge.
+                    val widthPx = 2f * density * strokeWidthDp
+                    bloomPaint.strokeWidth = 2.25f * widthPx
+                    shader.setFloatUniform("featherBand", 4f)
+                    canvas.drawPath(lightingPath, bloomPaint)
+                    bloomPaint.strokeWidth = 1.65f * widthPx
+                    shader.setFloatUniform("featherBand", 3f)
+                    canvas.drawPath(lightingPath, bloomPaint)
+                    bloomPaint.strokeWidth = 1.15f * widthPx
+                    shader.setFloatUniform("featherBand", 2f)
+                    canvas.drawPath(lightingPath, bloomPaint)
+                    bloomPaint.strokeWidth = .65f * widthPx
+                    shader.setFloatUniform("featherBand", 1f)
+                }
+                canvas.drawPath(lightingPath, bloomPaint)
+            } finally {
+                canvas.restoreToCount(save)
+                bloomPaint.alpha = originalBloomAlpha
+                bloomPaint.colorFilter = null
+                bloomPaint.shader = null
+                bloomPaint.style = Paint.Style.FILL
+                if (featherInside) shader.setFloatUniform("featherBand", 0f)
+            }
 
         }
 
@@ -11600,7 +14061,8 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
 
 
-    private fun setBloomLight(shader: RuntimeShader, suffix: String, rotation: Float, primary: Boolean) {
+    private fun setBloomLight(shader: RuntimeShader, suffix: String, rotation: Float, primary: Boolean,
+        cache: io.github.offlineglass.rendering.ExactOpticalUniformCache? = null) {
 
         val dx: Float
 
@@ -11616,15 +14078,12 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
             // (KernelSU liquid-bar / miuix-blur rememberDeviceTilt port); a
 
-            // near-flat device keeps the upright (0, -1) reference. Each
+            // near-flat device keeps the upright (0, -1) reference. Both
+            // panel lights share the vertical axis. The pressed lens keeps its rotation.
 
-            // highlight then rotates only its primary light (-45 degrees for
+            var gx = if (config.postureEffectsEnabled) BloomTiltTracker.gravityX else 0f
 
-            // the panel, +90 for the pill).
-
-            var gx = BloomTiltTracker.gravityX
-
-            var gy = BloomTiltTracker.gravityY
+            var gy = if (config.postureEffectsEnabled) BloomTiltTracker.gravityY else 0f
 
             when (displayRotationCompat()) {
 
@@ -11686,11 +14145,15 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
         val length = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(0.000001f)
 
-        shader.setFloatUniform("lightDir$suffix", dx / length, dy / length, dz / length)
-
-        shader.setColorUniform("lightColor$suffix", Color.WHITE)
-
-        shader.setFloatUniform("lightIntensity$suffix", intensity)
+        if (cache == null) {
+            shader.setFloatUniform("lightDir$suffix", dx / length, dy / length, dz / length)
+            shader.setColorUniform("lightColor$suffix", Color.WHITE)
+            shader.setFloatUniform("lightIntensity$suffix", intensity)
+        } else {
+            cache.floats("lightDir$suffix", dx / length, dy / length, dz / length)
+            cache.color("lightColor$suffix", Color.WHITE)
+            cache.floats("lightIntensity$suffix", intensity)
+        }
 
     }
 
@@ -11702,13 +14165,16 @@ internal fun disableOpticalSurfaceNativeBlur(view: View) {
 
 
 
+    private fun pageTintFraction(): Float =
+        (appNavigationState?.surfaceTintFraction() ?: 1f).let {
+            if (it.isFinite()) it.coerceIn(0f, 1f) else 1f
+        }
+
 internal fun surfaceContainerColor(dark: Boolean): Int {
-
-        val alpha = ((if (dark) config.darkAlpha else config.lightAlpha) * 255f)
-
-            .toInt().coerceIn(0, 255)
-
-        return if (dark) Color.argb(alpha, 33, 31, 38) else Color.argb(alpha, 255, 255, 255)
+        val configured = config.surfaceTintColor(dark)
+        val color = navigationColors?.panelFill(configured) ?: configured
+        if (targetAdapter?.absoluteBarOpacity(config) != null) return adapterSurfaceOpacity(color)
+        return (color and 0x00ffffff) or ((Color.alpha(color) * pageTintFraction()).roundToInt() shl 24)
 
     }
 
@@ -11726,22 +14192,9 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
                 else (slotCount - 1).coerceAtLeast(0)
         }
 
-        // XHS fragment changes and the global show/hide animation can overlap.
-
-        // Its native selected flags are stale for several draw frames (and in
-
-        // some builds Store remains selected while Home is already visible).
-
-        // The glass host is the sole hit target, so its own committed index is
-
-        // the stable source of truth.  This prevents animation invalidations
-
-        // from changing navigation state and keeps cold start on Home.
-
         if (targetAdapter?.usesCommittedSelection == true) {
-
+            appNavigationState?.confirmCommittedSelection(navigationSource, slotCount)?.let { return it }
             return selectedIndex.coerceIn(0, slotCount - 1)
-
         }
 
         // JD's hidden row can report two selected descendants at once and its
@@ -11754,7 +14207,7 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
         appNavigationState?.resolveSelectedIndex(navigationSource, slotCount)?.let { return it }
 
-        if (context.packageName == FILE_MANAGER_PACKAGE && sliderEnabled) {
+        if (context.packageName == FILE_MANAGER_PACKAGE && sliderEnabled && targetAdapter?.ownsNavigationDrawing != true) {
 
             // The main tab row exposes its selection as a plain View overlay
 
@@ -11992,6 +14445,7 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
         captureListener = null
 
+        discardSoftwareSpare()
         backdrop?.recycle()
 
         backdrop = null
@@ -12009,35 +14463,42 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
         val root = rootView
 
         captureListener = ViewTreeObserver.OnPreDrawListener {
+            if (!isAttachedToWindow || windowVisibility != View.VISIBLE) return@OnPreDrawListener true
+            checkVideoTree()
+            // A preceding traversal may have been cancelled by the application.
+            sharedInitialSelectionRead = false
+            if (sharedGlass != null && isShown && width > 0 && height > 0) {
+                sharedGlass?.let(::updateSharedGlass)
+                val first = glasmioFirstContent
+                if (first != null) {
+                    val list = appNavigationState?.resolveBackdropScene(this) as? ViewGroup
+                    glasmioFirstContent = null
+                    if (list != null && list.isScrollContainer && first.needsLayout(list, this)) {
+                        // Recheck the async header next frame without cancelling
+                        // the already measured application window's first draw.
+                        postInvalidateOnAnimation()
+                    }
+                }
+            }
 
             val now = SystemClock.uptimeMillis()
 
-            // During a tap-driven page switch, let the native page transition
-            // own the frame budget. Keep the already-rendered glass untouched;
-            // only defer per-frame probing/capture preparation briefly.
-            if (now < barAnimationPriorityUntil) return@OnPreDrawListener true
-
-            if (targetAdapter?.usesDirectOpticalBackdropMode == true) {
-
-                // JD composes its feeds from native Views AND H5/WebViews
-
-                // (the 新品 page is a JDWebView-backed H5 surface; browse and
-
-                // video also host independent media surfaces). A live RenderNode
-
-                // alone cannot reach inside a WebView, so live sampling flashes
-
-                // wherever H5 pixels are expected. Every JD page therefore uses
-
-                // the compositor host path (worker PixelCopy + stable bitmap),
-
-                // which reads WebView and native content alike.
-
-                syncBackdropRendererMode()
-
+            // Defer expensive capture/probing, not the live scene handoff.
+            // On a page replacement (most visible returning to an image feed),
+            // retaining the old scene for 240 ms exposes the new sharp page
+            // through the old scene's holes until the wrapper finally refreshes.
+            // Refresh only GPU references here: no bitmap capture or new pump.
+            if (now < barAnimationPriorityUntil &&
+                targetAdapter?.keepsBackdropDuringTapTransition != true) {
+                if (isShown && hasOpticalWindowFocus() && windowVisibility == View.VISIBLE &&
+                    !compositorBlurBehind && targetAdapter?.usesDirectOpticalBackdropMode != true &&
+                    !isOpticalSurfaceSelected() && appNavigationState?.pauseBackdropWork(this) != true) {
+                    prepareLiveBackdropScene()
+                }
                 return@OnPreDrawListener true
-
             }
+
+            if (targetAdapter?.usesDirectOpticalBackdropMode == true) syncBackdropRendererMode()
 
             if (appNavigationState?.pauseBackdropDuringBarExit == true &&
                 barVisibilityAnimating && !barVisibilityTarget
@@ -12051,6 +14512,11 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
                 abs(indicatorPosition - dragTarget) > 0.001f
 
+            // Visibility tracking belongs to the source listener and remains
+            // active. Sampling an entirely hidden panel can be paused by its
+            // adapter without interrupting an exit/entry animation.
+            if (appNavigationState?.pauseBackdropWork(this) == true) return@OnPreDrawListener true
+
             if (context.packageName != QQ_PACKAGE &&
 
                 appNavigationState?.deferThemeDetection(now) != true
@@ -12060,120 +14526,27 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
             // The pre-draw listener also owns lightweight page/theme state.
             // Keep that listener alive in solid mode, but never walk the
             // backdrop scene or request a frame that cannot be displayed.
-            appNavigationState?.onHostFrame(this)
+            dispatchHostFrame()
+            if (!isShown || !hasOpticalWindowFocus() || windowVisibility != View.VISIBLE) return@OnPreDrawListener true
             if (config.solidBarEnabled) {
                 return@OnPreDrawListener true
             }
 
+            // During the HyperOS handoff the GPU bridge already holds the
+            // last frame. Keep host, artwork and fold callbacks running above.
+            if (presentingTransitionSnapshot()) return@OnPreDrawListener true
             if (!compositorBlurBehind) {
-                appNavigationState?.requestVideoBackdrop(this, currentPageAllowsNavigation())
-            }
-
-            if (context.packageName == MEITUAN_TAKEOUT_PACKAGE) {
-
-                // Every Meituan Takeout tab renders through the compositor
-
-                // readback pipeline: the webview tabs (神券/活动) flicker
-
-                // under live RenderNode sampling, and the home tab's live
-
-                // scene walked all siblings and re-recorded on the UI thread
-
-                // every preDraw, which read as insufficient bar frame rate.
-
-                updateOpticalSurfaceSurfaceRenderer(true)
-
-                return@OnPreDrawListener true
-
+                appNavigationState?.requestVideoBackdrop(this)
             }
 
             if (!compositorBlurBehind && prepareLiveBackdropScene()) return@OnPreDrawListener true
 
-            val opticalSurface = isOpticalSurfaceSelected()
-
-            if (!opticalSurface) opticalSurfaceSnapshotReady = false
-
-            if (opticalSurface) {
-
-                if (opticalSurfaceSurfacePipelineActive) {
-
-                    // The probe loop owns the copy cadence for the promotion
-
-                    // tab; re-requesting here as well would double-count the
-
-                    // vsync tick and break the cadence stride.
-
-                    return@OnPreDrawListener true
-
-                }
-
-                // The regular Meco WebView has no independently copyable
-
-                // Surface. Its promotion path is compositor-only: retaining a
-
-                // software frame here is the sole source of the visible ghost.
-
-                if (usesOpticalSurfaceHybridBackdrop()) {
-
-                    // Still need to capture the backdrop for the glass
-
-                    // effect to have content to work with.
-
-                    if (backdrop == null || backdrop?.isRecycled == true) {
-
-                        val captureRoot = appNavigationState?.resolveBackdropScene(this)
-                            ?: (navigationSource?.parent as? View) ?: root
-
-                        captureBackdrop(captureRoot)
-
-                    }
-
-                    return@OnPreDrawListener true
-
-                }
-
-                if ((!animating || barVisibilityAnimating) &&
-
-                    !opticalSurfacePixelCopyInFlight && isShown &&
-
-                    width > 0 && height > 0 && now - lastCapture >= OPTICAL_SURFACE_CAPTURE_INTERVAL_MS
-
-                ) {
-
-                    lastCapture = now
-
-                    val textureCopyStarted = captureOpticalSurfaceTextureBackdrop()
-
-                    if (!textureCopyStarted && !opticalSurfaceSnapshotReady && !capturing) {
-
-                        captureBackdrop(appNavigationState?.resolveBackdropScene(this)
-                            ?: (navigationSource?.parent as? View) ?: root)
-
-                        opticalSurfaceSnapshotReady = true
-
-                        invalidate()
-
-                    }
-
-                }
-
-                return@OnPreDrawListener true
-
-            }
-
-            // JD: with the compositor-readback pipeline active the PixelCopy
-
-            // result owns the backdrop. The generic 96ms software capture
-
-            // would re-draw the whole content tree (feed + WebView) on the UI
-
-            // thread and swap in a differently-sized bitmap that fights the
-
-            // surface pipeline.
-
             if (opticalSurfaceSurfacePipelineActive) return@OnPreDrawListener true
 
+            val freshSoftwareInput = appNavigationState?.needsFreshSoftwareBackdrop() == true
             val interval = when {
+
+                freshSoftwareInput -> 0L
 
                 backdrop == null -> 0L
 
@@ -12185,7 +14558,7 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
             }
 
-            if (!animating && !capturing && isShown &&
+            if ((!animating || freshSoftwareInput) && !capturing && isShown &&
 
                 width > 0 && height > 0 && now - lastCapture >= interval
 
@@ -12193,7 +14566,8 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
                 lastCapture = now
 
-                val captureSource = parent as? View
+                val captureSource = (if (freshSoftwareInput) appNavigationState?.resolveBackdropScene(this) else null)
+                    ?: parent as? View
 
                 captureBackdrop(captureSource ?: root)
 
@@ -12207,215 +14581,6 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
 
 
-    /**
-
-     * Some app pages are rendered into a TextureView. Sampling the
-
-     * WebView's RenderNode makes Meco draw the asynchronous page twice and is
-
-     * the source of the former full-page flashing. PixelCopy reads only the
-
-     * small texture strip behind the glass from the already composed surface,
-
-     * so the existing refraction shaders remain live without repainting the
-
-     * page or copying the whole screen.
-
-     */
-
-    private fun captureOpticalSurfaceTextureBackdrop(): Boolean {
-
-        if (!isOpticalSurfaceSelected() || opticalSurfacePixelCopyInFlight) return false
-
-        val retainedTexture = opticalSurfaceTextureView
-
-            ?.takeIf { it.isAttachedToWindow && it.isAvailable && it.width > 0 && it.height > 0 }
-
-        val now = SystemClock.uptimeMillis()
-
-        val texture = retainedTexture ?: run {
-
-            if (now - opticalSurfaceLastTextureProbe < OPTICAL_SURFACE_TEXTURE_PROBE_INTERVAL_MS) return false
-
-            opticalSurfaceLastTextureProbe = now
-
-            findOpticalSurfaceTextureView()?.also { opticalSurfaceTextureView = it }
-
-        } ?: return false
-
-
-
-        val textureLocation = IntArray(2).also(texture::getLocationInWindow)
-
-        val hostLocation = IntArray(2).also(::getLocationInWindow)
-
-        val desiredPadding = 24f * density
-
-        val availablePadding = minOf(
-
-            desiredPadding,
-
-            (hostLocation[0] - textureLocation[0]).toFloat(),
-
-            (textureLocation[0] + texture.width - hostLocation[0] - width).toFloat(),
-
-            (hostLocation[1] - textureLocation[1]).toFloat(),
-
-            (textureLocation[1] + texture.height - hostLocation[1] - height).toFloat(),
-
-        ).coerceAtLeast(0f)
-
-        if (abs(availablePadding - opticalSurfaceBackdropPadding) >= 1f) {
-
-            opticalSurfaceBackdropPadding = availablePadding
-
-            configureGlassEffects()
-
-        }
-
-        val padding = opticalSurfaceBackdropPadding.roundToInt()
-
-        val sourceRect = Rect(
-
-            hostLocation[0] - textureLocation[0] - padding,
-
-            hostLocation[1] - textureLocation[1] - padding,
-
-            hostLocation[0] - textureLocation[0] + width + padding,
-
-            hostLocation[1] - textureLocation[1] + height + padding,
-
-        )
-
-        if (sourceRect.left < 0 || sourceRect.top < 0 ||
-
-            sourceRect.right > texture.width || sourceRect.bottom > texture.height ||
-
-            sourceRect.width() <= 0 || sourceRect.height() <= 0
-
-        ) return false
-
-
-
-        val targetWidth = max(1, sourceRect.width() / CAPTURE_DOWNSCALE.toInt())
-
-        val targetHeight = max(1, sourceRect.height() / CAPTURE_DOWNSCALE.toInt())
-
-        val target = opticalSurfacePixelCopyScratch
-
-            ?.takeIf { !it.isRecycled && it.width == targetWidth && it.height == targetHeight }
-
-            ?: Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-
-        opticalSurfacePixelCopyScratch = null
-
-        val surface = runCatching { Surface(texture.surfaceTexture) }.getOrNull() ?: return false
-
-        opticalSurfacePixelCopyInFlight = true
-
-        return runCatching {
-
-            PixelCopy.request(
-
-                surface,
-
-                sourceRect,
-
-                target,
-
-                { result ->
-
-                    surface.release()
-
-                    opticalSurfacePixelCopyInFlight = false
-
-                    if (result == PixelCopy.SUCCESS && isAttachedToWindow && isOpticalSurfaceSelected()) {
-
-                        val previous = backdrop
-
-                        backdrop = target
-
-                        opticalSurfaceSnapshotReady = true
-
-                        if (previous != null && !previous.isRecycled &&
-
-                            previous.width == target.width && previous.height == target.height
-
-                        ) {
-
-                            opticalSurfacePixelCopyScratch = previous
-
-                        } else {
-
-                            previous?.takeUnless(Bitmap::isRecycled)?.recycle()
-
-                        }
-
-                        postInvalidateOnAnimation()
-
-                    } else {
-
-                        opticalSurfacePixelCopyScratch = target
-
-                    }
-
-                },
-
-                opticalSurfacePixelCopyHandler,
-
-            )
-
-            true
-
-        }.getOrElse {
-
-            opticalSurfacePixelCopyInFlight = false
-
-            opticalSurfacePixelCopyScratch = target
-
-            surface.release()
-
-            false
-
-        }
-
-    }
-
-
-
-    private fun findOpticalSurfaceTextureView(): TextureView? {
-
-        val root = navigationSource?.parent as? ViewGroup ?: return null
-
-        val stack = ArrayDeque<View>()
-
-        stack += root
-
-        while (stack.isNotEmpty()) {
-
-            val view = stack.removeLast()
-
-            if (view.javaClass == TextureView::class.java && view is TextureView &&
-
-                view.visibility == View.VISIBLE && view.isAvailable &&
-
-                view.width >= root.width * 0.9f && view.height >= root.height * 0.8f &&
-
-                view.ancestorsAreVisible()
-
-            ) return view
-
-            if (view is ViewGroup) {
-
-                for (index in 0 until view.childCount) stack += view.getChildAt(index)
-
-            }
-
-        }
-
-        return null
-
-    }
 
 
 
@@ -12435,21 +14600,32 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
         val scaledHeight = max(1, (captureHeight / CAPTURE_DOWNSCALE).toInt())
 
-        val target = backdrop?.takeIf { it.width == scaledWidth && it.height == scaledHeight && !it.isRecycled }
-
-            ?: Bitmap.createBitmap(scaledWidth, scaledHeight, Bitmap.Config.ARGB_8888).also {
-
-                backdrop?.recycle()
-
-                backdrop = it
-
-            }
-
-
-
-        val rootLocation = IntArray(2)
-
-        val hostLocation = IntArray(2)
+        // Never rewrite the image still referenced by the active lens just
+        // to find out that the next capture is identical. A second small
+        // software buffer is used only on explicitly eligible plain scenes.
+        val current = backdrop?.takeIf { !it.isRecycled && it.isMutable &&
+            it.width == scaledWidth && it.height == scaledHeight }
+        val panel = sharedGlass
+        val eligible = panel != null && appNavigationState?.canCompareSoftwarePixels() == true &&
+            !liveBackdropActive && !isLayoutRequested && !barVisibilityAnimating &&
+            !isSelectionMotionRunning() && appNavigationState?.videoBackdrop() == null
+        if (current == null || panel == null || (softwarePanel != null && softwarePanel !== panel)) discardSoftwareSpare()
+        // drawBackdropContent composites the bitmap over the window backing.
+        // A resized lens can also quantize to the same downsampled dimensions.
+        val backing = if (eligible) liveSceneBackgroundColor(parent as? View ?: this) else 0
+        val compare = eligible && current != null && softwarePanel === panel &&
+            softwareWidth == width && softwareHeight == height &&
+            softwarePadding == padding && softwareBacking == backing
+        softwarePanel = null
+        val target = if (compare) {
+            softwareSpare ?: Bitmap.createBitmap(scaledWidth, scaledHeight, Bitmap.Config.ARGB_8888)
+                .also { softwareSpare = it }
+        } else current ?: Bitmap.createBitmap(scaledWidth, scaledHeight, Bitmap.Config.ARGB_8888).also {
+            backdrop?.takeIf { old -> old.isMutable }?.recycle()
+            backdrop = it
+        }
+        val rootLocation = softwareRootLocation
+        val hostLocation = softwareHostLocation
 
         root.getLocationInWindow(rootLocation)
 
@@ -12472,6 +14648,27 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
             bitmapCanvas.translate(-x.toFloat() + padding, -y.toFloat() + padding)
 
             root.draw(bitmapCanvas)
+            if (compare && (backdrop !== current || softwareSpare !== target)) return
+            if (eligible && panel === sharedGlass && !isLayoutRequested) {
+                softwarePanel = panel
+                softwareWidth = width
+                softwareHeight = height
+                softwarePadding = padding
+                softwareBacking = backing
+            }
+            if (compare) {
+                if (softwarePanel === panel && current!!.sameAs(target)) {
+                    appNavigationState?.onSoftwareBackdropRecorded()
+                    return
+                }
+                softwareSpare = current
+                backdrop = target
+            }
+            glasmio?.sceneReady(false, 0L, true)
+            sharedSceneUsesRetainedNode = false
+            lastSharedVideo = null
+            sharedGlass?.sceneReady(false, 0L, true)
+            appNavigationState?.onSoftwareBackdropRecorded()
 
         } finally {
 
@@ -12489,15 +14686,15 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
     private fun isOpticalSurfaceSelected(): Boolean =
 
-        targetAdapter?.isOpticalSurfaceTab(selectedIndex) == true
+        sharedGlass == null && targetAdapter?.isOpticalSurfaceTab(selectedIndex) == true
 
 
 
     private fun wantsRootSurfaceOpticalPipeline(): Boolean =
 
-        targetAdapter?.usesDirectOpticalBackdropMode == true || isOpticalSurfaceSelected() ||
+        sharedGlass == null && (targetAdapter?.usesDirectOpticalBackdropMode == true || isOpticalSurfaceSelected() ||
 
-            context.packageName == MEITUAN_TAKEOUT_PACKAGE
+            context.packageName == MEITUAN_TAKEOUT_PACKAGE)
 
 
 
@@ -12515,17 +14712,67 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
     internal fun enableOpticalSurfaceRendererForAdapter() =
         updateOpticalSurfaceSurfaceRenderer(!config.solidBarEnabled && config.backdropCapture)
     internal fun disableOpticalSurfaceRendererForAdapter() = updateOpticalSurfaceSurfaceRenderer(false)
+    internal fun publishHardwareOpticalFrameForAdapter(frame: Bitmap, barSource: Rect, epoch: Long): Boolean {
+        val state = appNavigationState ?: return false
+        if (frame.config != Bitmap.Config.HARDWARE || !isAttachedToWindow || !hasWindowFocus() ||
+            !opticalSurfaceRunningForAdapter || state.opticalCaptureEpoch() != epoch) return false
+        discardSoftwareSpare()
+        val retired = backdrop
+        state.onOpticalBackdropCaptured(barSource)
+        backdrop = frame
+        queueOpticalSurfaceRender()
+        // The producer never overwrites a published buffer. Retire it after
+        // queued Surface draws have recorded their references to the image.
+        if (retired != null && retired !== frame && retired.config == Bitmap.Config.HARDWARE)
+            state.opticalSurfaceCopyHandler()?.post { retired.recycle() }
+        return true
+    }
+    internal fun invalidateLiveSceneOnReturn() {
+        // Re-resolve the current children while keeping the last good frame
+        // until their display lists become available.
+        liveBackdropSignature = Long.MIN_VALUE
+        pendingBackdropSignature = Long.MIN_VALUE
+        pendingBackdropStableFrames = 0
+        invalidate()
+    }
+
     internal fun clearLiveBackdropForAdapter() {
         liveBackdropActive = false
         liveBackdropSignature = Long.MIN_VALUE
         sharedOpticalBlurPrepared = false
     }
+    /** A page-source handoff invalidates all derived optical scenes together. */
+    internal fun invalidateOpticalSceneForAdapter() {
+        liveBackdropNodeForAdapter.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.OUTER_RENDER)?.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.TABS_BACKDROP)?.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.INDICATOR_COMBINED)?.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.INDICATOR_RENDER)?.discardDisplayList()
+        mountedOptics?.get(OpticalLayer.SHARED_OPTICAL_BLUR)?.discardDisplayList()
+        clearLiveBackdropForAdapter()
+        invalidateProjectionCache()
+    }
+    /** Lifecycle repair, requested by an adapter once after its window returns. */
+    internal fun restoreOpticalSceneForAdapter() {
+        invalidateOpticalSceneForAdapter()
+        mountedOptics?.get(OpticalLayer.ACTION_GLASS)?.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.ACTION_GLASS)?.discardDisplayList()
+        actionGlassShader = null
+        actionGlassEffect = null
+        actionGlassKey = null
+        mountedOptics?.get(OpticalLayer.MAIN_GLASS)?.setRenderEffect(null)
+        mountedOptics?.get(OpticalLayer.MAIN_GLASS)?.discardDisplayList()
+        mainGlassShader = null
+        mainGlassEffect = null
+        mainGlassKey = null
+        configureGlassEffects()
+        postInvalidateOnAnimation()
+    }
     /** Discard an adapter's previous optical frame after its page changes. */
     internal fun invalidateOpticalBackdropForAdapter() {
+        discardSoftwareSpare()
         backdrop?.takeUnless(Bitmap::isRecycled)?.recycle()
         backdrop = null
-        opticalSurfaceSnapshotReady = false
-        opticalSurfaceTextureView = null
         clearLiveBackdropForAdapter()
         postInvalidateOnAnimation()
     }
@@ -12537,36 +14784,40 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
 
 
-    /** Tabs served by the demand-sampled probe loop: copies are driven solely
-
-     *  by scheduleCompositorSurfaceProbe() and delivered on the dedicated
-
-     *  compositor thread, never requeued from the copy callback. */
-
-    private fun usesCompositorSurfaceProbe(): Boolean =
-
-        context.packageName == MEITUAN_TAKEOUT_PACKAGE ||
-
-            targetAdapter?.usesDirectOpticalBackdropMode == true ||
-
-            isOpticalSurfaceSelected()
 
 
 
     private fun usesOpticalSurfaceHybridBackdrop(): Boolean =
 
-        opticalSurfaceNativeBlurActive && opticalSurfaceTextureView == null &&
+        opticalSurfaceNativeBlurActive &&
 
             (isOpticalSurfaceSelected() || targetAdapter?.usesDirectOpticalBackdropMode == true)
 
 
+
+    private fun liveSceneBackgroundColor(content: View): Int {
+        var current: View? = content
+        while (current != null) {
+            val color = (current.background as? ColorDrawable)?.color
+            if (color != null && Color.alpha(color) == 255) return color
+            current = current.parent as? View
+        }
+        val value = android.util.TypedValue()
+        if (context.theme.resolveAttribute(android.R.attr.colorBackground, value, true) &&
+            value.type in android.util.TypedValue.TYPE_FIRST_COLOR_INT..android.util.TypedValue.TYPE_LAST_COLOR_INT &&
+            Color.alpha(value.data) == 255) return value.data
+        // Android's window backing is opaque even when individual content
+        // containers have no background. Never use the translucent glass fill.
+        return if (isDarkGlass()) Color.BLACK else Color.WHITE
+    }
 
     private fun backdropPaddingPx(): Float {
         // Blur needs real neighbouring pixels, not repeated CLAMP edge pixels.
         // Reserve three radii so a moving high-contrast edge outside the bar
         // enters the filter gradually even at the maximum configured radius.
         val radius = config.blurRadius * density * (targetAdapter?.secondaryBlurScale ?: 1f)
-        val filterPadding = io.github.offlineglass.rendering.NativeBackdropBlur.padding(radius, 24f * density)
+        val filterPadding = io.github.offlineglass.rendering.NativeBackdropBlur.padding(
+            radius, 24f * density * refractionMultiplier().coerceAtLeast(1f))
         return if (isOpticalSurfaceSelected() && opticalSurfaceBackdropPadding > 0f) {
             // Surface samples publish their own rectangle and padding together;
             // do not change its geometry without requesting a matching sample.
@@ -12579,6 +14830,7 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
 
     private fun updateDetectedContentTheme() {
+        if (glasmio != null) return // XhsTopTheme observes the native skin directly.
 
         if (config.themeMode != GlassConfig.THEME_SYSTEM) return
 
@@ -12588,69 +14840,45 @@ internal fun surfaceContainerColor(dark: Boolean): Int {
 
         if (detectedContentDark != null && now - lastThemeProbe < probeInterval) return
 
+        val source = navigationSource ?: return
+        // Icon-only and Compose bars may never expose a readable label. A miss
+        // must not walk the source again on every Glasmio animation frame.
+        if (sharedGlass != null && detectedContentDark == null) {
+            val sameSource = glasmioThemeProbeSource?.get() === source
+            if (sameSource && glasmioThemeProbeTab == selectedIndex &&
+                !source.isLayoutRequested && !source.isDirty &&
+                now - lastThemeProbe < minOf(probeInterval, 100L)) return
+            if (!sameSource) glasmioThemeProbeSource = WeakReference(source)
+            glasmioThemeProbeTab = selectedIndex
+        }
         lastThemeProbe = now
 
-        val source = navigationSource ?: return
-
-        val luminances = ArrayList<Float>(slotCount)
-
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += source to 0
-
-        while (stack.isNotEmpty()) {
-
-            val (view, depth) = stack.removeLast()
-
-            if (view.visibility != View.VISIBLE) continue
-
+        // The old test was sortedValues[size / 2] >= threshold. The upper
+        // median is bright exactly when at least half the labels are bright.
+        // Count directly; do not allocate per-view pairs, copy spans or sort.
+        var count = 0
+        var bright = 0
+        fun visit(view: View, depth: Int) {
+            if (view.visibility != View.VISIBLE) return
             if (view is TextView) {
-
-                val label = view.text?.toString().orEmpty()
-
-                if (label.any(Char::isLetter)) {
-
-                    val color = view.currentTextColor
-
-                    if (Color.alpha(color) > 32) {
-
-                        luminances += (
-
-                            0.2126f * Color.red(color) +
-
-                                0.7152f * Color.green(color) +
-
-                                0.0722f * Color.blue(color)
-
-                            )
-
-                    }
-
+                val color = view.currentTextColor
+                if (Color.alpha(color) > 32 && view.text?.any(Char::isLetter) == true) {
+                    val luminance = 0.2126f * Color.red(color) +
+                        0.7152f * Color.green(color) + 0.0722f * Color.blue(color)
+                    count++
+                    if (luminance >= DARK_LABEL_LUMINANCE) bright++
                 }
-
             }
-
             if (view is ViewGroup && depth < 6) {
-
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
-
+                for (i in view.childCount - 1 downTo 0) visit(view.getChildAt(i), depth + 1)
             }
-
         }
-
-        if (luminances.isNotEmpty()) {
-
-            luminances.sort()
-
-            detectedContentDark = luminances[luminances.size / 2] >= DARK_LABEL_LUMINANCE
-
-        }
-
+        visit(source, 0)
+        if (count != 0) detectedContentDark = bright * 2 >= count
     }
 
-
-
-internal fun isDarkGlass(): Boolean {
+    internal fun isDarkGlass(): Boolean {
+        glasmio?.let { return it.isDarkTheme }
 
         appNavigationState?.forceDarkMode(selectedIndex)?.let { return it }
 
@@ -12753,6 +14981,7 @@ internal fun isDarkGlass(): Boolean {
 
 
     private fun enableMiuiBackgroundBlur(): Boolean {
+        if (!nativeBlurMethodsAvailable()) return false
 
         fun call(name: String, vararg args: Any): Boolean = runCatching {
 
@@ -12784,6 +15013,18 @@ internal fun isDarkGlass(): Boolean {
 
         return viewMode && backgroundMode && radius
 
+    }
+
+    private var nativeBlurMethodsPresent: Boolean? = null
+    private fun nativeBlurMethodsAvailable(): Boolean {
+        nativeBlurMethodsPresent?.let { return it }
+        return runCatching {
+            XposedHelpers.hasMethod(View::class.java, "setMiViewBlurMode", 1) &&
+                XposedHelpers.hasMethod(View::class.java, "setMiBackgroundBlurMode", 1) &&
+                XposedHelpers.hasMethod(View::class.java, "setMiBackgroundBlurRadius", 1)
+        }.onSuccess { nativeBlurMethodsPresent = it }.getOrDefault(false)
+        // Access failures are retryable; only a successful presence/absence
+        // lookup is memoized. No manufacturer/version allowlist is involved.
     }
 
 
@@ -12869,11 +15110,7 @@ internal fun isDarkGlass(): Boolean {
         postInvalidateOnAnimation()
     }
 
-    internal fun onSystemBackPressed() {
-        appNavigationState?.handleSystemBack(this)
-    }
-
-    private fun currentPageAllowsNavigation(): Boolean {
+    internal fun currentPageAllowsNavigation(): Boolean {
 
         appNavigationState?.hostPageAllowsNavigation(this, rootView)?.let { return it }
 
@@ -12953,7 +15190,9 @@ internal fun isDarkGlass(): Boolean {
 
         }
 
-        if (context.packageName != QQ_PACKAGE && targetAdapter?.hasTransientPageVisibility != true) return true
+        if (context.packageName != QQ_PACKAGE && targetAdapter?.hasTransientPageVisibility != true &&
+            targetAdapter?.homeOnlyNavigation != true
+        ) return true
 
         val now = SystemClock.uptimeMillis()
 
@@ -12967,7 +15206,25 @@ internal fun isDarkGlass(): Boolean {
 
             QQ_PACKAGE -> !containsActiveQqChatFragment(activity) && !hasQqForegroundPageLayer(activity)
 
-            else -> appNavigationState?.transientPageAllowsNavigation(activity) ?: true
+            else -> if (targetAdapter?.homeOnlyNavigation == true) {
+                activity?.let { current ->
+                    val activityContent = current.findViewById<ViewGroup>(android.R.id.content)
+                    activityContent?.let { content ->
+                        var found = false
+                        val stack = ArrayDeque<View>()
+                        stack += content
+                        while (stack.isNotEmpty() && !found) {
+                            val view = stack.removeLast()
+                            if (targetAdapter?.acceptsNavigationSource(view as? ViewGroup ?: continue) == true) {
+                                found = view.isAttachedToWindow && view.isShown && view.width > 0 && view.height > 0
+                                break
+                            }
+                            if (view is ViewGroup) for (index in 0 until view.childCount) stack += view.getChildAt(index)
+                        }
+                        found
+                    } ?: false
+                } ?: false
+            } else appNavigationState?.transientPageAllowsNavigation(activity) ?: true
 
         }
 
@@ -13326,9 +15583,7 @@ internal fun isDarkGlass(): Boolean {
         // A 96ms timer produced visible stepped updates even on slow scrolling.
         const val CAPTURE_IDLE_INTERVAL_MS = 0L
 
-        const val OPTICAL_SURFACE_CAPTURE_INTERVAL_MS = 16L
 
-        const val OPTICAL_SURFACE_TEXTURE_PROBE_INTERVAL_MS = 1_000L
 
         const val CONFIG_POLL_INTERVAL_MS = 1_000L
 
@@ -13402,6 +15657,11 @@ internal fun isDarkGlass(): Boolean {
             MI_MESSAGES_PACKAGE,
 
         )
+
+        // Switch to B to restore the archived original adapter exit motion.
+        const val APP_BAR_EXIT_ANIMATION_SCHEME = "A"
+        const val OPTICAL_BAR_SCHEME_A_EXIT_MS = 220L
+        val OPTICAL_BAR_SCHEME_A_EXIT_INTERPOLATOR = PathInterpolator(0.4f, 0f, 1f, 1f)
 
         const val OPTICAL_BAR_VISIBILITY_DURATION_MS = 300L
 
@@ -13482,7 +15742,6 @@ internal fun isDarkGlass(): Boolean {
 
         // Icon pulled down and label pulled up symmetrically to tighten the gap.
 
-        const val MEITUAN_TAKEOUT_SCROLL_PROBE_INTERVAL_MS = 160L
 
         const val QQ_DEFAULT_ACCENT_COLOR = 0xFF0099FF.toInt()
 
@@ -13515,6 +15774,39 @@ internal fun isDarkGlass(): Boolean {
 
 
         const val ROUNDED_RECT_SDF = """
+
+            uniform float continuousShape;
+            uniform float shapeOrientation;
+            uniform float2 shapePoints[64];
+
+            // Distance and normal from the very same continuous-corner path
+            // used by the Canvas mask, rather than a circular-corner proxy.
+            float3 continuousContour(float2 p) {
+                float best = 1.0e20;
+                float2 delta = float2(0.0);
+                float2 winningEdge = float2(-1.0, 0.0);
+                for (int i = 0; i < 64; i++) {
+                    float2 a = shapePoints[i];
+                    float2 b = shapePoints[i == 63 ? 0 : i + 1];
+                    float2 edge = b - a;
+                    float t = clamp(dot(p - a, edge) / max(dot(edge, edge), 0.0001), 0.0, 1.0);
+                    float2 v = p - (a + edge * t);
+                    float d2 = dot(v, v);
+                    if (d2 < best) {
+                        best = d2;
+                        delta = v;
+                        winningEdge = edge;
+                    }
+                }
+                // Only the nearest edge's normal is observable. Normalizing
+                // every provisional winner repeats reciprocal square roots
+                // per pixel throughout the 64-edge search without affecting it.
+                float2 outward = shapeOrientation * normalize(float2(winningEdge.y, -winningEdge.x));
+                float distance = sqrt(best);
+                float side = dot(delta, outward) >= 0.0 ? 1.0 : -1.0;
+                float2 normal = distance > 0.001 ? delta * side / distance : outward;
+                return float3(distance * side, normal);
+            }
 
             float radiusAt(float2 coord, float4 radii) {
 
@@ -13575,22 +15867,44 @@ internal fun isDarkGlass(): Boolean {
         const val ROUNDED_RECT_REFRACTION_SHADER = """
 
             uniform shader content;
+            uniform float4 safeSampleBounds;
+
+            half4 sampleScene(float2 p) {
+                // The filter evaluator can restrict a blurred child to its
+                // requested output despite the source node's larger recording.
+                // Match raw-image CLAMP behaviour explicitly after filtering.
+                if (safeSampleBounds.z > safeSampleBounds.x &&
+                    safeSampleBounds.w > safeSampleBounds.y) {
+                    p = clamp(p, safeSampleBounds.xy, safeSampleBounds.zw);
+                }
+                return content.eval(p);
+            }
 
             uniform float2 size;
 
             uniform float2 offset;
+            uniform float3 detachedGeometry;
+            uniform float2 tiltBias;
+            uniform float flowingLiquidEnabled;
+            uniform float fullSurfaceWeight;
+            uniform float unifiedDropletPilot;
+            uniform float directionalRimPilot;
+            uniform float monotoneFlowPilot;
 
             uniform float4 cornerRadii;
 
             uniform float refractionHeight;
 
             uniform float refractionAmount;
+            uniform float refractionReduction;
 
             uniform float depthEffect;
 
 
 
             $ROUNDED_RECT_SDF
+            ${io.github.offlineglass.rendering.FlowingLiquid.FIELD}
+            ${io.github.offlineglass.rendering.LiquidMotion.RIPPLE_FIELD}
 
 
 
@@ -13606,29 +15920,90 @@ internal fun isDarkGlass(): Boolean {
 
                 float2 halfSize = size * 0.5;
 
-                float2 centeredCoord = (coord + offset) - halfSize;
+                float2 origin = halfSize;
+                if (detachedGeometry.z > 0.0) {
+                    if (coord.x + offset.x <= detachedGeometry.x) {
+                        halfSize.x = detachedGeometry.x * 0.5;
+                        origin = halfSize;
+                    } else {
+                        halfSize.x = detachedGeometry.z;
+                        origin = float2(detachedGeometry.y, halfSize.y);
+                    }
+                }
+                float2 centeredCoord = (coord + offset) - origin;
 
-                float radius = radiusAt(coord, cornerRadii);
+                float radius = radiusAt(centeredCoord, cornerRadii);
 
                 float sd = sdRoundedRect(centeredCoord, halfSize, radius);
+                float3 contour = float3(sd, 0.0, 0.0);
+                if (continuousShape > 0.5) {
+                    contour = continuousContour(coord + offset);
+                    sd = contour.x;
+                }
 
-                if (-sd >= refractionHeight) return content.eval(coord);
+                // A tilted water lens changes the view through its interior as
+                // well as the rim. Keep the existing texture and sampling count.
+                float2 normalizedPosition = centeredCoord / max(halfSize, float2(1.0));
+                float lensDepth = clamp(1.0 - 0.3 * dot(normalizedPosition, normalizedPosition), 0.4, 1.0);
+                // Continuous oblique incidence through a convex water surface.
+                // Snell's law for air -> water; subtract the front-on ray so
+                // the existing zero-tilt appearance is exactly preserved.
+                float2 angularShift = float2(0.0);
+                if (dot(tiltBias, tiltBias) > 0.000001) {
+                float3 waterNormal = normalize(float3(normalizedPosition * 0.55, 1.0));
+                float3 incident = normalize(float3(tiltBias, -1.0));
+                float eta = 0.75;
+                float cosIncident = dot(waterNormal, incident);
+                float cosFront = -waterNormal.z;
+                float3 transmitted = eta * incident -
+                    (eta * cosIncident + sqrt(max(1.0 - eta * eta *
+                    (1.0 - cosIncident * cosIncident), 0.0))) * waterNormal;
+                float3 frontRay = float3(0.0, 0.0, -eta) -
+                    (eta * cosFront + sqrt(max(1.0 - eta * eta *
+                    (1.0 - cosFront * cosFront), 0.0))) * waterNormal;
+                angularShift = transmitted.xy / max(-transmitted.z, 0.15) -
+                    frontRay.xy / max(-frontRay.z, 0.15);
+                }
+                float2 viewShift = angularShift * min(halfSize.x, halfSize.y) * 0.95 * lensDepth;
+                if (flowingLiquidEnabled > 0.5) {
+                    // The downhill side of the fixed glass outline gains a
+                    // thicker, non-linear optical slope. Scene/artwork bounds
+                    // never move; only their sampled pixels are displaced.
+                    viewShift = angularShift * min(halfSize.x, halfSize.y) * 0.25 * lensDepth +
+                        flowingLiquidOffset(normalizedPosition, tiltBias, halfSize);
+                    viewShift += flowingReboundOffset(normalizedPosition, halfSize);
+                }
+                viewShift *= 1.0 - refractionReduction;
+                float flowGain = flowingLiquidEnabled > 0.5 ?
+                    flowingRimGain(normalizedPosition, tiltBias, halfSize) : 1.0;
+                if (flowingLiquidEnabled > 0.5) flowGain = flowingRippleGain(flowGain, normalizedPosition);
+                float localRefractionHeight = flowingLiquidEnabled > 0.5 ?
+                    min(refractionHeight * (flowMotionEnabled > 0.5 ? max(sqrt(flowGain), 0.70) : sqrt(flowGain)),
+                        min(halfSize.x, halfSize.y) * 0.92) :
+                    refractionHeight;
+                float2 interiorShift = flowingInteriorRefraction(normalizedPosition,
+                    refractionAmount, flowGain) * fullSurfaceWeight;
+                if (-sd >= localRefractionHeight) return sampleScene(coord + viewShift + interiorShift);
 
                 sd = min(sd, 0.0);
 
-                float d = circleMap(1.0 - -sd / refractionHeight) * refractionAmount;
+                float lensT = clamp(1.0 - -sd / max(localRefractionHeight, 0.001), 0.0, 1.0);
+                float d = (flowMotionEnabled > 0.5 ? flowingMotionCurve(lensT) : circleMap(lensT)) * refractionAmount;
 
                 float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
 
                 float2 grad = normalize(
+                    (continuousShape > 0.5 ? contour.yz : gradSdRoundedRect(centeredCoord, halfSize, gradRadius)) +
+                    depthEffect * normalize(centeredCoord));
 
-                    gradSdRoundedRect(centeredCoord, halfSize, gradRadius) +
-
-                    depthEffect * normalize(centeredCoord)
-
-                );
-
-                return content.eval(coord + d * grad);
+                float2 tiltedGrad = grad + angularShift * 1.3;
+                float tiltedAmount = d * (1.0 + dot(grad, tiltBias));
+                if (flowingLiquidEnabled > 0.5) {
+                    tiltedAmount *= flowGain;
+                }
+                float rimWeight = smoothstep(0.0, 1.0, lensT);
+                return sampleScene(coord + viewShift + tiltedAmount * tiltedGrad +
+                    interiorShift * (1.0 - rimWeight));
 
             }
 
@@ -13636,7 +16011,10 @@ internal fun isDarkGlass(): Boolean {
 
 
 
-        const val ROUNDED_RECT_DISPERSION_SHADER = """
+        val ROUNDED_RECT_DISPERSION_SHADER by lazy {
+            io.github.offlineglass.rendering.PostureGlass.wrap(ROUNDED_RECT_DISPERSION_BASE, flowing = false)
+        }
+        private const val ROUNDED_RECT_DISPERSION_BASE = """
 
             uniform shader content;
 
@@ -13674,9 +16052,14 @@ internal fun isDarkGlass(): Boolean {
 
                 float2 centeredCoord = (coord + offset) - halfSize;
 
-                float radius = radiusAt(coord, cornerRadii);
+                float radius = radiusAt(centeredCoord, cornerRadii);
 
                 float sd = sdRoundedRect(centeredCoord, halfSize, radius);
+                float3 contour = float3(sd, 0.0, 0.0);
+                if (continuousShape > 0.5) {
+                    contour = continuousContour(coord + offset);
+                    sd = contour.x;
+                }
 
                 if (-sd >= refractionHeight) return content.eval(coord);
 
@@ -13684,13 +16067,14 @@ internal fun isDarkGlass(): Boolean {
 
 
 
-                float d = circleMap(1.0 - -sd / refractionHeight) * refractionAmount;
+                float t = clamp(1.0 + sd / refractionHeight, 0.0, 1.0);
+                float d = circleMap(t) * refractionAmount;
 
                 float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
 
                 float2 grad = normalize(
 
-                    gradSdRoundedRect(centeredCoord, halfSize, gradRadius) +
+                    (continuousShape > 0.5 ? contour.yz : gradSdRoundedRect(centeredCoord, halfSize, gradRadius)) +
 
                     depthEffect * normalize(centeredCoord)
 
@@ -13777,6 +16161,8 @@ internal fun isDarkGlass(): Boolean {
             layout(color) uniform half4 strokeColor;
 
             uniform float strokeAlphaMul;
+            uniform float featherBand;
+            uniform float whiteLight;
 
 
 
@@ -13818,7 +16204,34 @@ internal fun isDarkGlass(): Boolean {
 
                 rgb += half(l2 * l2 * lightIntensity2) * lightColor2.rgb;
 
-                return half4(rgb * half(highlightAlpha), half(highlightAlpha));
+                float lightEnergy = float(dot(rgb, half3(0.2126, 0.7152, 0.0722)));
+                float gain = 1.0;
+                float band = abs(featherBand);
+                if (band > 0.5) {
+                    // Use emitted intensity (including the user's outline strength),
+                    // not a uniform opacity or the distance from a screen edge.
+                    float brightness = clamp(lightEnergy * highlightAlpha / 0.75, 0.0, 1.0);
+                    float spread = brightness * brightness;
+                    float inner = 0.27 * spread;
+                    float middle = 0.17 * spread * brightness;
+                    float outer = 0.08 * spread * spread;
+                    if (featherBand < 0.0) {
+                        // Progressively reveal wider strokes along the same
+                        // edge. Dim segments retain only the narrow core.
+                        inner = 0.28 * smoothstep(0.08, 0.35, brightness);
+                        middle = 0.22 * smoothstep(0.20, 0.56, brightness);
+                        outer = 0.16 * smoothstep(0.38, 0.80, brightness);
+                    }
+                    if (band < 1.5) gain = 1.0 - inner - middle - outer;
+                    else if (band < 2.5) gain = inner;
+                    else if (band < 3.5) gain = middle;
+                    else gain = outer;
+                }
+                half a = half(highlightAlpha * gain);
+                // In light mode, dimmer light means less coverage, not gray pigment.
+                half whiteAlpha = half(clamp(float(a) * lightEnergy, 0.0, 1.0));
+                half4 result = whiteLight > 0.5 ? half4(whiteAlpha) : half4(rgb * a, a);
+                return result;
 
             }
 
@@ -13835,7 +16248,7 @@ internal fun isDarkGlass(): Boolean {
 
 /** Main-thread spring integrator for navigation gestures and visibility transitions. */
 
-private class SpringFloat(
+internal class SpringFloat(
 
     initialValue: Float,
 
@@ -13850,6 +16263,17 @@ private class SpringFloat(
 ) : Choreographer.FrameCallback {
 
     private val damping = 2f * dampingRatio * sqrt(stiffness)
+    private var monotonicReturn = false
+
+    internal fun returnTo(newTarget: Float) {
+        monotonicReturn = true
+        if (velocity * (newTarget - value) <= 0f) velocity = 0f
+        animateTo(newTarget)
+    }
+
+    internal fun resumeOscillation() {
+        monotonicReturn = false
+    }
 
     private val choreographer = Choreographer.getInstance()
 
@@ -13860,6 +16284,8 @@ private class SpringFloat(
     private var lastFrameNanos = 0L
 
     private var running = false
+
+    internal val isRunning: Boolean get() = running
 
     var velocity = 0f
 
@@ -13939,11 +16365,15 @@ private class SpringFloat(
 
         repeat(steps) {
 
-            val acceleration = -stiffness * (value - target) - damping * velocity
-
+            val distance = target - value
+            val acceleration = stiffness * distance -
+                (if (monotonicReturn) 2f * sqrt(stiffness) else damping) * velocity
             velocity += acceleration * dt
-
-            value += velocity * dt
+            val delta = velocity * dt
+            if (monotonicReturn && (delta * distance < 0f || abs(delta) >= abs(distance))) {
+                if (delta * distance >= 0f) value = target
+                velocity = 0f
+            } else value += delta
 
         }
 
@@ -13992,6 +16422,9 @@ internal class BottomBarSquircleOutlineProvider(
     private val radius: () -> Float,
 
     private val smoothing: () -> Float = { 0.5f },
+    private val animatedPath: () -> Path? = { null },
+    private val shadowOpacity: () -> Float = { 1f },
+    private val glasmio: Boolean = false,
 
 ) : android.view.ViewOutlineProvider() {
 
@@ -14003,12 +16436,30 @@ internal class BottomBarSquircleOutlineProvider(
 
     override fun getOutline(view: View, outline: android.graphics.Outline) {
 
+        val currentPath = animatedPath()
+        if (currentPath != null && !currentPath.isEmpty) {
+            outline.setPath(currentPath)
+            outline.alpha *= shadowOpacity()
+            return
+        }
+
         rect.set(0f, 0f, view.width.toFloat(), view.height.toFloat())
 
-        path.setBottomBarSquircle(rect, radius(), smoothing())
+        if (glasmio) path.setGlasmioContour(rect, radius())
+        else path.buildCanonicalSquircle(rect, radius(), smoothing())
 
-        if (!path.isEmpty) outline.setPath(path)
+        if (!path.isEmpty) {
+            outline.setPath(path)
+            outline.alpha *= shadowOpacity()
+        }
 
     }
 
 }
+
+
+
+
+
+
+

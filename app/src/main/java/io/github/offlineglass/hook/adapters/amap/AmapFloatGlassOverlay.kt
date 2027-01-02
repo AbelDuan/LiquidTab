@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.amap
 
+/* Archived: AMap only customizes the bottom navigation. See WORKSPACE.md.
+
 
 import android.graphics.BlendMode
 import android.graphics.Canvas
@@ -215,3 +217,5 @@ internal class AmapFloatGlassOverlay(
         }
     }
 }
+
+*/

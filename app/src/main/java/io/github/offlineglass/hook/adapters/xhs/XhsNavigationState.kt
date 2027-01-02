@@ -9,122 +9,183 @@ import android.view.View
 import android.os.SystemClock
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import de.robv.android.xposed.XposedHelpers
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
+import io.github.offlineglass.hook.GlassHostLayout
+import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 
 /** Xiaohongshu's five fixed slots; middle publish action is drawn, not a page label. */
-internal class XhsNavigationState : AppNavigationState {
+internal class XhsNavigationState(host: GlassHostLayout) : AppNavigationState {
     private var lastActionScan = Long.MIN_VALUE
-    private var lastListScan = Long.MIN_VALUE
-    private val messageLists = java.util.WeakHashMap<ViewGroup, ListPadding>()
-    private data class ListPadding(val bottom: Int, val clip: Boolean, var applied: Int)
-    private val hostPosition = IntArray(2)
-    private val listPosition = IntArray(2)
     private val messageViewport = XhsMessageViewport()
+    private val homeViewport = XhsHomeViewport()
+    private val pageCommit = XhsPageCommit()
+    private val bottomGradient = XhsBottomGradient()
+    private val renderer = XhsNavigationRenderer()
+    private val feedCollapse = XhsFeedCollapse(renderer, host)
+    private val nativeTabs = XhsBottomTabs()
+
+    internal val collapseProgress: Float get() = feedCollapse.progress
+    internal fun expandNavigation() = feedCollapse.expand()
+
+    internal fun glasmioArtwork(source: ViewGroup?) = nativeTabs.bind(source)?.artwork().orEmpty()
+
+    override fun confirmCommittedSelection(source: ViewGroup?, slotCount: Int): Int? =
+        if (slotCount == 5) pageCommit.visibleTab() ?: nativeTabs.bind(source)?.selectedPage() else null
+
+    override fun animatedBarLayout(
+        base: io.github.offlineglass.hook.adapters.AdapterBarLayout?, width: Int, height: Int,
+    ) = feedCollapse.layout(base, width, height)
+
+    override fun indicatorHorizontalGeometry(center: Float, width: Float) = feedCollapse.indicator(center, width)
+
+    override fun onNavigationTabSwitched(index: Int, slotCount: Int, now: Long) = feedCollapse.pauseInput()
+
+    override fun onHostDetached() {
+        restoreFloatingActions()
+        pageCommit.clear()
+        messageViewport.restore()
+        feedCollapse.detach(reset = false)
+        nativeTabs.clear()
+    }
+
+    override fun onHostWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) {
+            pageCommit.cancel()
+            feedCollapse.pauseInput()
+        }
+    }
+
+    override fun pageAllowsNavigation(root: View?): Boolean? =
+        if (XhsSidebar.progress(root) > 0f) false else null
+
+    override fun interceptNavigationTouch(host: View, event: android.view.MotionEvent): Boolean? =
+        if (XhsSidebar.progress(host) > 0f) true else feedCollapse.intercept(host, event)
 
     override fun onHostPreDraw(
         host: View, source: ViewGroup?, selected: () -> Int, enabled: Boolean,
         density: Float, barHeightPx: Int, surfaceColor: () -> Int,
     ) {
-        if (!enabled || selected() != 3) {
-            messageViewport.restore()
-            restoreListPadding()
-            lastListScan = Long.MIN_VALUE
-            return
+        if (enabled) homeViewport.update(host.rootView) else homeViewport.restore()
+        pageCommit.bind(homeViewport.pages)
+        val page = if (enabled) pageCommit.visibleTab() ?: selected() else -1
+        val bar = host as? GlassHostLayout
+        if (bar != null && page >= 0 && page != bar.selectedIndex && bar.config.hiddenMask and (1 shl page) == 0) {
+            bar.invalidate()
         }
-        val now = SystemClock.uptimeMillis()
-        if (lastListScan == Long.MIN_VALUE || now - lastListScan >= 250L) {
-            lastListScan = now
-            val stack = ArrayDeque<View>()
-            (host.rootView as? ViewGroup)?.let { stack.add(it) }
-            while (stack.isNotEmpty()) {
-                val view = stack.removeLast()
-                if (view === host || view === source || !view.isShown) continue
-                messageViewport.discover(view)
-                if (view is ViewGroup && isRecyclerList(view) && view.height > barHeightPx * 2 && view.width > host.width / 2) {
-                    messageLists.getOrPut(view) { ListPadding(view.paddingBottom, view.clipToPadding, view.paddingBottom) }
-                    // Do not discover rows or nested carousels inside the main list.
-                    continue
-                }
-                if (view is ViewGroup) for (i in 0 until view.childCount) stack.add(view.getChildAt(i))
-            }
-        }
-        messageViewport.update()
-        host.getLocationInWindow(hostPosition)
-        val gap = (12f * density).roundToInt()
-        for ((list, padding) in messageLists) {
-            if (!list.isAttachedToWindow || !list.isShown) continue
-            list.getLocationInWindow(listPosition)
-            // Padding adds scroll range; disabling padding clipping preserves full-bleed drawing.
-            val clearance = (listPosition[1] + list.height - hostPosition[1] + gap).coerceAtLeast(0)
-            val wanted = maxOf(padding.bottom, clearance)
-            if (list.paddingBottom != wanted) {
-                list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, wanted)
-            }
-            padding.applied = wanted
-            if (list.clipToPadding) list.clipToPadding = false
-        }
-    }
-
-    private fun restoreListPadding() {
-        for ((list, padding) in messageLists) {
-            if (list.paddingBottom == padding.applied && list.paddingBottom != padding.bottom) {
-                list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, padding.bottom)
-            }
-            list.clipToPadding = padding.clip
-        }
-        messageLists.clear()
+        feedCollapse.update(host, enabled, page)
+        bottomGradient.update(host, enabled)
+        if (page == 3 && bar != null) messageViewport.update(homeViewport.pages, bar)
+        else messageViewport.restore()
     }
 
     private fun isRecyclerList(view: View): Boolean {
-        var type: Class<*>? = view.javaClass
-        while (type != null) {
-            if (type.name == "androidx.recyclerview.widget.RecyclerView" ||
-                type.name == "android.support.v7.widget.RecyclerView") return true
-            type = type.superclass
-        }
-        return false
+        return XhsTopBinding.isRecycler(view)
     }
 
     override fun dispose() {
+        pageCommit.clear()
+        feedCollapse.detach(reset = false)
+        nativeTabs.clear()
+        bottomGradient.clear()
+        homeViewport.restore()
         messageViewport.restore()
-        restoreListPadding()
+        restoreFloatingActions()
+    }
+
+    private fun restoreFloatingActions() {
+        lastActionScan = Long.MIN_VALUE
         for ((view, base) in xhsFloatingActionBaseTranslations) view.translationY = base
         xhsFloatingActionBaseTranslations.clear()
     }
     private val xhsFloatingActionBaseTranslations = java.util.WeakHashMap<View, Float>()
-    private val xhsLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+    private val actionHostPosition = IntArray(2)
+    private val actionPosition = IntArray(2)
+    private var diagnosticTapGeneration = 0
+
+    private fun pagerIndex(view: View): Int? =
+        runCatching { view.javaClass.getMethod("getCurrentItem").invoke(view) as? Int }.getOrNull()
+
+    private fun pagerCount(view: View): Int? = runCatching {
+        val adapter = view.javaClass.getMethod("getAdapter").invoke(view) ?: return null
+        adapter.javaClass.getMethod("getCount").invoke(adapter) as? Int
+    }.getOrNull()
+
+    private fun diagnosticPager(host: View): View? {
+        val queue = ArrayDeque<View>()
+        queue.add(host.rootView)
+        var result: View? = null
+        repeat(600) {
+            val view = queue.removeFirstOrNull() ?: return result
+            if (view is ViewGroup && view.javaClass.name == SCROLLABLE_PAGER_CLASS &&
+                view.isShown && (pagerCount(view) ?: -1) in 4..5 && pagerIndex(view) != null) {
+                if (result != null) return null
+                result = view
+            }
+            if (view is ViewGroup) for (i in 0 until view.childCount) queue.add(view.getChildAt(i))
+        }
+        return null
     }
-    private val bilibiliIconPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    private fun observePagerCommit(pager: View, index: Int, previous: Int) {
+        val target = if (pagerCount(pager) == 4 && index > 2) index - 1 else index
+        if (target == previous || !pager.isHardwareAccelerated) return
+        val generation = ++diagnosticTapGeneration
+        val observer = pager.viewTreeObserver
+        if (!observer.isAlive) return
+        val listener = object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (generation != diagnosticTapGeneration || pagerIndex(pager) == target) {
+                    if (observer.isAlive) observer.removeOnPreDrawListener(this)
+                    if (generation == diagnosticTapGeneration && pager.isShown && observer.isAlive) {
+                        observer.registerFrameCommitCallback {
+                            if (generation == diagnosticTapGeneration && pagerIndex(pager) == target &&
+                                pager.isShown && android.os.Trace.isEnabled()) {
+                                android.os.Trace.beginSection("LiquidTab.Xhs.PagerCommitCandidate.$index")
+                                android.os.Trace.endSection()
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        observer.addOnPreDrawListener(listener)
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (observer.isAlive) observer.removeOnPreDrawListener(listener)
+        }, 1800L)
+    }
     override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
-        val tabBar = findTabBar(host, source) ?: return false
-        val getter = TAB_GETTERS.getOrNull(index)?.takeIf { it.isNotEmpty() } ?: return false
-        val target = runCatching { XposedHelpers.callMethod(tabBar, getter) as? View }.getOrNull()
-            ?: return false
-        return performClickThroughTab(target, tabBar)
+        pageCommit.cancel()
+        if (XhsSidebar.progress(host) > 0f) return false
+        val tabs = nativeTabs.bind(source ?: (host as? ViewGroup)?.getChildAt(0) as? ViewGroup)
+        if (index == XhsSearch.INDEX) {
+            val page = pageCommit.visibleTab() ?: tabs?.selectedPage() ?: (host as? GlassHostLayout)?.selectedIndex
+            XhsSearch.openFromBottomBar(host, page == XhsBottomTabs.STORE)
+            return false
+        }
+        val tabBar = tabs?.bar ?: return false
+        val target = tabs.entry(index) ?: return false
+        pageCommit.bind(homeViewport.pages)
+        val previous = pageCommit.beforeTap(index) ?: tabs.selectedPage()
+        val pager = if (index != 2 && io.github.offlineglass.BuildConfig.DEBUG && android.os.Trace.isEnabled())
+            diagnosticPager(host) else null
+        val before = pager?.let(::pagerIndex)
+        val clicked = if (index == 1 && target.parent === tabBar && target.isAttachedToWindow &&
+            target.isEnabled && target.hasOnClickListeners()) target.performClick() else performClickThroughTab(target, tabBar)
+        if (clicked && pager != null && before != null) observePagerCommit(pager, index, before)
+        if (clicked && index != 2) pageCommit.afterTap(host, tabs, index, previous)
+        if (clicked && index == 2) {
+            // Publish opens a native action, not a page. This callback's true
+            // result commits the page index in the host; keep the existing page.
+            host.postInvalidateOnAnimation()
+            return false
+        }
+        return clicked
     }
     override fun onTapSucceeded(requestRefresh: (Long) -> Unit) {
         requestRefresh(0L)
         requestRefresh(SELECTION_SETTLE_MS)
-    }
-    private fun findTabBar(host: View, source: ViewGroup?): ViewGroup? {
-        if (source != null && source.javaClass.name == TAB_BAR_CLASS) return source
-        val root = source ?: (host as? ViewGroup)?.getChildAt(0) as? ViewGroup ?: return null
-        val stack = ArrayDeque<Pair<ViewGroup, Int>>()
-        stack += root to 0
-        while (stack.isNotEmpty()) {
-            val (group, depth) = stack.removeLast()
-            if (group.javaClass.name == TAB_BAR_CLASS) return group
-            if (depth < 5) {
-                for (childIndex in 0 until group.childCount) {
-                    (group.getChildAt(childIndex) as? ViewGroup)?.let { stack += it to (depth + 1) }
-                }
-            }
-        }
-        return null
     }
     private fun performClickThroughTab(target: View, boundary: ViewGroup): Boolean {
         var current: View? = target
@@ -150,113 +211,52 @@ internal class XhsNavigationState : AppNavigationState {
         if (source.alpha != 0f) source.alpha = 0f
         if (source.background != null) source.background = null
         val parent = source.parent as? ViewGroup ?: return
-        removeNativeTabInset(parent)
         val location = IntArray(2).also(parent::getLocationInWindow)
         val rootHeight = source.rootView.height.coerceAtLeast(1)
         val isBottomShell = parent.height in 1..(source.height * 2).coerceAtLeast(1) &&
             location[1] + parent.height >= rootHeight * 0.78f
         if (isBottomShell && parent.background != null) parent.background = null
     }
-    private fun removeNativeTabInset(tabBarParent: ViewGroup) {
-        val indexRoot = tabBarParent.parent as? ViewGroup ?: return
-        for (index in 0 until indexRoot.childCount) {
-            val content = indexRoot.getChildAt(index) as? ViewGroup ?: continue
-            if (!content.javaClass.name.endsWith(".ContentView")) continue
-            for (childIndex in 0 until content.childCount) {
-                val pager = content.getChildAt(childIndex)
-                if (pager.javaClass.name != SCROLLABLE_PAGER_CLASS) continue
-                val params = pager.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
-                if (params.bottomMargin != 0) {
-                    params.bottomMargin = 0
-                    pager.layoutParams = params
-                    pager.requestLayout()
-                    content.requestLayout()
-                }
-                return
-            }
+    override fun includeNavigationInIndicatorScene(surfaceActive: Boolean) = true
+
+    override fun drawForeground(canvas: Canvas, frame: AdapterNavigationFrame,
+        selectionPath: android.graphics.Path, drawSource: () -> Unit): Boolean {
+        if (frame.detachedDirectSelection && !selectionPath.isEmpty) {
+            val outside = canvas.save()
+            try {
+                canvas.clipOutPath(selectionPath)
+                drawSource()
+            } finally { canvas.restoreToCount(outside) }
+            val inside = canvas.save()
+            try {
+                canvas.clipPath(selectionPath)
+                renderer.draw(canvas, frame.copy(
+                    extraScale = (frame.height / (64f * frame.density)).coerceIn(0.875f, 1f),
+                    hideSelectedForOptics = true,
+                ))
+            } finally { canvas.restoreToCount(inside) }
+            return true
         }
-    }
-    override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) = with(frame) {
-
-        if (slotCount != 5 || width <= 0 || height <= 0) return
-
-        val slotWidth = slotWidth
-
-        val horizontalPadding = 4f * density
-
-        val dark = darkGlass
-
-        val unselectedColor = if (dark) Color.rgb(232, 230, 235) else Color.rgb(40, 40, 40)
-
-        xhsLabelPaint.textSize = 15f * XHS_LABEL_SCALE * scaledDensity
-
-        val metrics = xhsLabelPaint.fontMetrics
-
-        val baseline = height / 2f - (metrics.ascent + metrics.descent) / 2f
-
-
-
-        for ((visualIndex, index) in enabledIndices.withIndex()) {
-
-            val centerX = horizontalPadding + (visualIndex + 0.5f) * slotWidth
-
-            canvas.save()
-
-            canvas.scale(extraScale, extraScale, centerX, height / 2f)
-
-            if (index == XHS_PUBLISH_INDEX) {
-
-                val half = 20f * density
-
-                val publishRect = RectF(
-
-                    centerX - half,
-
-                    height / 2f - half,
-
-                    centerX + half,
-
-                    height / 2f + half,
-
-                )
-
-                bilibiliIconPaint.style = Paint.Style.FILL
-
-                bilibiliIconPaint.color = accentColor
-
-                canvas.drawRoundRect(publishRect, 12f * density, 12f * density, bilibiliIconPaint)
-
-                bilibiliIconPaint.style = Paint.Style.STROKE
-
-                bilibiliIconPaint.strokeWidth = 3.2f * density
-
-                bilibiliIconPaint.strokeCap = Paint.Cap.ROUND
-
-                bilibiliIconPaint.color = Color.WHITE
-
-                canvas.drawLine(centerX - 7f * density, height / 2f, centerX + 7f * density, height / 2f, bilibiliIconPaint)
-
-                canvas.drawLine(centerX, height / 2f - 7f * density, centerX, height / 2f + 7f * density, bilibiliIconPaint)
-
-                bilibiliIconPaint.style = Paint.Style.FILL
-
-            } else {
-
-                xhsLabelPaint.color = if (index == selectedIndex) accentColor else unselectedColor
-
-                canvas.drawText(labels[index], centerX, baseline, xhsLabelPaint)
-
-            }
-
-            canvas.restore()
-
+        val mix = frame.navigationOpticalMix.coerceIn(0f, 1f)
+        if (mix <= 0f || selectionPath.isEmpty) { drawSource(); return true }
+        // Match Spotify's live geometry mask: outside is always normal artwork;
+        // inside comes from the selected-artwork scene refracted by the lens.
+        val outside = canvas.save()
+        canvas.clipOutPath(selectionPath)
+        drawSource()
+        canvas.restoreToCount(outside)
+        if (mix < 1f) {
+            val inside = canvas.save()
+            canvas.clipPath(selectionPath)
+            canvas.saveLayerAlpha(0f, 0f, frame.width.toFloat(), frame.height.toFloat(),
+                ((1f - mix) * 255f).toInt())
+            drawSource()
+            canvas.restoreToCount(inside)
         }
-
+        return true
     }
 
-
-
-
+    override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) = renderer.draw(canvas, frame)
     /**
 
      * XHS places transient circular actions (for example, back-to-top) against
@@ -273,128 +273,69 @@ internal class XhsNavigationState : AppNavigationState {
 
      */
 
-    override fun adjustFloatingActions(host: android.view.View, source: ViewGroup?) {
-        // Shared pre-draw can call this twice. Discovery never needs to walk
-        // the entire feed at display refresh rate, especially during tab switches.
+    override fun adjustFloatingActions(host: View, source: ViewGroup?) {
+        if (!host.isAttachedToWindow || !host.isShown || host.windowVisibility != View.VISIBLE ||
+            host.width <= 0 || host.height <= 0) {
+            lastActionScan = Long.MIN_VALUE
+            return
+        }
         val now = SystemClock.uptimeMillis()
         if (lastActionScan != Long.MIN_VALUE && now - lastActionScan < 200L) return
-        lastActionScan = now
-        val density = host.resources.displayMetrics.density
-
-        if (!host.isAttachedToWindow) return
-
         val root = host.rootView as? ViewGroup ?: return
+        host.getLocationOnScreen(actionHostPosition)
+        val hostTop = actionHostPosition[1]
+        if (hostTop <= 0 || root.width <= 0) return
+        lastActionScan = now
 
-        val hostLocation = IntArray(2).also(host::getLocationOnScreen)
-
-        val hostTop = hostLocation[1]
-
-        if (hostTop <= 0 || host.width <= 0 || host.height <= 0) return
-
+        val density = host.resources.displayMetrics.density
         val bottomGap = ((host.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0)
-
             .coerceAtLeast((12f * density).roundToInt())
-
         val desiredBottom = hostTop - bottomGap
-
-        val minimumSize = 36f * density
-
-        val maximumSize = 92f * density
-
+        val minimumSize = (36f * density).roundToInt()
+        val maximumSize = (92f * density).roundToInt()
         val rightEdge = root.width * 0.68f
-
         val touched = HashSet<View>()
 
-        
-
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += root to 0
-
-        while (stack.isNotEmpty()) {
-
-            val (view, depth) = stack.removeLast()
-
-            if (view === host || view === source) continue
-
-            if (view.visibility != View.VISIBLE || view.alpha <= 0f) continue
-
-
-
-            val compact = view.width in minimumSize.roundToInt()..maximumSize.roundToInt() &&
-
-                view.height in minimumSize.roundToInt()..maximumSize.roundToInt()
-
-            if (compact && view.isClickable && view.isShown) {
-
-                val location = IntArray(2).also(view::getLocationOnScreen)
-
-                val base = xhsFloatingActionBaseTranslations.getOrPut(view) { view.translationY }
-
-                val appliedDelta = view.translationY - base
-
-                val originalBottom = location[1] + view.height - appliedDelta
-
-                val originalTop = originalBottom - view.height
-
-                val rightAligned = location[0] + view.width / 2f >= rightEdge
-
-                val intersectsSafetyZone = originalBottom > desiredBottom && originalTop < hostTop + host.height
-
-                if (rightAligned && intersectsSafetyZone) {
-
-                    val lift = originalBottom - desiredBottom
-
-                    val wantedTranslation = base - lift
-
-                    if (abs(view.translationY - wantedTranslation) > 0.5f) {
-
-                        view.translationY = wantedTranslation
-
+        // Same forward child order, with no queue entries for each descendant.
+        fun visit(view: View, depth: Int) {
+            if (view === host || view === source || view is GlassHostLayout || view is AdapterOwnedOverlay ||
+                view.visibility != View.VISIBLE || view.alpha <= 0f || XhsMessageViewport.isPage(view)) return
+            if (view.isClickable && view.width in minimumSize..maximumSize &&
+                view.height in minimumSize..maximumSize && view.isShown) {
+                view.getLocationOnScreen(actionPosition)
+                val base = xhsFloatingActionBaseTranslations[view] ?: view.translationY
+                val originalBottom = actionPosition[1] + view.height - (view.translationY - base)
+                if (actionPosition[0] + view.width / 2f >= rightEdge &&
+                    originalBottom > desiredBottom && originalBottom - view.height < hostTop + host.height) {
+                    // Leave unrelated controls and their native animations entirely alone.
+                    if (!xhsFloatingActionBaseTranslations.containsKey(view)) {
+                        xhsFloatingActionBaseTranslations[view] = base
                     }
-
+                    val target = base - (originalBottom - desiredBottom)
+                    if (abs(view.translationY - target) > 0.5f) view.translationY = target
                     touched += view
-
                     var ancestor = view.parent as? ViewGroup
-
-                    repeat(4) {
-
-                        ancestor?.clipChildren = false
-
-                        ancestor?.clipToPadding = false
-
-                        ancestor = ancestor?.parent as? ViewGroup
-
+                    for (i in 0 until 4) {
+                        val group = ancestor ?: break
+                        if (group.clipChildren) group.clipChildren = false
+                        if (group.clipToPadding) group.clipToPadding = false
+                        ancestor = group.parent as? ViewGroup
                     }
-
                 }
-
             }
-
-            if (view is ViewGroup && depth < 14) {
-
-                for (index in view.childCount - 1 downTo 0) {
-
-                    stack += view.getChildAt(index) to (depth + 1)
-
-                }
-
+            // Feed cells are business content, never floating page chrome.
+            if (view is ViewGroup && depth < 14 && !isRecyclerList(view)) {
+                for (i in 0 until view.childCount) visit(view.getChildAt(i), depth + 1)
             }
-
         }
-
-
-
-        xhsFloatingActionBaseTranslations.entries.toList().forEach { (view, base) ->
-
-            if (view !in touched && view.isAttachedToWindow && view.translationY != base) {
-
-                view.translationY = base
-
-            }
-
+        visit(root, 0)
+        val iterator = xhsFloatingActionBaseTranslations.entries.iterator()
+        while (iterator.hasNext()) {
+            val (view, base) = iterator.next()
+            if (view in touched) continue
+            if (view.translationY != base) view.translationY = base
+            iterator.remove()
         }
-
     }
 
 
@@ -402,13 +343,6 @@ internal class XhsNavigationState : AppNavigationState {
 
     private companion object {
         const val SELECTION_SETTLE_MS = 96L
-        const val TAB_BAR_CLASS = "com.xingin.xhs.homepage.tabbar.TabBarView"
-        val TAB_GETTERS = arrayOf(
-            "getIndexHome", "getIndexStore", "getIndexPost", "getIndexMessage", "getIndexMe",
-        )
         const val SCROLLABLE_PAGER_CLASS = "com.xingin.redview.viewpage.ExploreScrollableViewPager"
-        const val XHS_LABEL_SCALE = 1.2f
-        const val XHS_PUBLISH_INDEX = 2
-        val labels = arrayOf("首页", "市集", "", "消息", "我")
     }
 }

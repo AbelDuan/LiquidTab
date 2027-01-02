@@ -7,22 +7,143 @@ import io.github.offlineglass.hook.globalGlassBottomGapPx
 import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import io.github.offlineglass.hook.adapters.AppNavigationState
-import de.robv.android.xposed.XposedHelpers
+import io.github.offlineglass.hook.compat.XposedHelpers
 
 /** Rebinds the Material TabLayout that Mi Health recreates after device pages. */
 internal class MiHealthNavigationState : AppNavigationState {
     private var lastPromoScanAt = 0L
+    private var headerAddControlId = View.NO_ID
+    private var nativeActions = emptyList<MiHealthHeaderAction>()
+    private var layoutDirty = true
+    private var observedRoot: View? = null
+    private var reactContentRoot: ViewGroup? = null
+    private var layoutRevision = 0L
+    private var mineProbeRevision = -1L
+    private var contentMissUntil = 0L
+    private var rowMissUntil = 0L
+    private val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+        layoutDirty = true
+        layoutRevision++
+        contentMissUntil = 0L
+        rowMissUntil = 0L
+        iosNavigation.onLayout()
+    }
+
     private val hiddenPromoCards = java.util.WeakHashMap<View, Boolean>()
     private var lastScrollProbeAt = 0L
+    private val topVeil = MiHealthTopVeil()
+    private val deviceTopVeil = MiHealthDeviceTopVeil()
+    private val headerGlass = MiHealthHeaderGlass()
+    private val titleStyle = MiHealthTitleStyle()
+    private val iosNavigation = MiHealthIosNavigation()
+    private var navigationHost: java.lang.ref.WeakReference<GlassHostLayout>? = null
+    override fun navigationOpticalMixEnabled() = navigationHost?.get()?.config?.miHealthIosIcons == true
+    override fun draw(canvas: android.graphics.Canvas, frame: io.github.offlineglass.hook.adapters.AdapterNavigationFrame) {
+        navigationHost?.get()?.let { iosNavigation.draw(canvas, it, frame) }
+    }
+    override fun drawForeground(canvas: android.graphics.Canvas,
+        frame: io.github.offlineglass.hook.adapters.AdapterNavigationFrame,
+        selectionPath: android.graphics.Path, drawSource: () -> Unit): Boolean {
+        val mix = frame.navigationOpticalMix.coerceIn(0f, 1f)
+        if (mix <= 0f || selectionPath.isEmpty) { drawSource(); return true }
+        val outside = canvas.save()
+        canvas.clipOutPath(selectionPath); drawSource(); canvas.restoreToCount(outside)
+        if (mix < 1f) {
+            val inside = canvas.save()
+            canvas.clipPath(selectionPath)
+            canvas.saveLayerAlpha(0f, 0f, frame.width.toFloat(), frame.height.toFloat(), ((1f - mix) * 255f).toInt())
+            drawSource(); canvas.restoreToCount(inside)
+        }
+        return true
+    }
+    private val mineSimplifier = MiHealthMineSimplifier()
+    private val mineRnTopVeil = MiHealthRnTopVeil(wrappedFeed = true)
+    private val mineBackdrop = mineRnTopVeil::recordMineButtonBackdrop
+    private val healthRnTopVeil = MiHealthRnTopVeil(wrappedFeed = true)
+    private val sportRnTopVeil = MiHealthRnTopVeil(sport = true)
+    private val mineTopVeil = MiHealthScrollTopVeil("root_view", "mine_header", true)
+    private val sportTopVeil = MiHealthScrollTopVeil("sportRecyclerView", "title_bar", false)
     private val basePaddings = java.util.WeakHashMap<ViewGroup, IntArray>()
     private val baseBackgrounds = java.util.WeakHashMap<ViewGroup, Drawable?>()
 
     override fun onHostFrame(host: View) {
+        val currentRoot = host.rootView
+        if (observedRoot !== currentRoot) {
+            observedRoot?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(layoutListener)
+            observedRoot = currentRoot
+            currentRoot.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+            headerAddControlId = View.NO_ID
+            nativeActions = emptyList()
+            layoutDirty = true
+            contentMissUntil = 0L
+            rowMissUntil = 0L
+            lastPromoScanAt = 0L
+        }
+        if (host is GlassHostLayout) {
+            if (navigationHost?.get() !== host) navigationHost = java.lang.ref.WeakReference(host)
+            iosNavigation.update(host)
+        }
         val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastPromoScanAt < 600L) return
-        lastPromoScanAt = now
-        val root = host.rootView ?: return
+        val selected = (host as? GlassHostLayout)?.adapterSelectedIndex
+        val content = contentRoot(currentRoot, now)
+        val reactRoot = content ?: currentRoot
+        if (selected == 0) {
+            topVeil.update(host.rootView, now)
+            if (topVeil.currentHeader() == null) healthRnTopVeil.update(reactRoot, now)
+        }
+        if (selected == 2) deviceTopVeil.update(host.rootView, now)
+        if (selected == 1) { sportTopVeil.update(host.rootView, now); sportRnTopVeil.update(reactRoot, now) }
+        if (selected == 3) {
+            mineTopVeil.update(host.rootView, now)
+            val forceProbe = mineProbeRevision != layoutRevision
+            mineProbeRevision = layoutRevision
+            mineRnTopVeil.update(reactRoot, now, forceProbe)
+        }
+        mineSimplifier.update(host, if (selected == 3) mineRnTopVeil.currentScrollSource() else null)
+        if (host is GlassHostLayout && selected != null) {
+            val rn = when (selected) { 0 -> healthRnTopVeil; 1 -> sportRnTopVeil; 3 -> mineRnTopVeil; else -> null }
+            val dark = host.adapterContentOrSystemDark()
+            val blur = host.config.topGradientBlurEnabled
+            rn?.styleTop(blur, dark)
+            when (selected) {
+                0 -> topVeil.styleTop(blur, dark)
+                1 -> sportTopVeil.styleTop(blur, dark)
+                2 -> deviceTopVeil.styleTop(blur, dark)
+                3 -> mineTopVeil.styleTop(blur, dark)
+            }
+            val nativeHeader = when (selected) {
+                0 -> topVeil.currentHeader()
+                2 -> deviceTopVeil.currentHeader()
+                1 -> sportTopVeil.currentHeader()
+                3 -> mineTopVeil.currentHeader()
+                else -> null
+            }
+            val scene = rn?.currentRawScene() ?: when (selected) {
+                0 -> topVeil.currentRawScene()
+                2 -> deviceTopVeil.currentRawScene()
+                1 -> sportTopVeil.currentRawScene()
+                3 -> mineTopVeil.currentRawScene()
+                else -> null
+            }
+            titleStyle.update(selected, nativeHeader, rn?.currentHeaderTitle(), dark)
+            val rnControls = rn?.currentHeaderControls()?.takeIf { it.isNotEmpty() }
+            val add = if (rnControls != null) null else nativeHeader?.let { header ->
+                val id = headerAddControlId.takeIf { it != View.NO_ID }
+                    ?: header.resources.getIdentifier("header_view_iv_add", "id", header.context.packageName)
+                        .also { headerAddControlId = it }
+                if (id != 0) header.findViewById<View>(id) else null
+            }
+            if (nativeActions.firstOrNull()?.view !== add)
+                nativeActions = if (add == null) emptyList() else listOf(MiHealthHeaderAction(add, true))
+            headerGlass.update(host, selected, rnControls ?: nativeActions, scene,
+                if (selected == 3) mineBackdrop else null)
+        }
+
+        val root = content ?: return
         if (root.width <= 0 || root.height <= 0) return
+        if (!layoutDirty || now - lastPromoScanAt < 600L) return
+        layoutDirty = false
+        lastPromoScanAt = now
         val stack = ArrayDeque<Pair<View, Int>>(); stack += root to 0
         while (stack.isNotEmpty()) {
             val (view, depth) = stack.removeLast()
@@ -34,15 +155,16 @@ internal class MiHealthNavigationState : AppNavigationState {
                 stack += view.getChildAt(index) to (depth + 1)
             }
         }
-        adjustScrollSafety(host as? GlassHostLayout ?: return, now)
+        adjustScrollSafety(host as? GlassHostLayout ?: return, now, root)
     }
 
-    private fun adjustScrollSafety(host: GlassHostLayout, now: Long) {
+    private fun adjustScrollSafety(host: GlassHostLayout, now: Long, mainContent: ViewGroup) {
         if (now - lastScrollProbeAt < 160L || host.width <= 0 || host.height <= 0) return
         lastScrollProbeAt = now
         val root = host.rootView as? ViewGroup ?: return
         val content = root.findViewById<ViewGroup>(android.R.id.content)
-        findByIdName(content, "main_fl_content")?.let { main ->
+        if (content != null && (content === mainContent || isDescendant(mainContent, content))) {
+            val main = mainContent
             val stack = ArrayDeque<Pair<View, Int>>()
             for (index in 0 until main.childCount) stack += main.getChildAt(index) to 0
             var visited = 0; var changed = false
@@ -62,13 +184,14 @@ internal class MiHealthNavigationState : AppNavigationState {
         val hostRect = Rect(); if (!host.getGlobalVisibleRect(hostRect)) return
         val wantedBottom = hostRect.top - globalGlassBottomGapPx(host)
         val candidates = ArrayList<ViewGroup>()
+        val visibleRect = Rect()
         val stack = ArrayDeque<Pair<View, Int>>(); stack += root to 0
         while (stack.isNotEmpty()) {
             val (view, depth) = stack.removeLast()
             if (view === host || view === host.navigationSource) continue
             if (view is ViewGroup) {
                 val scrollLike = view.javaClass.name.let { it.contains("ScrollView") || it.contains("RecyclerView") || it.contains("NestedScroll") }
-                val rect = Rect()
+                val rect = visibleRect
                 if (scrollLike && view.visibility == View.VISIBLE && view.getGlobalVisibleRect(rect) &&
                     rect.top < hostRect.top && rect.bottom > hostRect.top && candidates.none { isDescendant(view, it) }) {
                     candidates += view
@@ -78,24 +201,59 @@ internal class MiHealthNavigationState : AppNavigationState {
         }
         val active = candidates.toHashSet()
         basePaddings.forEach { (view, base) -> if (view.isAttachedToWindow && view !in active) {
-            view.setPadding(base[0], base[1], base[2], base[3]); view.requestLayout()
+            // Retained pages stay attached across scans even after their insets were restored.
+            if (view.paddingLeft != base[0] || view.paddingTop != base[1] ||
+                view.paddingRight != base[2] || view.paddingBottom != base[3]) {
+                view.setPadding(base[0], base[1], base[2], base[3])
+                view.requestLayout()
+            }
             baseBackgrounds.remove(view)?.let { view.background = it }
         } }
         candidates.forEach { view ->
-            val rect = Rect(); if (!view.getGlobalVisibleRect(rect)) return@forEach
+            val rect = visibleRect
+            if (!view.getGlobalVisibleRect(rect)) return@forEach
             val base = basePaddings.getOrPut(view) { intArrayOf(view.paddingLeft, view.paddingTop, view.paddingRight, view.paddingBottom) }
             val required = (rect.bottom - wantedBottom).coerceAtLeast(base[3])
             if (view.paddingBottom != required) {
-                view.setPadding(base[0], base[1], base[2], required); view.clipToPadding = false; view.requestLayout()
+                view.setPadding(base[0], base[1], base[2], required)
+                if (view.clipToPadding) view.clipToPadding = false
+                view.requestLayout()
             }
             baseBackgrounds.remove(view)?.let { view.background = it }
         }
     }
 
-    private fun findByIdName(root: View?, name: String): ViewGroup? {
-        if (root !is ViewGroup) return null
-        if (runCatching { root.resources.getResourceEntryName(root.id) }.getOrNull() == name) return root
-        for (index in 0 until root.childCount) findByIdName(root.getChildAt(index), name)?.let { return it }
+    private fun contentRoot(root: View, now: Long): ViewGroup? {
+        reactContentRoot?.let {
+            if (it.isAttachedToWindow && it.rootView === root) return it
+            reactContentRoot = null
+        }
+        if (now < contentMissUntil) return null
+        val id = root.resources.getIdentifier("main_fl_content", "id", root.context.packageName)
+        var found = if (id == 0) null else root.findViewById<View>(id) as? ViewGroup
+        if (found == null && root is ViewGroup) {
+            // Some RN wrappers use a resource package different from the host.
+            var remaining = 1000
+            fun visit(node: ViewGroup, depth: Int): ViewGroup? {
+                if (--remaining < 0 || depth > 32) return null
+                if (node.id > 0 && runCatching { node.resources.getResourceEntryName(node.id) }
+                        .getOrNull() == "main_fl_content") return node
+                for (i in 0 until node.childCount) {
+                    if (remaining <= 0) break
+                    val child = node.getChildAt(i) as? ViewGroup ?: continue
+                    visit(child, depth + 1)?.let { return it }
+                }
+                return null
+            }
+            found = visit(root, 0)
+        }
+        if (found != null && found.isAttachedToWindow) {
+            layoutDirty = true
+            lastPromoScanAt = 0L
+            reactContentRoot = found
+            return found
+        }
+        contentMissUntil = now + 200L
         return null
     }
 
@@ -106,15 +264,10 @@ internal class MiHealthNavigationState : AppNavigationState {
     }
     override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
         val glassHost = host as? GlassHostLayout ?: return false
-        val tabLayout = findLiveTabLayout(glassHost, source) ?: return false
-        // Mi Health's bundled Material TabLayout is minified: getTabAt/select
-        // are B/m in that build. Both taps and slider releases use this path.
-        val tab = runCatching { XposedHelpers.callMethod(tabLayout, "getTabAt", index) }.getOrNull()
-            ?: runCatching { XposedHelpers.callMethod(tabLayout, "B", index) }.getOrNull()
-            ?: return false
-        val switched = runCatching { XposedHelpers.callMethod(tab, "select"); true }.getOrElse {
-            runCatching { XposedHelpers.callMethod(tab, "m"); true }.getOrDefault(false)
-        }
+        val navigation = glassHost.navigationSource ?: return false
+        if (!MiHealthIosNavigation.isSource(navigation)) return false
+        if (index !in 0 until slotCount) return false
+        val switched = iosNavigation.performTap(glassHost, index)
         if (switched) {
             // dispatchTouchEvent has already committed the tapped or released
             // slider position and started its spring animation. Snapping here
@@ -130,21 +283,28 @@ internal class MiHealthNavigationState : AppNavigationState {
         val current = glassHost.navigationSource
         val authoritative = current != null && current.isAttachedToWindow &&
             current.width > 0 && current.height > 0 &&
-            current.javaClass.name == TAB_LAYOUT_CLASS &&
-            glassHost.viewResourceEntryName(current) == "main_tl_bottom"
-        if (authoritative) return false
+            MiHealthIosNavigation.isSource(current)
+        if (authoritative) {
+            rowMissUntil = 0L
+            return false
+        }
         val root = glassHost.rootView as? ViewGroup ?: return false
+        val now = android.os.SystemClock.uptimeMillis()
+        if (observedRoot === root && now < rowMissUntil) return false
         val stack = ArrayDeque<Pair<View, Int>>(); stack += root to 0
         var visited = 0
         while (stack.isNotEmpty() && visited++ < 600) {
             val (view, depth) = stack.removeLast()
             if (view is ViewGroup && view !== current && view.isAttachedToWindow &&
-                view.width > 0 && view.height > 0 && view.javaClass.name == TAB_LAYOUT_CLASS &&
-                glassHost.viewResourceEntryName(view) == "main_tl_bottom") {
+                view.width > 0 && view.height > 0 && MiHealthIosNavigation.isSource(view)) {
                 glassHost.navigationSource = view
+                rowMissUntil = 0L
                 view.alpha = 0f; view.background = null; view.backgroundTintList = null
                 MiHealthAdapter.prepareNavigationSource(view, glassHost.resources.displayMetrics.density)
-                view.post { MiHealthAdapter.prepareNavigationSource(view, glassHost.resources.displayMetrics.density) }
+                view.post {
+                    if (glassHost.navigationSource === view && view.isAttachedToWindow)
+                        MiHealthAdapter.prepareNavigationSource(view, glassHost.resources.displayMetrics.density)
+                }
                 glassHost.invalidateNavigationSnapshot()
                 return true
             }
@@ -152,23 +312,8 @@ internal class MiHealthNavigationState : AppNavigationState {
                 stack += view.getChildAt(index) to (depth + 1)
             }
         }
+        rowMissUntil = now + 120L
         return false
-    }
-
-    private fun findLiveTabLayout(host: GlassHostLayout, source: ViewGroup?): ViewGroup? {
-        if (source != null && source.isAttachedToWindow && source.width > 0 &&
-            source.javaClass.name == TAB_LAYOUT_CLASS) return source
-        val root = host.rootView as? ViewGroup ?: return null
-        val stack = ArrayDeque<Pair<ViewGroup, Int>>(); stack += root to 0
-        while (stack.isNotEmpty()) {
-            val (group, depth) = stack.removeLast()
-            if (group !== source && group.javaClass.name == TAB_LAYOUT_CLASS &&
-                group.isAttachedToWindow && group.width > 0) return group
-            if (depth < 8) for (index in 0 until group.childCount) {
-                (group.getChildAt(index) as? ViewGroup)?.let { stack += it to (depth + 1) }
-            }
-        }
-        return null
     }
 
     private fun isFitnessBanner(view: View): Boolean {
@@ -182,10 +327,22 @@ internal class MiHealthNavigationState : AppNavigationState {
     }
 
     override fun dispose() {
+        nativeActions = emptyList()
+        iosNavigation.dispose(); navigationHost = null
+        titleStyle.dispose()
+        headerGlass.dispose()
+        mineSimplifier.dispose()
+        observedRoot?.viewTreeObserver?.let { if (it.isAlive) it.removeOnGlobalLayoutListener(layoutListener) }
+        observedRoot = null
+        reactContentRoot = null
+        topVeil.dispose()
+        deviceTopVeil.dispose()
+        healthRnTopVeil.dispose(); mineRnTopVeil.dispose(); sportRnTopVeil.dispose()
+        mineTopVeil.dispose()
+        sportTopVeil.dispose()
         basePaddings.forEach { (view, base) -> if (view.isAttachedToWindow) view.setPadding(base[0], base[1], base[2], base[3]) }
         baseBackgrounds.forEach { (view, background) -> if (view.isAttachedToWindow) view.background = background }
         basePaddings.clear(); baseBackgrounds.clear(); hiddenPromoCards.clear()
     }
 
-    private companion object { const val TAB_LAYOUT_CLASS = "com.google.android.material.tabs.TabLayout" }
 }

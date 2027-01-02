@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
-import de.robv.android.xposed.XposedHelpers
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.OpticalCaptureGeometry
@@ -44,32 +43,37 @@ internal object CainiaoAdapter : TargetAdapter {
             ((padding + height) * h / rect.height().toFloat()).toInt()))
     }
     override val navigationImmersionOverride = true
-    override fun immersionWasReset(immersiveStub: Any?): Boolean = immersiveStub != null &&
-        runCatching { XposedHelpers.callMethod(immersiveStub, "isForceImmersive") as? Boolean }
-            .getOrNull() == false
+    override val monitorsImmersionReset = true
     override fun configureNavigationInsets(decor: View, enabled: Boolean) =
         CainiaoInsets.configure(decor, enabled)
     override fun createNavigationState(context: Context, host: GlassHostLayout): AppNavigationState =
         CainiaoNavigationState(host)
-    override fun suppressNativeBottomChrome(navigation: ViewGroup) {
+    private val navigationParents = setOf("navigation_tab_view", "navigation_bar_layout", "ll_navigation_tab_layout")
+    override fun suppressNativeBottomChrome(navigation: ViewGroup) =
+        suppress(navigation, navigation.rootView.findNamedView("navigation_tab_view_divider"))
+
+    override fun suppressNativeBottomChrome(host: View, navigation: ViewGroup) {
+        val state = (host as? GlassHostLayout)?.appNavigationState as? CainiaoNavigationState
+            ?: return suppressNativeBottomChrome(navigation)
+        suppress(navigation, state.divider(navigation.rootView))
+    }
+
+    private fun suppress(navigation: ViewGroup, divider: View?) {
         if (navigation.alpha != 0f) navigation.alpha = 0f
         clearChrome(navigation)
         var parent = navigation.parent as? View
-        while (parent != null && parent.resourceName() in setOf(
-                "navigation_tab_view", "navigation_bar_layout", "ll_navigation_tab_layout")) {
+        while (parent != null && parent.resourceName() in navigationParents) {
             if (parent.alpha != 0f) parent.alpha = 0f
             clearChrome(parent)
             parent = parent.parent as? View
         }
-        navigation.rootView.findNamedView("navigation_tab_view_divider")?.let {
+        divider?.let {
             if (it.alpha != 0f) it.alpha = 0f
             clearChrome(it)
         }
     }
-    override fun suppressNativeBottomChrome(host: View, navigation: ViewGroup) =
-        suppressNativeBottomChrome(navigation)
     private fun clearChrome(view: View) {
-        // Called twice per pre-draw: setters must not dirty an already-clean row.
+        // Setters must not dirty an already-clean row.
         if (view.background != null) view.background = null
         if (view.backgroundTintList != null) view.backgroundTintList = null
         if (view.foreground != null) view.foreground = null

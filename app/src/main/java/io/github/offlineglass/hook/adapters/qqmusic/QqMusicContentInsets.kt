@@ -6,43 +6,53 @@ import android.view.ViewGroup
 import io.github.offlineglass.hook.adapters.AdapterNavigationSearch
 import java.util.WeakHashMap
 
-/** Video and Star retain opaque footer plates and native viewport reservations. */
+/**
+ * Video and Star retain opaque footer plates and native viewport reservations.
+ *
+ * Pages, reserve holders, the footer plate and the recycler are located through
+ * semantic class anchors and LayoutParams structure — not obfuscated entry names.
+ */
 internal class QqMusicContentInsets {
     private val margins = WeakHashMap<View, Int>()
     private val paddings = WeakHashMap<ViewGroup, Pair<Int, Boolean>>()
     private val plates = WeakHashMap<View, Int>()
     private var activePage: Int? = null
     private var reservedHeight = 0
+    private var mainPager: ViewGroup? = null
 
     fun update(source: ViewGroup, pageIndex: Int?) {
-        if (activePage != pageIndex) restore()
         if (pageIndex == null) {
             restore()
             return
         }
+        if (activePage != pageIndex || mainPager?.let { !it.isAttachedToWindow || it.rootView !== source.rootView } == true) {
+            restore()
+        }
         activePage = pageIndex
+        val root = source.rootView
+        val pager = mainPager?.takeIf { it.isAttachedToWindow && it.rootView === root }
+            ?: (QqMusicBinding.findEntry(root, "main_desk_fragment_pager") as? ViewGroup ?: return)
+                .also { mainPager = it }
         if (margins.isNotEmpty()) {
+            captureChannelReserves(pager)
             applyInsets()
             return
         }
-        val root = source.rootView
-        val pagerId = QqMusicNativeChrome.id(root, "main_desk_fragment_pager")
-        val pager = root.findViewById<ViewGroup>(pagerId) ?: return
         // The main pager reserve belongs to the old solid navigation on every tab.
         // Internal page corrections below remain specific to Video and Star.
         if (pageIndex != 1 && pageIndex != 3) {
             val params = pager.layoutParams as? ViewGroup.MarginLayoutParams ?: return
             margins.getOrPut(pager) { params.bottomMargin }
+            captureChannelReserves(pager)
             applyInsets()
             return
         }
         val rect = Rect()
-        val page = (0 until pager.childCount).map(pager::getChildAt).firstOrNull { child ->
+        val page = (0 until pager.childCount).map(pager::getChildAt).singleOrNull { child ->
             child.getGlobalVisibleRect(rect) && !rect.isEmpty &&
                 AdapterNavigationSearch.findFirst(child) {
-                    if (pageIndex == 1) AdapterNavigationSearch.resourceEntryName(it) == "fck" &&
-                        it.javaClass.name.endsWith(".MainDesckChildViewPager")
-                    else it.javaClass.name == "com.tencent.qqmusic.ui.DiscoveryDeskTitleTabViewNew"
+                    if (pageIndex == 1) it.javaClass.name == QqMusicBinding.MAIN_CHILD_PAGER_CLASS
+                    else it.javaClass.name == QqMusicBinding.DISCOVERY_TAB_CLASS
                 } != null
         } ?: return
         val stack = ArrayDeque<View>()
@@ -51,17 +61,23 @@ internal class QqMusicContentInsets {
         var recycler: ViewGroup? = null
         while (stack.isNotEmpty()) {
             val view = stack.removeLast()
-            val name = AdapterNavigationSearch.resourceEntryName(view)
-            if ((name == (if (pageIndex == 1) "fck" else "b_u") && view.javaClass.name.endsWith(".MainDesckChildViewPager")) ||
-                (pageIndex == 3 && name == "h6x" && (view.parent as? View)?.let {
-                    AdapterNavigationSearch.resourceEntryName(it) == "h7h"
-                } == true)) targets.add(view)
-            // VideoLiveFragment's footer is a separate native View, not the glass host.
-            if (pageIndex == 1 && name == "bts" && view.javaClass == View::class.java) {
+            // Reserve holders are full-height content views keeping the old nav margin.
+            if (view is ViewGroup && view.javaClass.name == QqMusicBinding.MAIN_CHILD_PAGER_CLASS &&
+                view.layoutParams?.height == ViewGroup.LayoutParams.MATCH_PARENT &&
+                (view.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin?.let { it > 0 } == true
+            ) {
+                targets.add(view)
+            }
+            // VideoLiveFragment's footer is a bare native View, not the glass host.
+            if (pageIndex == 1 && QqMusicBinding.isVideoFooter(view, page)) {
                 plates.getOrPut(view) { view.visibility }
                 view.visibility = View.INVISIBLE
             }
-            if (name == "gl4" && view is ViewGroup && view.getGlobalVisibleRect(rect) && !rect.isEmpty) recycler = view
+            if (view.javaClass.name == QqMusicBinding.MUSIC_HALL_RECYCLER_CLASS && view is ViewGroup &&
+                view.getGlobalVisibleRect(rect) && !rect.isEmpty
+            ) {
+                recycler = view
+            }
             if (view is ViewGroup) for (i in 0 until view.childCount) stack.add(view.getChildAt(i))
         }
         targets.add(pager)
@@ -76,14 +92,22 @@ internal class QqMusicContentInsets {
             }
         }
         reservedHeight = reserve
+        captureChannelReserves(pager)
         recycler?.let { view ->
             paddings.getOrPut(view) { view.paddingBottom to view.clipToPadding }
         }
         applyInsets()
     }
 
+    private fun captureChannelReserves(pager: ViewGroup) {
+        for (channel in QqMusicBinding.mainChannelPagers(pager)) {
+            val params = channel.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
+            if (params.bottomMargin > 0) margins.getOrPut(channel) { params.bottomMargin }
+        }
+    }
+
     private fun applyInsets() {
-        plates.keys.forEach { it.visibility = View.INVISIBLE }
+        plates.keys.forEach { if (it.visibility != View.INVISIBLE) it.visibility = View.INVISIBLE }
         margins.keys.forEach { view ->
             (view.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
                 if (it.bottomMargin != 0) {
@@ -95,11 +119,12 @@ internal class QqMusicContentInsets {
         paddings.forEach { (view, original) ->
             val bottom = original.first + reservedHeight
             if (view.paddingBottom != bottom) view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bottom)
-            view.clipToPadding = false
+            if (view.clipToPadding) view.clipToPadding = false
         }
     }
 
     fun restore() {
+        mainPager = null
         plates.forEach { (view, visibility) -> view.visibility = visibility }
         plates.clear()
         activePage = null

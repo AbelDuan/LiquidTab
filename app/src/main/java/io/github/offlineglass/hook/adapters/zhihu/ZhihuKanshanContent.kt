@@ -1,9 +1,9 @@
 package io.github.offlineglass.hook.adapters.zhihu
 
 import android.view.View
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
+import io.github.offlineglass.hook.compat.XC_MethodHook
+import io.github.offlineglass.hook.compat.XposedBridge
+import io.github.offlineglass.hook.compat.XposedHelpers
 import io.github.offlineglass.hook.GlassHostLayout
 import java.util.WeakHashMap
 
@@ -11,6 +11,8 @@ import java.util.WeakHashMap
 internal object ZhihuKanshanContent {
     private const val MAIN = "com.zhihu.android.app.feed.kanshanassistant.fragment.MainActivityOneReactKanShanAssistantFragment"
     private val roots = WeakHashMap<View, Int>()
+    private val hostLocation = IntArray(2)
+    private val pageLocation = IntArray(2)
     fun install(loader: ClassLoader) {
         val type = runCatching { XposedHelpers.findClass(
             "com.zhihu.android.app.feed.kanshanassistant.fragment.OneReactKanShanAssistantFragment", loader)
@@ -30,11 +32,14 @@ internal object ZhihuKanshanContent {
         })
     }
     fun update(host: GlassHostLayout) {
-        val hostLocation = IntArray(2)
-        val pageLocation = IntArray(2)
-        host.getLocationInWindow(hostLocation)
+        if (roots.isEmpty()) return
+        var positioned = false
         for ((page, original) in roots) {
             if (!page.isAttachedToWindow || !page.isShown || page.rootView !== host.rootView) continue
+            if (!positioned) {
+                host.getLocationInWindow(hostLocation)
+                positioned = true
+            }
             page.getLocationInWindow(pageLocation)
             val padding = if (host.config.enabled && host.barVisibilityTarget && !host.outerRect.isEmpty) {
                 val gap = 8f * page.resources.displayMetrics.density

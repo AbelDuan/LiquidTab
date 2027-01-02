@@ -43,7 +43,7 @@ internal class XianyuPageChrome {
             ?.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())?.bottom ?: 0
         // MainNavigateTabViewPager -> page FrameLayout -> provider content root.
         // Stop before nested feeds, dialogs and page-local bottom controls.
-        fun release(view: View, depth: Int) {
+        fun release(view: View, depth: Int, enclosingHomeBoundary: Boolean) {
             if (view is TextureView &&
                 view.javaClass.name == "io.flutter.embedding.android.FlutterTextureView") {
                 messageTexture = view
@@ -78,16 +78,6 @@ internal class XianyuPageChrome {
             // footer, login prompt, or arbitrary white View.
             val homeBoundary = (homeContainerId > 0 && view.id == homeContainerId) ||
                 (homeRefreshId > 0 && view.id == homeRefreshId)
-            var enclosingHomeBoundary = false
-            var ancestor = view.parent as? View
-            while (ancestor != null && ancestor !== pager) {
-                if ((homeContainerId > 0 && ancestor.id == homeContainerId) ||
-                    (homeRefreshId > 0 && ancestor.id == homeRefreshId)) {
-                    enclosingHomeBoundary = true
-                    break
-                }
-                ancestor = ancestor.parent as? View
-            }
             if (homeBoundary && !enclosingHomeBoundary && lp != null && lp.height == ViewGroup.LayoutParams.MATCH_PARENT &&
                 view.width >= pager.width * .9f && gestureReserve > 0 && view.isLaidOut) {
                 view.getLocationInWindow(location)
@@ -99,10 +89,10 @@ internal class XianyuPageChrome {
                 }
             }
             if (view is ViewGroup && depth < 3) for (i in 0 until view.childCount) {
-                release(view.getChildAt(i), depth + 1)
+                release(view.getChildAt(i), depth + 1, enclosingHomeBoundary || (depth > 0 && homeBoundary))
             }
         }
-        release(pager, 0)
+        release(pager, 0, false)
     }
 
     fun clear() { pager = null; nativeRow = null; nativeShell = null; messageTexture = null }

@@ -1,0 +1,2 @@
+-checkdiscard class io.github.offlineglass.hook.adapters.systemui.**
+-checkdiscard class io.github.offlineglass.hook.adapters.bilibili_island.**

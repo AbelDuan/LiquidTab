@@ -9,4 +9,7 @@ public final class XposedBridge {
         return Collections.emptySet();
     }
     public static void log(String text) {}
+    public static Set<XC_MethodHook.Unhook> hookAllConstructors(Class<?> hookClass, XC_MethodHook callback) {
+        return Collections.emptySet();
+    }
 }

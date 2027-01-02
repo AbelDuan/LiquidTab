@@ -8,20 +8,45 @@ import android.graphics.Insets
 import android.graphics.Canvas
 import android.os.Build
 import android.os.SystemClock
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
+import io.github.offlineglass.hook.compat.XC_MethodHook
+import io.github.offlineglass.hook.compat.XposedBridge
 import java.util.WeakHashMap
 import io.github.offlineglass.hook.NavigationCandidate
 import io.github.offlineglass.hook.adapters.AdapterNavigationSearch
 import io.github.offlineglass.hook.adapters.TargetAdapter
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
+import io.github.offlineglass.hook.adapters.AdapterBarLayout
+import io.github.offlineglass.hook.adapters.bilibili.BilibiliHomeFeedEdges
+import io.github.offlineglass.hook.adapters.bilibili.BilibiliSearchFeedback
+import io.github.offlineglass.hook.adapters.bilibili.BilibiliSearchPage
+import io.github.offlineglass.hook.adapters.bilibili.twoTabCompoundWidth
 import io.github.offlineglass.targets.TargetSpec
 import io.github.offlineglass.config.GlassConfig
+import java.lang.ref.WeakReference
 
 /** International Bilibili's tab_host is Compose-backed, not a row of child Views. */
 internal object BilibiliInAdapter : TargetAdapter {
     override val key = "bilibili_in"
+    override val handlesNavigationBack = true
+    override val glasmioTabLabels get() = targetSpec.entryLabels
+    override val staticGlasmioArtwork = true
+    override fun installHooks(lpparam: io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage.LoadPackageParam, spec: TargetSpec) {
+        if (lpparam.processName == "$PACKAGE_NAME:web") {
+            io.github.offlineglass.hook.adapters.bilibili.BilibiliWebInsetsHooks.install(packageName = PACKAGE_NAME)
+            return
+        }
+        runCatching { BilibiliInSplashHooks.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international splash: $it") }
+        runCatching { io.github.offlineglass.hook.adapters.bilibili.BilibiliPlaylistGlassHooks.install(PACKAGE_NAME) }
+            .onFailure { XposedBridge.log("LiquidTab international playlist glass: $it") }
+        runCatching { io.github.offlineglass.hook.adapters.bilibili.BilibiliWebInsetsHooks.install(authorSpace = true, packageName = PACKAGE_NAME) }
+            .onFailure { XposedBridge.log("LiquidTab international author space: $it") }
+        runCatching { BilibiliInVideoAmbient.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international video ambient: $it") }
+        runCatching { BilibiliInCommentHooks.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international comments: $it") }
+        runCatching { BilibiliInHomeLayoutHooks.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international home install: $it") }
+        runCatching { BilibiliHomeFeedEdges.install(lpparam.classLoader, PACKAGE_NAME) }.onFailure { XposedBridge.log("LiquidTab international home feed edges: $it") }
+        runCatching { BilibiliSearchPage.install(PACKAGE_NAME) }.onFailure { XposedBridge.log("LiquidTab international search page: $it") }
+        runCatching { BilibiliInSpeedHaptics.install() }.onFailure { XposedBridge.log("LiquidTab international speed haptics: $it") }
+    }
     override val ownsNavigationFinding = true
     override val nativeSelectionReliable: Boolean = false
     const val PACKAGE_NAME = "com.bilibili.app.in"
@@ -37,8 +62,108 @@ internal object BilibiliInAdapter : TargetAdapter {
     override fun pushedConfig(): GlassConfig? = latestPushedConfig
     override fun acceptPushedConfig(config: GlassConfig): Boolean {
         latestPushedConfig = config.normalized()
+        BilibiliHomeFeedEdges.configChanged(PACKAGE_NAME, config)
+        BilibiliSearchPage.configChanged(PACKAGE_NAME, config)
         return true
     }
+    override val foregroundNavigationOverSelection = true
+    override fun compactHostWidth(config: GlassConfig, density: Float, height: Int, tabRowWidth: (Int) -> Int) =
+        twoTabCompoundWidth(config, 4, density, height, tabRowWidth)
+    override val ownsNavigationTap = true
+    override val commitSelectionAfterTap = true
+    override val suppressPlatformElevation = true
+    override val recheckNavigationBindingOnLayout = true
+    // The collapsed Home glyph is drawn from fixed vector artwork. The
+    // retained composition can still reference the live feed RenderNode.
+    override val reuseSettledCollapseScene = true
+    private data class SearchLayout(val width: Int, val height: Int, val density: Float, val hiddenMask: Int,
+        val bar: AdapterBarLayout)
+    private var searchLayout: SearchLayout? = null
+
+    override fun barLayout(config: GlassConfig, width: Int, height: Int, density: Float, slots: Int): AdapterBarLayout? {
+        if (!config.bilibiliInDetachedSearch || slots != 4 || height <= 0 || width <= height+12*density) return null
+        val mask = config.hiddenMask and 15
+        searchLayout?.let {
+            if (it.width == width && it.height == height && it.density == density && it.hiddenMask == mask) return it.bar
+        }
+        val left = width-height.toFloat()
+        return AdapterBarLayout(
+            mainWidth = left-12*density, actionLeft = left, actionSize = height.toFloat(), actionIndex = 4,
+            navigationIndices = (0..3).filter { mask and (1 shl it) == 0 },
+        ).also { searchLayout = SearchLayout(width, height, density, mask, it) }
+    }
+    override val usesNavigationOpticalMix = true
+    override val persistentNavigationOpticalMix = true
+    override fun createNavigationState(context: android.content.Context): io.github.offlineglass.hook.adapters.AppNavigationState =
+        object : io.github.offlineglass.hook.adapters.AppNavigationState {
+            private val searchFeedback = BilibiliSearchFeedback()
+            override fun actionButtonPressProgress() = searchFeedback.progress
+            override fun interceptNavigationTouch(host: View, event: MotionEvent): Boolean? {
+                val glass = host as? io.github.offlineglass.hook.GlassHostLayout ?: return null
+                searchFeedback.touch(host, event, barLayout(glass.config, host.width,
+                    host.height, host.resources.displayMetrics.density, glass.adapterSlotCount) != null)
+                return null
+            }
+            // The theme can install its own bottom image outside the Compose tab host.
+            private var themeOwner: ViewGroup? = null
+            private var themeImage: View? = null
+            private var savedAlpha = 1f
+            private fun restoreTheme() {
+                themeImage?.let { if (it.alpha == 0f) it.alpha = savedAlpha }
+                themeImage = null
+                themeOwner = null
+            }
+            override fun onHostPreDraw(host: View, source: ViewGroup?, selected: () -> Int,
+                enabled: Boolean, density: Float, barHeightPx: Int, surfaceColor: () -> Int) {
+                if (!enabled || source == null || !source.isAttachedToWindow) {
+                    restoreTheme()
+                    return
+                }
+                if (themeOwner !== source || themeImage?.isAttachedToWindow == false) {
+                    restoreTheme()
+                    themeOwner = source
+                    val id = source.resources.getIdentifier("home_garb_navigation_background", "id", PACKAGE_NAME)
+                    if (id == 0) return
+                    val image = source.rootView.findViewById<View>(id) as? android.widget.ImageView ?: return
+                    val parent = image.parent as? android.widget.FrameLayout ?: return
+                    val params = image.layoutParams as? android.widget.FrameLayout.LayoutParams ?: return
+                    if ((params.gravity and android.view.Gravity.VERTICAL_GRAVITY_MASK) != android.view.Gravity.BOTTOM ||
+                        params.width != ViewGroup.LayoutParams.MATCH_PARENT) return
+                    var branch: View? = source
+                    var depth = 0
+                    while (branch != null && branch !== parent && depth++ < 32) branch = branch.parent as? View
+                    if (branch !== parent) return
+                    themeImage = image
+                    savedAlpha = image.alpha
+                }
+                val image = themeImage ?: return
+                if (image.alpha != 0f) {
+                    savedAlpha = image.alpha
+                    image.alpha = 0f
+                }
+            }
+            override fun onHostDetached() {
+                restoreTheme()
+                searchFeedback.reset()
+            }
+            override fun onHostWindowFocusChanged(hasFocus: Boolean) { if (!hasFocus) searchFeedback.reset() }
+            override fun drawPanelEdgeGlow(canvas: Canvas, path: android.graphics.Path, density: Float) =
+                searchFeedback.drawLight(canvas, path)
+            override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
+                if (index == 4) {
+                    // This action is not a fifth native page and must never commit tab selection.
+                    BilibiliInHomeLayoutHooks.openSearch(host.rootView)
+                    return false
+                }
+                return dispatchTabTap(source, index, slotCount)
+            }
+            override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) = drawNavigation(canvas, frame, searchFeedback.progress)
+            override fun includeNavigationInIndicatorScene(surfaceActive: Boolean) = true
+            override fun drawForeground(canvas: Canvas, frame: AdapterNavigationFrame,
+                selectionPath: android.graphics.Path, drawSource: () -> Unit) =
+                io.github.offlineglass.hook.adapters.bilibili.BilibiliOpticalForeground.draw(
+                    canvas, frame, selectionPath, drawSource)
+        }
     override val ownsNavigationDrawing = true
     override val usesCommittedSelection = true
     override val usesContentDarkMode = true
@@ -47,11 +172,27 @@ internal object BilibiliInAdapter : TargetAdapter {
     override val suppressSourceOnHostRebind = true
     override val accentColor: Int = ACCENT_COLOR
     override fun configureNavigationInsets(decor: View, enabled: Boolean) = configureInsets(decor, enabled)
-    override fun drawNavigation(canvas: Canvas, frame: AdapterNavigationFrame) = BilibiliInRenderer.draw(
-        canvas, frame.extraScale, frame.slotCount, frame.width, frame.height, frame.slotWidth,
-        frame.density, frame.iconScale, frame.textSize, frame.scaledDensity,
-        frame.selectedIndex, frame.enabledIndices, frame.iconOnly, frame.darkGlass,
-    )
+    override fun drawNavigation(canvas: Canvas, frame: AdapterNavigationFrame) = drawNavigation(canvas, frame, 0f)
+    private fun drawNavigation(canvas: Canvas, frame: AdapterNavigationFrame, searchPress: Float) {
+        BilibiliInRenderer.draw(
+        canvas, frame.extraScale, frame.slotCount, frame.width, frame.height, frame.artworkSlotWidth,
+        frame.density, if (frame.glasmio) frame.glasmioIconPx / (23f * frame.density * 1.15f) else frame.iconScale,
+        frame.textSize, frame.scaledDensity,
+        frame.selectedIndex, frame.enabledIndices, frame.iconOnly, frame.darkGlass, frame.hideSelectedForOptics,
+        frame.managerEnglishLabels, frame.feedCollapseLayout,
+        )
+        if (!frame.hideSelectedForOptics) frame.barLayout?.takeIf { it.actionSize > 0f }?.let { layout ->
+            val saved = canvas.save()
+            val scale = 1f + .08f * searchPress
+            val cx = layout.actionLeft + layout.actionSize / 2f
+            val cy = layout.actionCenterY(frame.height.toFloat())
+            canvas.scale(scale, scale, cx, cy)
+            BilibiliInHomeLayoutHooks.drawSearchGlyph(canvas, cx,
+                cy, frame.density*1.15f * (1f - .22f * (frame.feedCollapseLayout?.collapseProgress ?: 0f)),
+                frame.darkGlass)
+            canvas.restoreToCount(saved)
+        }
+    }
     override fun dispatchNavigationTap(source: ViewGroup?, index: Int, slotCount: Int): Boolean =
         dispatchTabTap(source, index, slotCount)
     override fun suppressNativeBottomChrome(navigation: ViewGroup) = suppressNativeBottomBar(navigation)
@@ -64,9 +205,7 @@ internal object BilibiliInAdapter : TargetAdapter {
     /** No publish/shop tab: the universal veil is eligible on all four pages. */
     fun allowsUniversalVeil(): Boolean = true
 
-    override fun immersionWasReset(immersiveStub: Any?): Boolean = immersiveStub != null &&
-        runCatching { XposedHelpers.callMethod(immersiveStub, "isForceImmersive") as? Boolean }
-            .getOrNull() == false
+    override val monitorsImmersionReset = true
 
     private val edgeToEdgeWindows = WeakHashMap<View, Boolean>()
     private var insetsHookInstalled = false
@@ -117,16 +256,20 @@ internal object BilibiliInAdapter : TargetAdapter {
         return true
     }
 
+    private val navigationByRoot = WeakHashMap<View, WeakReference<ViewGroup>>()
+
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {
-        val navigation = AdapterNavigationSearch.findFirst(root) { view ->
-            (view.javaClass.name == WINDOW_AWARE_TAB_HOST ||
-                classHierarchyContains(view.javaClass, COMPOSE_VIEW)) &&
-                AdapterNavigationSearch.resourceEntryName(view) == "tab_host" &&
-                view.isAttachedToWindow && view.visibility == View.VISIBLE &&
-                view.width > 0 && view.height > 0
-        } ?: return null
+        val navigation = navigationByRoot[root]?.get()?.takeIf { view ->
+            navigationReady(view) && generateSequence<View>(view) { it.parent as? View }.any { it === root }
+        } ?: AdapterNavigationSearch.findFirst(root) { view ->
+            navigationReady(view) && AdapterNavigationSearch.resourceEntryName(view) == "tab_host" &&
+                (view.javaClass.name == WINDOW_AWARE_TAB_HOST || classHierarchyContains(view.javaClass, COMPOSE_VIEW))
+        }?.also { navigationByRoot[root] = WeakReference(it) } ?: return null
         return NavigationCandidate(navigation, spec.preferredSlots.first.coerceIn(2, 7), 1_000)
     }
+
+    private fun navigationReady(view: View): Boolean =
+        view.isAttachedToWindow && view.visibility == View.VISIBLE && view.width > 0 && view.height > 0
 
     private fun classHierarchyContains(initial: Class<*>, name: String): Boolean {
         var type: Class<*>? = initial

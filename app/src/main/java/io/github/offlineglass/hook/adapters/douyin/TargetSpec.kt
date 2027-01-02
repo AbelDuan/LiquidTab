@@ -9,10 +9,10 @@ internal val targetSpec: TargetSpec = TargetSpec("douyin", "com.ss.android.ugc.a
             activityHints = setOf(
                 "com.ss.android.ugc.aweme.splash.SplashActivity",
                 "com.ss.android.ugc.aweme.main.MainActivity",
+                "com.bytedance.ies.ugc.aweme.photos.detail.flow.page.FlowPageActivity",
             ),
-            // 40.3.0: cta > a9+ > ctu > root_view is the authoritative
-            // five-cell row. The centre cell is the native publish action.
-            idHints = setOf("root_view", "ctu", "cta"),
+            // DouyinAdapter validates the five native actions before claiming a navigation row.
+            idHints = setOf("root_view"),
             classHints = setOf("SplashActivity", "MainActivity", "LinearLayout"),
             textHints = setOf("首页", "朋友", "消息", "我"),
             preferredSlots = 5..5,

@@ -4,7 +4,7 @@ import android.graphics.Canvas
 import android.graphics.RenderNode
 import android.widget.ImageView
 import android.widget.TextView
-import de.robv.android.xposed.XposedHelpers
+import io.github.offlineglass.hook.compat.XposedHelpers
 import android.os.SystemClock
 import android.os.Looper
 import android.view.View
@@ -32,6 +32,14 @@ internal class XianyuNavigationState(private val host: GlassHostLayout) : AppNav
     @Volatile private var artworkSignature = 0L
     private var recordedSignature = Long.MIN_VALUE
     private var recordedFrame: AdapterNavigationFrame? = null
+    private var restoreScenePending = false
+
+    override fun onHostWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) restoreScenePending = true
+        else if (restoreScenePending) host.postInvalidateOnAnimation()
+    }
+
+    override fun onHostDetached() { restoreScenePending = true }
 
     override val allowsSoftwareBackdropCapture: Boolean get() = host.adapterSelectedIndex != 3
 
@@ -66,26 +74,33 @@ internal class XianyuNavigationState(private val host: GlassHostLayout) : AppNav
         if (event.actionMasked != android.view.MotionEvent.ACTION_CANCEL) host.invalidate()
     }
     override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
+        prepareTabs(source)
+    }
+
+    private fun prepareTabs(source: ViewGroup?): Boolean {
         // The message compositor renderer also invokes prepare on its worker.
         // Native layout/source discovery stays on the main thread.
-        if (Looper.myLooper() != Looper.getMainLooper()) return
+        if (Looper.myLooper() != Looper.getMainLooper()) return false
         val now = SystemClock.uptimeMillis()
-        if (source === this.source && now < refreshAt) return
+        if (source === this.source && now < refreshAt &&
+            tabs.none { it.artwork?.isAttachedToWindow == false }) return false
         this.source = source
         val shell = source?.let(::shell)
         shell?.let(pageChrome::prepare)
+        val postContainer = shell?.let { find(it, "post_container") }
         val row = shell?.let { find(it, "indicator_itmes") } as? ViewGroup
         tabs = (0 until 5).map { index ->
             val group = row?.let { if (index < it.childCount) it.getChildAt(index) else null }
-            if (index == 2) Tab(shell?.let { find(it, "post_container") ?: find(it, "post_click") }, null)
+            if (index == 2) Tab(postContainer ?: shell?.let { find(it, "post_click") }, null)
             else Tab(group?.let { find(it, "tab") }, group?.let { find(it, "tv_msg_unread") })
         }
         // This is the publish button's white outer shade, not its yellow
         // post_ball_bg artwork. It must not be projected into the glass.
-        shell?.let { find(it, "post_container") }?.let {
+        postContainer?.let {
             if (it.background != null) it.background = null
         }
         refreshAt = now + 250L
+        return shell != null
     }
 
     override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
@@ -108,12 +123,28 @@ internal class XianyuNavigationState(private val host: GlassHostLayout) : AppNav
     }
 
     private fun drawArtwork(canvas: Canvas, frame: AdapterNavigationFrame) {
+        val detached = frame.barLayout?.takeIf { it.actionIndex == 2 }
+        if (detached != null && !frame.hideSelectedForOptics) {
+            val artwork = tabs.getOrNull(2)?.artwork
+            val camera = artwork?.let { root ->
+                cameraContents
+                    .firstNotNullOfOrNull { id -> find(root, id)?.takeIf { it.visibility == View.VISIBLE } }
+            }
+            if (camera != null && camera.height > 0) {
+                val scale = 63.36f * frame.density / artwork.height.coerceAtLeast(1) *
+                    frame.iconScale * frame.extraScale * 1.3f
+                val cx = detached.actionLeft + detached.actionSize / 2f
+                drawView(canvas, camera, cx - camera.width * scale / 2f,
+                    frame.height / 2f - camera.height * scale / 2f, scale)
+            }
+        }
         for ((visual, index) in frame.enabledIndices.withIndex()) {
+            if (detached != null && index == 2) continue
             val tab = tabs.getOrNull(index) ?: continue
             val artwork = tab.artwork?.takeIf { it.width > 0 && it.height > 0 } ?: continue
-            val animation = find(artwork, "tab_icon_animation")
+            val animation = if (index == 2) null else find(artwork, "tab_icon_animation")
                 ?.takeIf { it.visibility == View.VISIBLE && it.width > 0 && it.height > 0 }
-            val icon = animation ?: find(artwork, "tab_icon")
+            val icon = if (index == 2) null else animation ?: find(artwork, "tab_icon")
                 ?.takeIf { it.visibility == View.VISIBLE }
             // lottie_animation_view.xml sets an independent white View background.
             // The animation may be inflated on the very first tap, after prepare;
@@ -133,7 +164,7 @@ internal class XianyuNavigationState(private val host: GlassHostLayout) : AppNav
             // Shift artwork only. Badge coordinates below retain the original y.
             if (index == 2) {
                 val background = find(artwork, "post_ball_bg")
-                val camera = arrayOf("post_ball_main_content", "post_ball_seafood_content", "post_ball_fun_content")
+                val camera = cameraContents
                     .firstNotNullOfOrNull { id -> find(artwork, id)?.takeIf { it.visibility == View.VISIBLE } }
                 if (background != null && camera != null) {
                     drawPart(canvas, artwork, background, x, y - 3f * frame.density, scale)
@@ -149,7 +180,7 @@ internal class XianyuNavigationState(private val host: GlassHostLayout) : AppNav
                     drawPart(canvas, artwork, it, x, y - 3f * frame.density, scale)
                 }
             } else drawView(canvas, content, x - content.width * scale * .06f,
-                y - 3f * frame.density - content.height * scale * .06f, scale * 1.12f)
+                y - content.height * scale * .06f, scale * 1.12f)
             tab.badge?.takeIf { it.visibility == View.VISIBLE && it.width > 0 }?.let { badge ->
                 content.getLocationInWindow(origin)
                 badge.getLocationInWindow(position)
@@ -181,8 +212,21 @@ internal class XianyuNavigationState(private val host: GlassHostLayout) : AppNav
     }
 
     override fun onHostFrame(host: View) {
-        prepare(this.host.adapterNavigationSource) { _, _ -> }
-        pageChrome.update()
+        if (restoreScenePending && host.hasWindowFocus() && host.isAttachedToWindow) {
+            restoreScenePending = false
+            refreshAt = 0L
+            sampledTexture = null
+            sampledTimestamp = Long.MIN_VALUE
+            messageFrameChanged = true
+            recordedSignature = Long.MIN_VALUE
+            recordedFrame = null
+            navigationNode.discardDisplayList()
+            this.host.restoreOpticalSceneForAdapter()
+            this.host.postDelayed({
+                android.util.Log.i("LiquidTab-Xianyu", "resume optics ${this.host.adapterOpticalStateForDiagnostics}")
+            }, 250L)
+        }
+        if (!prepareTabs(this.host.adapterNavigationSource)) pageChrome.update()
         for (tab in tabs) tab.artwork?.let { find(it, "tab_icon_animation") }?.let {
             if (it.background != null) it.background = null
         }
@@ -190,8 +234,9 @@ internal class XianyuNavigationState(private val host: GlassHostLayout) : AppNav
         if (this.host.adapterSelectedIndex == 3) {
             val texture = pageChrome.messageFrameTexture()?.surfaceTexture
             val timestamp = texture?.let { runCatching { it.timestamp }.getOrNull() }
-            messageFrameChanged = texture !== sampledTexture || timestamp == null || timestamp <= 0L ||
-                timestamp != sampledTimestamp || frameWidth != host.width || frameHeight != host.height
+            messageFrameChanged = texture !== sampledTexture ||
+                (timestamp != null && timestamp > 0L && timestamp != sampledTimestamp) ||
+                frameWidth != host.width || frameHeight != host.height
             sampledTexture = texture
             sampledTimestamp = timestamp ?: Long.MIN_VALUE
             frameWidth = host.width
@@ -230,10 +275,31 @@ internal class XianyuNavigationState(private val host: GlassHostLayout) : AppNav
     override fun dispose() { source = null; tabs = emptyList(); pageChrome.clear() }
 
     companion object {
-        private fun name(view: View): String? = runCatching {
-            if (view.id <= 0) return null
-            view.resources.getResourceEntryName(view.id)
-        }.getOrNull()
+        private val cameraContents = arrayOf(
+            "post_ball_main_content", "post_ball_seafood_content", "post_ball_fun_content"
+        )
+        // Keep UI and compositor lookups separate. Cache names only, never views:
+        // the animation layer can appear during the first tap.
+        private class ResourceNames {
+            var resources = java.lang.ref.WeakReference<android.content.res.Resources>(null)
+            val names = android.util.SparseArray<String>()
+        }
+        private val perThreadNames = ThreadLocal.withInitial { ResourceNames() }
+        internal fun name(view: View): String? {
+            val id = view.id
+            if (id <= 0) return null
+            val resources = view.resources
+            val cache = perThreadNames.get() ?: return null
+            if (cache.resources.get() !== resources) {
+                cache.resources = java.lang.ref.WeakReference(resources)
+                cache.names.clear()
+            }
+            cache.names[id]?.let { return it }
+            val name = runCatching { resources.getResourceEntryName(id) }.getOrDefault("")
+            if (cache.names.size() >= 256) cache.names.clear()
+            cache.names.put(id, name)
+            return name
+        }
 
         fun shell(source: ViewGroup): ViewGroup {
             var current: View? = source

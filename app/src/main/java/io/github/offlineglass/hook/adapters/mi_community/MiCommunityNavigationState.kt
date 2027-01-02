@@ -3,7 +3,7 @@ package io.github.offlineglass.hook.adapters.mi_community
 import android.content.Context
 import android.os.SystemClock
 import android.webkit.WebView
-import de.robv.android.xposed.XposedBridge
+import io.github.offlineglass.hook.compat.XposedBridge
 import kotlin.math.abs
 import android.graphics.BlendMode
 import android.graphics.BlendModeColorFilter
@@ -15,7 +15,7 @@ import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
-import de.robv.android.xposed.XposedHelpers
+import io.github.offlineglass.hook.compat.XposedHelpers
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import kotlin.math.roundToInt
@@ -26,6 +26,21 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
     private var lastMiCommunityFabProbe = 0L
     private var miCommunityFabFastUntil = 0L
     private var source: ViewGroup? = null
+    private val iconDestination = RectF()
+    private val iconLayer = RectF()
+    private val iconOriginal = Rect()
+    private val textMetrics = Paint.FontMetrics()
+    private var selectedTint: BlendModeColorFilter? = null
+    private var normalTint: BlendModeColorFilter? = null
+    private val fieldCache = HashMap<Class<*>, MutableMap<String, java.lang.reflect.Field?>>()
+    private val resourceNames = android.util.SparseArray<String>()
+    private val fabLocation = IntArray(2)
+    private val compactActions = ArrayList<View>()
+    private val webViews = ArrayList<WebView>()
+    private val touched = HashSet<View>()
+    private var actionRoot: ViewGroup? = null
+    private var actionRow: ViewGroup? = null
+    private var boundItems = emptyList<View>()
     private val miCommunityIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val miCommunityLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
@@ -36,10 +51,12 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
     }
     override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
         this.source = source
-        val bottomNav = bottomNav()
-        val item = navItems().getOrNull(index)
-        if (item?.performClick() == true) return true
-        return bottomNav?.let { nav ->
+        val bottomNav = bottomNav() ?: return false
+        if (slotCount != 5) return false
+        val item = navItems(bottomNav).getOrNull(index) ?: return false
+        if (!item.isAttachedToWindow || !item.isEnabled) return false
+        if (item.performClick()) return true
+        return bottomNav.let { nav ->
             runCatching {
                 XposedHelpers.callMethod(nav, "setCurrentItem", index)
                 readInstanceField(nav, "selectedListener")?.let { listener ->
@@ -47,7 +64,7 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
                 }
                 true
             }.getOrDefault(false)
-        } ?: false
+        }
     }
     override fun onTapSucceeded(requestRefresh: (Long) -> Unit) {
         requestRefresh(0L)
@@ -61,7 +78,7 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
         }
         return selected?.takeIf { it in 0 until slotCount }
     }
-    override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) = with(frame) {
+    override fun draw(canvas: Canvas, frame: AdapterNavigationFrame): Unit = with(frame) {
 
         if (slotCount != 5 || width <= 0 || height <= 0) return
 
@@ -91,7 +108,10 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
         // live icon can never consume the label's reserved gap.
 
-        val labelMetrics = miCommunityLabelPaint.fontMetrics
+        val labelMetrics = textMetrics
+        miCommunityLabelPaint.getFontMetrics(labelMetrics)
+        if (selectedTint?.color != selectedColor) selectedTint = BlendModeColorFilter(selectedColor, BlendMode.SRC_IN)
+        if (normalTint?.color != normalColor) normalTint = BlendModeColorFilter(normalColor, BlendMode.SRC_IN)
 
         val labelHeight = labelMetrics.bottom - labelMetrics.top
 
@@ -105,7 +125,7 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
         val groupTop = (height - groupHeight) / 2f - MI_COMMUNITY_CONTENT_LIFT_DP * density
 
-        val iconCenterY = groupTop + iconSize / 2f
+        val iconCenterY = if (iconOnly) height / 2f else groupTop + iconSize / 2f
 
         val labelBaseline = groupTop + iconSize + contentGap - labelMetrics.top
 
@@ -147,7 +167,8 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
                 val boxSize = MI_COMMUNITY_SOURCE_ICON_BOX_DP * density
 
-                val destination = RectF(
+                val destination = iconDestination
+                destination.set(
 
                     centerX - boxSize / 2f,
 
@@ -161,9 +182,10 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
                 val layerPaint = miCommunityIconPaint
 
-                layerPaint.colorFilter = BlendModeColorFilter(color, BlendMode.SRC_IN)
+                layerPaint.colorFilter = if (selected) selectedTint else normalTint
 
-                val layerBounds = RectF(
+                val layerBounds = iconLayer
+                layerBounds.set(
 
                     centerX + (destination.left - centerX) * MI_COMMUNITY_LIVE_ICON_SCALE,
 
@@ -197,9 +219,10 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
                 )
 
-                val oldBounds = Rect(drawable.bounds)
+                val oldBounds = iconOriginal
+                drawable.copyBounds(oldBounds)
 
-                drawable.bounds = Rect(
+                drawable.setBounds(
 
                     destination.left.roundToInt(),
 
@@ -211,9 +234,7 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
                 )
 
-                drawable.draw(canvas)
-
-                drawable.bounds = oldBounds
+                try { drawable.draw(canvas) } finally { drawable.bounds = oldBounds }
 
                 canvas.restoreToCount(scaledContent)
 
@@ -247,7 +268,7 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
             miCommunityLabelPaint.alpha = 255
 
-            canvas.drawText(
+            if (!iconOnly) canvas.drawText(
 
                 MiCommunityArtwork.labels[index],
 
@@ -283,13 +304,13 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
         if (bottomNav.alpha != 0f) bottomNav.alpha = 0f
 
-        source.background = null
+        if (source.background != null) source.background = null
 
-        bottomNav.background = null
+        if (bottomNav.background != null) bottomNav.background = null
 
-        bottomNav.clipChildren = false
+        if (bottomNav.clipChildren) bottomNav.clipChildren = false
 
-        bottomNav.clipToPadding = false
+        if (bottomNav.clipToPadding) bottomNav.clipToPadding = false
 
 
 
@@ -305,9 +326,9 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
         (bottomNav.parent as? ViewGroup)?.let { container ->
 
-            container.clipChildren = false
+            if (container.clipChildren) container.clipChildren = false
 
-            container.clipToPadding = false
+            if (container.clipToPadding) container.clipToPadding = false
 
             for (index in 0 until container.childCount) {
 
@@ -419,71 +440,52 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
 
 
 
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += bottomNav to 0
-
-        while (stack.isNotEmpty()) {
-
-            val (view, depth) = stack.removeLast()
-
+        fun clearDecor(view: View, depth: Int) {
             if (resourceEntryName(view) == "bg") {
-
-                view.visibility = View.INVISIBLE
-
-                view.background = null
-
+                if (view.visibility != View.INVISIBLE) view.visibility = View.INVISIBLE
+                if (view.background != null) view.background = null
             }
-
             if (view is ViewGroup && depth < 4) {
-
-                view.clipChildren = false
-
-                view.clipToPadding = false
-
-                for (index in view.childCount - 1 downTo 0) {
-
-                    stack += view.getChildAt(index) to (depth + 1)
-
-                }
-
+                if (view.clipChildren) view.clipChildren = false
+                if (view.clipToPadding) view.clipToPadding = false
+                for (index in 0 until view.childCount) clearDecor(view.getChildAt(index), depth + 1)
             }
-
         }
-
+        clearDecor(bottomNav, 0)
         var parent = bottomNav.parent as? ViewGroup
-
-        repeat(3) {
-
-            parent?.clipChildren = false
-
-            parent?.clipToPadding = false
-
-            parent = parent?.parent as? ViewGroup
-
+        for (level in 0 until 3) {
+            val group = parent ?: break
+            if (group.clipChildren) group.clipChildren = false
+            if (group.clipToPadding) group.clipToPadding = false
+            parent = group.parent as? ViewGroup
         }
-
     }
 
+    private fun resourceEntryName(view: View): String? {
+        val id = view.id
+        if (id <= 0) return null
+        resourceNames[id]?.let { return it }
+        val name = runCatching { view.resources.getResourceEntryName(id) }.getOrDefault("")
+        if (resourceNames.size() >= 256) resourceNames.clear()
+        resourceNames.put(id, name)
+        return name
+    }
 
-
-    /** Keep Xiaomi Home's tab controller, but remove its 60 dp visual shell. */
-
-
-    private fun resourceEntryName(view: View): String? = runCatching {
-        if (view.id == View.NO_ID) null else view.resources.getResourceEntryName(view.id)
-    }.getOrNull()
     private fun readInstanceField(instance: Any, name: String): Any? {
-        var type: Class<*>? = instance.javaClass
-        while (type != null) {
-            val field = runCatching { type.getDeclaredField(name) }.getOrNull()
-            if (field != null) {
-                field.isAccessible = true
-                return runCatching { field.get(instance) }.getOrNull()
+        val members = fieldCache.getOrPut(instance.javaClass) { HashMap() }
+        if (!members.containsKey(name)) {
+            var type: Class<*>? = instance.javaClass
+            while (type != null) {
+                val field = runCatching { type.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()
+                if (field != null) {
+                    members[name] = field
+                    break
+                }
+                type = type.superclass
             }
-            type = type.superclass
+            if (!members.containsKey(name)) members[name] = null
         }
-        return null
+        return runCatching { members[name]?.get(instance) }.getOrNull()
     }
     private fun bottomNav(): ViewGroup? {
         var ancestor: View? = source
@@ -505,174 +507,159 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
         }
         return null
     }
-    private fun navItems(): List<View> {
-        val bottomNav = bottomNav() ?: return emptyList()
-        val direct = (readInstanceField(bottomNav, "navItems") as? List<*>)
-            ?.filterIsInstance<View>().orEmpty()
-        if (direct.size >= 5) return direct.take(5)
-        return (0 until bottomNav.childCount).map(bottomNav::getChildAt)
-            .filter { it.javaClass.name == NAV_ITEM_CLASS }.take(5)
+    private fun navItems(owner: ViewGroup? = bottomNav()): List<View> {
+        val bottomNav = owner ?: return emptyList()
+        val direct = readInstanceField(bottomNav, "navItems") as? List<*>
+        if (direct != null && direct.size == 5) {
+            if (boundItems.size == 5 && boundItems.indices.all {
+                    direct[it] === boundItems[it] && belongsTo(boundItems[it], bottomNav)
+                }) return boundItems
+            val views = direct.filterIsInstance<View>()
+            if (views.size == 5 && views.distinct().size == 5 && views.all { belongsTo(it, bottomNav) })
+                return views.also { boundItems = it }
+        }
+        // Validate fallback rows in place. The host can replace a single
+        // item without changing the number of children.
+        var matched = 0
+        var reuse = boundItems.size == 5
+        for (index in 0 until bottomNav.childCount) {
+            val child = bottomNav.getChildAt(index)
+            if (child.javaClass.name != NAV_ITEM_CLASS) continue
+            if (matched >= 5) return emptyList()
+            if (reuse && child !== boundItems[matched]) reuse = false
+            matched++
+        }
+        if (matched != 5) return emptyList()
+        if (reuse) return boundItems
+        val children = ArrayList<View>(5)
+        for (index in 0 until bottomNav.childCount) {
+            val child = bottomNav.getChildAt(index)
+            if (child.javaClass.name == NAV_ITEM_CLASS) children += child
+        }
+        boundItems = children
+        return children
+    }
+
+    private fun belongsTo(item: View, row: ViewGroup): Boolean {
+        var parent = item.parent
+        for (depth in 0 until 8) {
+            if (parent === row) return true
+            parent = parent?.parent ?: return false
+        }
+        return false
     }
     private fun findMiCommunityIconView(item: View): ImageView? {
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += item to 0
-        while (stack.isNotEmpty()) {
-            val (view, depth) = stack.removeLast()
-            if (view is ImageView && resourceEntryName(view) == "nav_item_icon") return view
-            if (view is ViewGroup && depth < 4) {
-                for (index in view.childCount - 1 downTo 0) stack += view.getChildAt(index) to (depth + 1)
+        var remaining = 64
+        var result: ImageView? = null
+        fun find(view: View, depth: Int): Boolean {
+            if (--remaining < 0) return false
+            if (view is ImageView && resourceEntryName(view) == "nav_item_icon") {
+                if (result != null) return false
+                result = view
             }
+            if (view is ViewGroup && depth < 4) for (index in 0 until view.childCount) {
+                if (!find(view.getChildAt(index), depth + 1)) return false
+            }
+            return true
         }
-        return null
+        return if (find(item, 0)) result else null
     }
+
+    override fun onHostDetached() {
+        miCommunityFloatingActionBaseTranslations.forEach { (view, base) ->
+            if (view.translationY != base) view.translationY = base
+        }
+        miCommunityFloatingActionBaseTranslations.clear()
+        compactActions.clear()
+        webViews.clear()
+        touched.clear()
+        actionRoot = null
+        actionRow = null
+        source = null
+        boundItems = emptyList()
+        lastMiCommunityFabProbe = 0L
+        miCommunityFabFastUntil = 0L
+    }
+
+    override fun dispose() {
+        onHostDetached()
+        fieldCache.clear()
+        resourceNames.clear()
+    }
+
     override fun adjustFloatingActions(host: View, source: ViewGroup?) {
         this.source = source
-        val density = host.resources.displayMetrics.density
-
-        if (!host.isAttachedToWindow) return
-
-        val now = SystemClock.uptimeMillis()
-
-        val throttledProbeDue = now - lastMiCommunityFabProbe >= MI_COMMUNITY_FAB_PROBE_INTERVAL_MS
-
-        if (now < miCommunityFabFastUntil) {
-
-            // Fresh change: re-check every frame so the settle frame of a page
-
-            // slide / FAB entrance animation is never skipped by the throttle.
-
-        } else if (!throttledProbeDue) {
-
-            return
-
-        }
-
-        lastMiCommunityFabProbe = now
-
+        if (!host.isAttachedToWindow || host.width <= 0 || host.height <= 0) return
         val root = host.rootView as? ViewGroup ?: return
-
-        val hostLocation = IntArray(2).also(host::getLocationOnScreen)
-
-        val hostTop = hostLocation[1]
-
-        if (hostTop <= 0 || host.width <= 0 || host.height <= 0) return
-
+        val now = SystemClock.uptimeMillis()
+        val throttledProbeDue = root !== actionRoot || source !== actionRow ||
+            now - lastMiCommunityFabProbe >= MI_COMMUNITY_FAB_PROBE_INTERVAL_MS
+        if (!throttledProbeDue && now >= miCommunityFabFastUntil) return
+        host.getLocationOnScreen(fabLocation)
+        val hostTop = fabLocation[1]
+        if (hostTop <= 0) return
+        val density = host.resources.displayMetrics.density
         val bottomGap = ((host.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0)
-
             .coerceAtLeast((12f * density).roundToInt())
-
         val desiredBottom = hostTop - bottomGap
-
-        // 32-80dp covers a bare FAB as well as the FAB+badge wrapper some
-
-        // board pages use (pencil compose button with a draft count).
-
         val minimumSize = (32f * density).roundToInt()
-
         val maximumSize = (80f * density).roundToInt()
+        val rightEdge = root.width * .68f
 
-        val rightEdge = root.width * 0.68f
-
-        val touched = HashSet<View>()
-
-        val webViews = ArrayList<android.webkit.WebView>()
-
-        
-
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += root to 0
-
-        while (stack.isNotEmpty()) {
-
-            val (view, depth) = stack.removeLast()
-
-            if (view === host || view === source) continue
-
-            if (view.visibility != View.VISIBLE || view.alpha <= 0f) continue
-
-            if (view is android.webkit.WebView) {
-
-                webViews += view
-
-            }
-
-
-
-            val compact = view.width in minimumSize..maximumSize &&
-
-                view.height in minimumSize..maximumSize
-
-            if (compact && view.isClickable && view.isShown) {
-
-                val location = IntArray(2).also(view::getLocationOnScreen)
-
-                val base = miCommunityFloatingActionBaseTranslations.getOrPut(view) { view.translationY }
-
-                val appliedDelta = view.translationY - base
-
-                val originalBottom = location[1] + view.height - appliedDelta
-
-                val originalTop = originalBottom - view.height
-
-                val rightAligned = location[0] + view.width / 2f >= rightEdge
-
-                val intersectsSafetyZone = originalBottom > desiredBottom && originalTop < hostTop + host.height
-
-                if (rightAligned && intersectsSafetyZone) {
-
-                    val lift = originalBottom - desiredBottom
-
-                    val wantedTranslation = base - lift
-
-                    if (abs(view.translationY - wantedTranslation) > 0.5f) {
-
-                        view.translationY = wantedTranslation
-
-                        miCommunityFabFastUntil = now + 1500L
-
-                    }
-
-                    touched += view
-
-                    var ancestor = view.parent as? ViewGroup
-
-                    repeat(4) {
-
-                        ancestor?.clipChildren = false
-
-                        ancestor?.clipToPadding = false
-
-                        ancestor = ancestor?.parent as? ViewGroup
-
-                    }
-
+        // The settle window needs frame-accurate coordinates, not a new tree
+        // discovery on every frame. Keep the original H5 sampling interval.
+        if (throttledProbeDue) {
+            lastMiCommunityFabProbe = now
+            actionRoot = root
+            actionRow = source
+            compactActions.clear()
+            webViews.clear()
+            var remaining = 2048
+            fun collect(view: View, depth: Int) {
+                if (--remaining < 0 || view === host || view === source || view.visibility == View.GONE) return
+                if (view is WebView) webViews += view
+                if (view.isClickable && view.width in minimumSize..maximumSize &&
+                    view.height in minimumSize..maximumSize) compactActions += view
+                if (view is ViewGroup && depth < 40) for (i in 0 until view.childCount) {
+                    if (remaining <= 0) break
+                    collect(view.getChildAt(i), depth + 1)
                 }
-
             }
-
-            if (view is ViewGroup && depth < 40) {
-
-                for (index in view.childCount - 1 downTo 0) {
-
-                    stack += view.getChildAt(index) to (depth + 1)
-
-                }
-
-            }
-
+            collect(root, 0)
         }
-
-
-
-        miCommunityFloatingActionBaseTranslations.entries.toList().forEach { (view, base) ->
-
-            if (view !in touched && view.isAttachedToWindow && view.translationY != base) {
-
-                view.translationY = base
-
+        touched.clear()
+        for (view in compactActions) {
+            if (!view.isAttachedToWindow || !view.isShown || view.rootView !== root ||
+                !view.isClickable || view.width !in minimumSize..maximumSize ||
+                view.height !in minimumSize..maximumSize) continue
+            var node: View? = view
+            while (node != null && node !== root && node.alpha > 0f) node = node.parent as? View
+            if (node !== root || root.alpha <= 0f) continue
+            view.getLocationOnScreen(fabLocation)
+            if (fabLocation[0] + view.width / 2f < rightEdge) continue
+            val base = miCommunityFloatingActionBaseTranslations[view] ?: view.translationY
+            val originalBottom = fabLocation[1] + view.height - (view.translationY - base)
+            if (originalBottom <= desiredBottom || originalBottom - view.height >= hostTop + host.height) continue
+            val wantedTranslation = base - (originalBottom - desiredBottom)
+            if (abs(view.translationY - wantedTranslation) > .5f) {
+                miCommunityFloatingActionBaseTranslations[view] = base
+                view.translationY = wantedTranslation
+                miCommunityFabFastUntil = now + 1500L
             }
-
+            touched += view
+            var ancestor = view.parent as? ViewGroup
+            for (level in 0 until 4) {
+                val group = ancestor ?: break
+                if (group.clipChildren) group.clipChildren = false
+                if (group.clipToPadding) group.clipToPadding = false
+                ancestor = group.parent as? ViewGroup
+            }
+        }
+        miCommunityFloatingActionBaseTranslations.entries.removeAll { (view, base) ->
+            if (view in touched) false else {
+                if (view.translationY != base) view.translationY = base
+                true
+            }
         }
 
 
@@ -714,6 +701,7 @@ internal class MiCommunityNavigationState(private val context: Context) : AppNav
         if (!throttledProbeDue) return
 
         for (webView in webViews) {
+            if (!webView.isShown || webView.alpha <= 0f || webView.rootView !== root) continue
 
             val rect = Rect()
 

@@ -12,11 +12,32 @@ import android.content.Context
 
 /** Hide Taobao's separate full-width background/divider, retaining TabWidget as click adapter. */
 internal object TaobaoAdapter : TargetAdapter {
+    private data class ChromeIds(val background: Int,val divider: Int)
+    private val chromeIds=java.util.WeakHashMap<android.content.res.Resources,ChromeIds>()
+    override val flowingLiquidEnabled = false
+    override fun installHooks(
+        lpparam: io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage.LoadPackageParam,
+        spec: io.github.offlineglass.targets.TargetSpec
+    ) {
+        TaobaoCartInitialResource.install(lpparam.classLoader)
+        TaobaoFlashResource.install(lpparam.classLoader)
+        TaobaoNativePageTransactions.install(lpparam.classLoader)
+        TaobaoSplashHooks.install(lpparam.classLoader)
+    }
+
     override val key = "taobao"
+    override val glasmioTabLabels get() = targetSpec.entryLabels
+    override fun isNavigationEntryDisabled(index: Int, slots: Int): Boolean = slots == 5 && index == 1
     override val trackSourceDrawableIdentity = true
-    override val allowRenderNodeRefresh = true
+    override val trackSourceImageBackgroundIdentity = true
+    override val allowRenderNodeRefresh = false
+    override val ownsNavigationDrawing = true
+    override val drawsNavigationInOptics = true
+    override val usesNavigationOpticalMix = true
+    override val persistentNavigationOpticalMix = true
     override val observeWindowTouches = true
     override val ownsNavigationTap = true
+    override val commitSelectionAfterTap = true
     override val stagedNavigationSnapshot = true
     override val usesContentDarkMode = true
     // Homepage channels may be native, UC WebView or independently composed.
@@ -25,23 +46,30 @@ internal object TaobaoAdapter : TargetAdapter {
     override val usesOpticalSurfacePipeline = true
     override val allowsSystemBackgroundBlur = false
     override val keepsOpticalSurfaceDuringBarAnimation = true
+    // Native routing runs during the spring: its backdrop must advance with it.
+    override val keepsBackdropDuringTapTransition = true
     override val retainsOpticalSurfaceWhenBarHidden = true
     override val countsOpticalCompositorCopies = true
     // Share the same full-quality blur input between the panel and its lens.
     override val reuseOpticalBlur = true
-    // Animation submits through the app-owned worker, rather than also drawing
-    // from PixelCopy while the UI thread is submitting the same Surface.
+    override val reuseSurfaceBlurDuringBarAnimation = true
+    // Keep the indicator's own bloom, but do not refract the panel's thin
+    // outline a second time through the moving indicator lens.
+    override val samplesPanelHighlightInIndicator = false
+    // Animation submits through the app-owned worker.
     override val deferOpticalRenderDuringBarAnimation = true
-    override fun isOpticalSurfaceTab(selectedIndex: Int): Boolean = selectedIndex == 0 || selectedIndex == 3
+    // Keep one output across tabs: cart entry must not rebuild the compositor.
+    override fun isOpticalSurfaceTab(selectedIndex: Int): Boolean = selectedIndex in 0..4 && selectedIndex != 3
     override fun onWindowTouch(host: View, event: android.view.MotionEvent) {
         (host as? GlassHostLayout)?.appNavigationState
             ?.let { it as? TaobaoNavigationState }
             ?.onWindowTouch(host, event)
     }
-    override fun scrollStopHideTab(selectedIndex: Int): Boolean = selectedIndex == 2
+    override fun scrollStopHideTab(selectedIndex: Int): Boolean = false
     override fun scrollStopHideDelayMs(selectedIndex: Int): Long = if (selectedIndex == 0) 3_000L else 1_000L
     override fun resetScrollStopHideOnOtherTabs(): Boolean = true
-    override fun createNavigationState(context: Context): AppNavigationState = TaobaoNavigationState(context)
+    override fun createNavigationState(context: Context, host: GlassHostLayout): AppNavigationState =
+        TaobaoNavigationState(context, host)
     override fun createNativeChromeController(): AppNativeChromeController = object : AppNativeChromeController {
         override fun update(host: View, source: ViewGroup?) {
             ((host as? GlassHostLayout)?.appNavigationState as? TaobaoNavigationState)
@@ -62,41 +90,48 @@ internal object TaobaoAdapter : TargetAdapter {
         suppressChrome(navigation, extendContent = false)
     }
 
+    private fun suppressDecor(view: View, ids: ChromeIds, depth: Int, budget: Int): Int {
+        if ((ids.background != 0 && view.id == ids.background) ||
+            (ids.divider != 0 && view.id == ids.divider)) {
+            clearBackground(view)
+            if (view.alpha != 0f) view.alpha = 0f
+        }
+        var left = budget - 1
+        if (view is ViewGroup && depth < 4) for (index in 0 until view.childCount) {
+            if (left <= 0) break
+            left = suppressDecor(view.getChildAt(index), ids, depth + 1, left)
+        }
+        return left
+    }
+
     private fun suppressChrome(navigation: ViewGroup, extendContent: Boolean) {
-        clearBackground(navigation)
+        // The shared redraw pass ends the same traversal with a null row
+        // background. Never install a transparent drawable just to remove it.
+        clearBackground(navigation, remove = true)
         val rowParent = navigation.parent as? ViewGroup ?: return
         clearBackground(rowParent)
         if (rowParent.clipChildren) rowParent.clipChildren = false
         if (rowParent.clipToPadding) rowParent.clipToPadding = false
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += rowParent to 0
-        while (stack.isNotEmpty()) {
-            val (view, depth) = stack.removeLast()
-            val id = resourceEntryName(view)
-            if (id == "uik_navigation_tab_background" || id == "uik_navigation_tab_divide") {
-                clearBackground(view)
-                if (view.alpha != 0f) view.alpha = 0f
-            }
-            if (view is ViewGroup && depth < 4) {
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
-            }
+        val ids=chromeIds.getOrPut(navigation.resources){
+            ChromeIds(navigation.resources.getIdentifier("uik_navigation_tab_background","id",navigation.context.packageName),
+                navigation.resources.getIdentifier("uik_navigation_tab_divide","id",navigation.context.packageName))
         }
+        suppressDecor(rowParent, ids, 0, 96)
         val tabHost = rowParent.parent as? ViewGroup
-        if (tabHost?.background != null) tabHost.background = null
-        if (tabHost?.backgroundTintList != null) tabHost.backgroundTintList = null
+        if (tabHost != null) clearBackground(tabHost, remove = true)
         if (tabHost?.foreground != null) tabHost.foreground = null
         if (tabHost != null && tabHost.alpha != 0f) tabHost.alpha = 0f
         if (extendContent) extendContentThroughNativeInset(navigation)
     }
 
-    /** Replacing an already transparent drawable on every preDraw dirties the
-     * entire page again and defeats the compositor's idle-frame backoff. Still
-     * inspect every frame so a native tab background change is cleared before
-     * it can become visible. Android's changed setters perform invalidation. */
-    private fun clearBackground(view: View) {
+    /** Inspect live backgrounds and tints on every pass, including after rebinding. */
+    private fun clearBackground(view: View, remove: Boolean = false) {
         val background = view.background
-        if (background !is ColorDrawable || Color.alpha(background.color) != 0 || background.alpha != 0) {
-            view.background = ColorDrawable(Color.TRANSPARENT)
+        if (background != null) {
+            if (remove) view.background = null
+            else if (background !is ColorDrawable || Color.alpha(background.color) != 0 || background.alpha != 0) {
+                view.background = ColorDrawable(Color.TRANSPARENT)
+            }
         }
         if (view.backgroundTintList != null) view.backgroundTintList = null
     }
@@ -129,9 +164,5 @@ internal object TaobaoAdapter : TargetAdapter {
             current = parent
         }
     }
-
-    private fun resourceEntryName(view: View): String? = runCatching {
-        if (view.id == View.NO_ID) null else view.resources.getResourceEntryName(view.id)
-    }.getOrNull()
 
 }
