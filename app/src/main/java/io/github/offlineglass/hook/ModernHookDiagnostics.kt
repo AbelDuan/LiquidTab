@@ -9,10 +9,10 @@ internal object ModernHookDiagnostics {
     fun report(context: Context) {
         runCatching {
             val framework = XposedBridge.framework()
-            val settings = framework.getRemotePreferences("offline_glass")
+            // A provider-backed process should not load a second remote settings
+            // mirror or copy every key solely to prove the framework is active.
             val report = "pid=${android.os.Process.myPid()} api=${framework.apiVersion} " +
-                "framework=${framework.frameworkName} version=${framework.frameworkVersion} " +
-                "revision=${settings.getLong("revision", -1L)} keys=${settings.all.size}\n"
+                "framework=${framework.frameworkName} version=${framework.frameworkVersion}\n"
             File(context.getExternalFilesDir(null), "modern_framework_status.txt").writeText(report)
         }.onFailure { android.util.Log.w("LiquidTabModern", "Diagnostic unavailable", it) }
     }

@@ -39,8 +39,8 @@ internal object DouyinLiveWindowInsets {
                             if (content.height <= 0 || content.height == lastHeight || reports >= 3) return
                             lastHeight = content.height; reports++
                             val rect = Rect(); content.getGlobalVisibleRect(rect)
-                            runCatching { java.io.File(current.getExternalFilesDir(null), "dy_live_insets_status.txt")
-                                .writeText("time=${System.currentTimeMillis()} activity=${current.javaClass.name} content=$rect decor=${decor.width}x${decor.height}\n") }
+                            writePageReport(current, "dy_live_insets_status.txt",
+                                "time=${System.currentTimeMillis()} activity=${current.javaClass.name} content=$rect decor=${decor.width}x${decor.height}\n")
                         }
                     })
                 }

@@ -5,6 +5,7 @@ import android.graphics.Paint
 import android.graphics.drawable.Drawable
 import android.view.View
 import android.view.ViewGroup
+import io.github.libxposed.api.XposedInterface
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 
@@ -13,6 +14,12 @@ internal object WeChatHeaderDivider {
     private class Draw(val view: View, val canvas: Canvas, val previous: Draw?, var chrome: Boolean = false)
     private val active = ThreadLocal<Draw?>()
     private val canvasOwners = HashSet<Class<*>>()
+    private val lineMethods = object : ClassValue<java.lang.reflect.Method>() {
+        override fun computeValue(type: Class<*>): java.lang.reflect.Method {
+            val float = java.lang.Float.TYPE
+            return type.getMethod("drawLine", float, float, float, float, Paint::class.java)
+        }
+    }
     fun install(loader: ClassLoader) {
         val list = WeChatUiHooks.findClass("com.tencent.mm.ui.conversation.ConversationListView", loader)
         WeChatUiHooks.hookAllMethods(list, "dispatchDraw", object : XC_MethodHook() {
@@ -20,18 +27,17 @@ internal object WeChatHeaderDivider {
                 val view = param.thisObject as? View ?: return
                 if (!WeChatChatToolbarGradient.nativeMainHeaderVisible(view.rootView)) return
                 val canvas = param.args[0] as? Canvas ?: return
-                val owner = canvas.javaClass.getMethod("drawLine", Float::class.javaPrimitiveType,
-                    Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, Float::class.javaPrimitiveType,
-                    Paint::class.java).declaringClass
-                if (canvasOwners.add(owner)) {
-                    XposedBridge.hookMethod(owner.getMethod("drawLine", Float::class.javaPrimitiveType,
-                        Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, Float::class.javaPrimitiveType,
-                        Paint::class.java), object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val draw = active.get() ?: return
-                            if (draw.chrome && param.thisObject === draw.canvas) param.result = null
+                val line = lineMethods.get(canvas.javaClass)
+                if (canvasOwners.add(line.declaringClass)) {
+                    // The platform canvas owner outlives a particular chat
+                    // loader. Only the current thread's scoped draw may veto.
+                    XposedBridge.framework().hook(line)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
+                        .intercept { chain ->
+                            val draw = active.get()
+                            if (draw != null && draw.chrome && chain.thisObject === draw.canvas) null
+                            else chain.proceed()
                         }
-                    })
                 }
                 active.set(Draw(view, canvas, active.get()))
             }
@@ -40,13 +46,11 @@ internal object WeChatHeaderDivider {
                 if (draw.view === param.thisObject) active.set(draw.previous)
             }
         })
-        WeChatUiHooks.hookAllMethods(ViewGroup::class.java, "dispatchDraw", object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val draw = active.get() ?: return
-                // Native ConversationListView adds its header line AFTER super.
-                if (draw.view === param.thisObject) draw.chrome = true
-            }
-        })
+        WeChatViewHooks.afterDispatch(list) { view ->
+            val draw = active.get()
+            // Native ConversationListView adds its header line AFTER super.
+            if (draw?.view === view) draw.chrome = true
+        }
         XposedBridge.framework().deoptimize(list.getDeclaredMethod("dispatchDraw", Canvas::class.java))
 
         val overlay = WeChatUiHooks.findClass("androidx.appcompat.widget.ActionBarOverlayLayout", loader)

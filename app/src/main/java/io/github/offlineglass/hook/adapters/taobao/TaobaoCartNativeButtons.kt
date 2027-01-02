@@ -54,7 +54,7 @@ internal class TaobaoCartNativeButtons(context: Context, host: GlassHostLayout,
     private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val sharedBlurNode = RenderNode("TaobaoCartSharedBlur")
     private val nodes = Array(2) { RenderNode("TaobaoCleanCartButton$it") }
-    private val lenses = Array(2) { io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER, flowing = false) }
+    private val lenses by lazy(LazyThreadSafetyMode.NONE) { Array(2) { io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER, flowing = false) } }
     private data class EffectKey(val width:Int,val height:Int,val blur:Float,val density:Float,val refraction:Float)
     private data class RecordingKey(val left:Float,val top:Float,val right:Float,val bottom:Float,
         val sourceLeft:Int,val sourceTop:Int,val sourceWidth:Int,val sourceHeight:Int,
@@ -107,7 +107,7 @@ internal class TaobaoCartNativeButtons(context: Context, host: GlassHostLayout,
 
     private fun drawScene(canvas: Canvas, i: Int, glass: GlassHostLayout, density: Float) {
         val rect = rects[i]
-        val lens = lenses[i]
+        val lens = if (glass.config.liquidGlassEnabled) lenses[i] else null
         if (!glass.config.liquidGlassEnabled || lens == null) {
             canvas.drawRenderNode(sharedBlurNode)
             return
@@ -144,7 +144,7 @@ internal class TaobaoCartNativeButtons(context: Context, host: GlassHostLayout,
         canvas.restoreToCount(save)
     }
     private data class GeometryKey(val left:Float,val right:Float,val bottom:Float,val height:Float,
-        val blur:Float,val dark:Boolean)
+        val blur:Float,val dark:Boolean,val displayWidth:Int)
     private var geometry:GeometryKey? = null
     @Volatile private var cleanBackdrop = false
     private var downKind: String? = null
@@ -155,9 +155,12 @@ internal class TaobaoCartNativeButtons(context: Context, host: GlassHostLayout,
     init { setWillNotDraw(false); isClickable = true }
 
     fun update(value: State) {
-        if (state != value) { state = value; invalidate() }
+        if (state != value) {
+            state = value
+            contentDescription = "${value.allText}，${value.title}${value.amount}，${value.checkout}"
+            invalidate()
+        }
         updateGeometry()
-        contentDescription = "${value.allText}，${value.title}${value.amount}，${value.checkout}"
     }
 
     fun updateGeometry() {
@@ -167,19 +170,24 @@ internal class TaobaoCartNativeButtons(context: Context, host: GlassHostLayout,
         (parent as? View)?.getLocationInWindow(parentLocation) ?: return
         // Limit invalidation to this padded button row, rather than damaging the entire
         // cart window every time its sampled backdrop changes.
-        val wantedY = hostLocation[1] - parentLocation[1] - globalGlassBottomGapPx(glass) / 2f - h - 20f * resources.displayMetrics.density
+        val halfGap = globalGlassBottomGapPx(glass) / 2f
+        val wantedY = hostLocation[1] - parentLocation[1] - halfGap - h - 20f * resources.displayMetrics.density
         if (translationY != wantedY) translationY = wantedY
         getLocationInWindow(location)
-        val bottom = hostLocation[1] - location[1] - globalGlassBottomGapPx(glass) / 2f
+        val bottom = hostLocation[1] - location[1] - halfGap
         val left = (hostLocation[0] - location[0] + glass.bottomBarReferenceLeftOffset).toFloat()
         val right = left + glass.bottomBarReferenceWidth
         val button = resources.displayMetrics.widthPixels * .28f
         val gap = resources.displayMetrics.widthPixels * .0213333f
         val blur = (glass.appNavigationState as? TaobaoNavigationState)?.cartButtonBlurRadius(glass)
             ?: glass.config.blurRadius
-        val key = GeometryKey(left,right,bottom,h,blur,glass.adapterContentOrSystemDark())
-        if (geometry == key) return
-        geometry = key
+        val dark = glass.adapterContentOrSystemDark()
+        val displayWidth = resources.displayMetrics.widthPixels
+        geometry?.let {
+            if (it.left == left && it.right == right && it.bottom == bottom && it.height == h &&
+                it.blur == blur && it.dark == dark && it.displayWidth == displayWidth) return
+        }
+        geometry = GeometryKey(left,right,bottom,h,blur,dark,displayWidth)
         rects[0].set(left, bottom - h, right - button - gap, bottom)
         rects[1].set(right - button, bottom - h, right, bottom)
         for (i in paths.indices) {
@@ -211,7 +219,7 @@ internal class TaobaoCartNativeButtons(context: Context, host: GlassHostLayout,
         }
         val sceneReady = prepareScene(glass, density)
         if (!controls.draw(this, canvas, glass.config, dark, sharedBlurNode.takeIf { sceneReady },
-                0f, 0f, width, height, rects, 0xffff6600.toInt(), sceneRevision)) for (i in rects.indices) {
+                0f, 0f, width, height, rects, 0xffff6600.toInt(), sceneRevision) && glass.config.activeGlasmioFace == null) for (i in rects.indices) {
             val rect = rects[i]
             val path = paths[i]
             var outer = canvas.save()
@@ -280,9 +288,9 @@ internal class TaobaoCartNativeButtons(context: Context, host: GlassHostLayout,
         if (magnitude > BloomTiltTracker.GRAVITY_DIR_THRESHOLD_SQ) {
             val inverse = 1f / kotlin.math.sqrt(magnitude); gx *= inverse; gy *= inverse
         } else { gx = 0f; gy = -1f }
-        val c = .70710677f
-        val dx = c * gx + c * gy
-        val dy = -c * gx + c * gy
+
+        val dx = gx
+        val dy = gy
         val length = kotlin.math.sqrt(dx * dx + dy * dy + .0025f)
         uniforms.floats("halfView", rect.width() / 2f, rect.height() / 2f)
         uniforms.floats("highlightAlpha", (.58f * glass.config.darkBarHighlightStrength).coerceIn(0f, 1f))

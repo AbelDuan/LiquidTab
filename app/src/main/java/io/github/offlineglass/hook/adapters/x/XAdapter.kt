@@ -27,6 +27,11 @@ internal object XAdapter : TargetAdapter {
     override val key = "x"
     override val supportsNativeEnglishLocale = true
     override val ownsNavigationFinding = true
+    // The shared binding check treats invisible sources as detached. A detail
+    // page intentionally hides its shim; wait for navigation to resume there.
+    override val recheckNavigationBindingOnLayout: Boolean
+        get() = chromeVisible
+    override val retainNavigationLayoutListener = true
     /** Shim 是模块自有的空容器：无内容可捕获，图标由 XRenderer 自绘。 */
     override val skipNavigationSnapshot = true
     override val ownsNavigationDrawing = true
@@ -343,7 +348,7 @@ internal object XAdapter : TargetAdapter {
      * 尚无尺寸，返回 null 由下一轮扫描（resume + layout 节奏）接管。
      */
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {
-        if (!XBottomBarHooks.replacesCurrentPage) return null
+        if (!XBottomBarHooks.ownsWindow(root)) return null
         val compose = AdapterNavigationSearch.findFirst(root) { view ->
             classHierarchyContains(view.javaClass, COMPOSE_VIEW) &&
                 view.isAttachedToWindow && view.visibility == View.VISIBLE &&
@@ -361,6 +366,10 @@ internal object XAdapter : TargetAdapter {
         ensureShimMetrics(shim)
         composeViewRef = WeakReference(compose)
         shimRef = WeakReference(shim)
+        if (chromeVisible && shim.visibility != View.VISIBLE) {
+            shim.translationY = 0f
+            shim.visibility = View.VISIBLE
+        }
         // 发布键与底栏强绑定：同 content 层，shim 在则发布键必在。
         // 每轮扫描自愈（被移除/异常创建失败都重建）、锚定与显隐。
         val content = compose.parent as? ViewGroup ?: return null
@@ -405,8 +414,11 @@ internal object XAdapter : TargetAdapter {
         runCatching {
             val fab = XFloatingFab(compose.context, compose).apply {
                 onClickAction = {
-                    if (XBottomBarHooks.selectedIndex == 4) XBottomBarHooks.chatClick?.invoke()
-                    else XBottomBarHooks.fabClick?.invoke()
+                    if (this === fabRef?.get() && isAttachedToWindow &&
+                        XBottomBarHooks.ownsWindow(rootView) && floatingActionVisible) {
+                        if (XBottomBarHooks.selectedIndex == 4) XBottomBarHooks.chatClick?.invoke()
+                        else XBottomBarHooks.fabClick?.invoke()
+                    }
                 }
             }
             content.addView(fab, fab.desiredLayoutParams())
@@ -493,7 +505,8 @@ internal object XAdapter : TargetAdapter {
      * 时返回 false（宿主不提交选择，滑块不动）也绝不打 Compose。
      */
     override fun dispatchNavigationTap(source: ViewGroup?, index: Int, slotCount: Int): Boolean {
-        if (slotCount <= 0 || index !in 0 until slotCount) return false
+        if (source == null || source !== shimRef?.get() || !source.isAttachedToWindow ||
+            !XBottomBarHooks.ownsWindow(source.rootView) || !chromeVisible || index !in 0 until slotCount) return false
         val types = XBottomBarHooks.tabTypes
         if (types == null || index >= types.size) {
             android.util.Log.i("OfflineGlassX",

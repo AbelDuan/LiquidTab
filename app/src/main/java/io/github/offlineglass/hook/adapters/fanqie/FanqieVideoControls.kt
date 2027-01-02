@@ -24,6 +24,10 @@ internal class FanqieVideoControls {
             restore()
             return
         }
+        if (shifts.isEmpty() && (pages.width <= 0 || pages.height <= 0 || pages.childCount == 0)) {
+            dirty = true
+            return
+        }
         // The layout edge stays fixed while the glass scales or translates.
         val top = host.top - parent.scrollY
         val gap = (parent.height - top - host.height).coerceAtLeast(0)

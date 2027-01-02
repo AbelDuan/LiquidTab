@@ -8,12 +8,46 @@ import android.view.View
 import android.view.ViewGroup
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
+import java.lang.ref.WeakReference
+import java.util.IdentityHashMap
 import java.util.WeakHashMap
 
 // A SurfaceView's HWUI position listener also runs in a clipped, transformed
 // replay. Leave that node exclusively in the window's native traversal.
 internal object SurfaceSafeScene {
     private val roots = WeakHashMap<View, Unit>()
+    // Several controls can sample the same window. Share only its exclusion
+    // paths, never pixels. A temporary reparent need not fire attach callbacks.
+    // Keep the exact revision used to build these paths, including surfaces
+    // discovered on the first visit. Never sample a newer one after recording.
+    private class Branches(val root: View, val revision: Long) : AbstractSet<View>() {
+        private val parents = IdentityHashMap<View, View?>()
+        override val size get() = parents.size
+        override fun contains(element: View) = parents.containsKey(element)
+        override fun iterator(): Iterator<View> = parents.keys.iterator()
+        var count = 0
+        fun add(surface: View) {
+            count++
+            var child: View? = surface
+            while (child != null && !parents.containsKey(child)) {
+                val parent = child.parent as? View
+                parents[child] = parent
+                child = parent
+            }
+        }
+        fun valid(): Boolean {
+            var attached = 0
+            for (surface in surfaces.keys) {
+                if (!surface.isAttachedToWindow || surface.rootView !== root) continue
+                if (!parents.containsKey(surface)) return false
+                attached++
+            }
+            if (attached != count) return false
+            for (child in parents.keys) if ((child.parent as? View) !== parents[child]) return false
+            return true
+        }
+    }
+    private var recent: WeakReference<Branches>? = null
     private val changes = java.util.concurrent.atomic.AtomicLong()
     private val listener = object : View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(v: View) { changes.incrementAndGet() }
@@ -27,6 +61,8 @@ internal object SurfaceSafeScene {
     }
 
     fun revision(): Long = changes.get()
+    fun recordedRevision(paths: Set<View>, previous: Long): Long =
+        (paths as? Branches)?.revision ?: previous
     private val surfaces = WeakHashMap<View, Unit>()
     private val node by lazy {
         runCatching { View::class.java.getDeclaredField("mRenderNode").apply { isAccessible = true } }.getOrNull()
@@ -72,14 +108,17 @@ internal object SurfaceSafeScene {
             seed(root, 0)
         }
         if (!observing) return@synchronized setOf(root)
-        var branch: MutableSet<View>? = null
+        val generation = revision()
+        recent?.get()?.let {
+            if (it.root === root && it.revision == generation && it.valid()) return@synchronized it
+        }
+        var branch: Branches? = null
         for (surface in surfaces.keys) {
             if (!surface.isAttachedToWindow || surface.rootView !== root) continue
-            val path = branch ?: HashSet<View>().also { branch = it }
-            var v: View? = surface
-            while (v != null && path.add(v)) v = v.parent as? View
+            val path = branch ?: Branches(root, generation).also { branch = it }
+            path.add(surface)
         }
-        branch
+        branch?.also { recent = WeakReference(it) }
     }
 
     fun draw(c: Canvas, view: View, original: RenderNode, path: Set<View>?) {

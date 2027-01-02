@@ -17,6 +17,9 @@ import io.github.neoruaa.glasmio.ui.GlasmioReorderableGroup
 import io.github.offlineglass.config.*
 import io.github.offlineglass.targets.TargetSpec
 
+// The Reddit adapter publishes this title only for the native Post role.
+internal fun redditCreateIndex(labels: List<String>) = labels.indices.singleOrNull { labels[it] == "创建" }
+
 private fun TargetSpec.switchIds(labels: List<String>) =
     labels.indices.filter { labels[it].isNotBlank() && it !in automaticEntryIndices }
 
@@ -25,6 +28,8 @@ internal fun EntrySwitchList(target: TargetSpec, labels: List<String>, config: G
     val ids = target.switchIds(labels)
     val order = remember(ids, config.entryOrder) { orderedEntries(ids, config.entryOrder) }
     val count = ids.count { config.hiddenMask and (1 shl it) == 0 }
+    val create = if (target.key == "reddit") redditCreateIndex(labels) else null
+    val pageCount = ids.count { it != create && config.hiddenMask and (1 shl it) == 0 }
     val latest by rememberUpdatedState(config)
     val list: @Composable () -> Unit = {
         GlasmioReorderableGroup(
@@ -39,10 +44,12 @@ internal fun EntrySwitchList(target: TargetSpec, labels: List<String>, config: G
             key(index) {
                 val bit = 1 shl index
                 val checked = config.hiddenMask and bit == 0
-                val enabled = !checked || count > 1
+                val enabled = !checked || (count > 1 && (index == create || pageCount > 1))
                 val change: (Boolean) -> Unit = { show ->
                     val mask = if (show) latest.hiddenMask and bit.inv() else latest.hiddenMask or bit
-                    actions.setAppConfig(target.packageName, latest.withEntryVisibilityMask(target.key, mask))
+                    val next = latest.withEntryVisibilityMask(target.key, mask)
+                    actions.setAppConfig(target.packageName,
+                        if (index == create && !show) next.copy(detachedPublish = false) else next)
                 }
                 Text(managerText(labels[index]), style = IosTypography.body, color = LocalGlassColors.current.content,
                     modifier = Modifier.weight(1f).fillMaxHeight().clickable(enabled = enabled) { change(!checked) }

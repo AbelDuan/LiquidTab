@@ -48,7 +48,9 @@ internal object SpotifySearchTopBar {
         private var composeField=false
         private var scanAt=0L
         private var structureDirty=true
+        private val topViews = SpotifyTopViews(content)
         private val startupLayout=ViewTreeObserver.OnGlobalLayoutListener {
+            topViews.clear()
             structureDirty=true
         }
         private var root: ViewGroup?=null
@@ -91,6 +93,7 @@ internal object SpotifySearchTopBar {
                 if(!stopped) { scanAt=0L;structureDirty=true;observe();content.postInvalidateOnAnimation() }
             }
             override fun onViewDetachedFromWindow(v: View) {
+                topViews.clear()
                 observer?.takeIf { it.isAlive }?.let { it.removeOnPreDrawListener(this@Session);it.removeOnGlobalLayoutListener(startupLayout) };observer=null
                 if(activity.isFinishing || activity.isDestroyed)stop()
             }
@@ -99,7 +102,7 @@ internal object SpotifySearchTopBar {
         private fun find(root: View,name: String): View? {
             val id=nativeIds.getOrPut(name) { activity.resources.getIdentifier(name,"id",activity.packageName) }
             if(id==0)return null
-            return root.findViewById<View>(id)?.takeUnless { it is AdapterOwnedOverlay || it is GlassHostLayout }
+            return topViews.find(root,id,name=="sidedrawer_compose_view")?.takeUnless { it is AdapterOwnedOverlay || it is GlassHostLayout }
         }
 
         fun start() {
@@ -458,6 +461,7 @@ internal object SpotifySearchTopBar {
             semanticAttempts=0;semanticRetryAt=0L
         }
         fun stop() {
+            topViews.clear()
             if(stopped)return
             stopped=true;content.removeOnAttachStateChangeListener(attachListener)
             observer?.takeIf { it.isAlive }?.let { it.removeOnPreDrawListener(this);it.removeOnGlobalLayoutListener(startupLayout) };observer=null

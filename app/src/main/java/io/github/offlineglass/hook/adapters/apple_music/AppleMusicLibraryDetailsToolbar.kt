@@ -84,6 +84,19 @@ internal class AppleMusicLibraryDetailsToolbar(
     private var downY = 0f
     private var pressed: Panel? = null
     private var binding: Binding? = null
+    val liveScene get() = binding?.takeIf { present && !playerCovered && it.scene.parent === it.page }?.scene
+    private var playerCovered = false
+
+    fun setPlayerCovered(covered: Boolean) {
+        playerCovered = covered
+        if (covered) {
+            pressed?.releasePress(0L)
+            pressed = null
+            panels.values.forEach { it.fade(0f) }
+        } else {
+            panels.values.forEach { it.glass.restoreOpticalSceneForAdapter() }
+        }
+    }
     private var nextProbeAt = 0L
     private var probePage: ViewGroup? = null
     private var firstProbes = 0
@@ -121,7 +134,13 @@ internal class AppleMusicLibraryDetailsToolbar(
 
     fun update(scope: ViewGroup, bottom: GlassHostLayout?, refresh: Boolean, incomingMenu: (() -> MenuFrame?)? = null): Boolean {
         var current = binding
-        if (refresh || current?.page?.isShown != true) {
+        // Unrelated list layouts do not change the toolbar. Re-discover on
+        // ownership/structure changes or when Compose has dirtied the owner.
+        val stable = refresh && current != null && current.page.isShown && current.reference.owner.isShown &&
+            !current.reference.owner.isDirty && current.page.uniqueChild(toolbarId) === current.toolbar &&
+            current.page.uniqueChild(sceneId) === current.scene &&
+            current.buttons.values.none { it.nativeBlur?.isAttachedToWindow == false }
+        if (refresh && !stable || current?.page?.isShown != true) {
             val now = SystemClock.uptimeMillis()
             if (refresh || probePage != null && nextProbeAt <= now) {
                 nextProbeAt = now + 240L
@@ -134,7 +153,8 @@ internal class AppleMusicLibraryDetailsToolbar(
                     }
                     val discovered = discover(page) { owner -> watchToolbarDraw(page, owner) }
                     if (discovered != null) {
-                        val same = current?.page === page && current.model.section == discovered.model.section &&
+                        val same = current?.page === page && current.scene === discovered.scene &&
+                            current.toolbar === discovered.toolbar && current.model.section == discovered.model.section &&
                             current.buttons.all { (role, button) ->
                             val next = discovered.buttons[role]
                             next?.node === button.node && next.nativeBlur === button.nativeBlur
@@ -327,6 +347,7 @@ internal class AppleMusicLibraryDetailsToolbar(
     }
 
     fun onTouch(owner: View, event: MotionEvent): Boolean {
+        if (playerCovered) return false
         val current = binding?.takeIf { it.reference.owner === owner } ?: return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -413,14 +434,14 @@ internal class AppleMusicLibraryDetailsToolbar(
 
         init {
             val state = object : AppNavigationState {
-                override fun retainNavigationWithoutNativeSource(selectedIndex: Int) = binding != null
-                override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?) = binding != null
-                override fun requiresSampledBackdrop() = present
+                override fun retainNavigationWithoutNativeSource(selectedIndex: Int) = binding != null && !playerCovered
+                override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?) = binding != null && !playerCovered
+                override fun requiresSampledBackdrop() = present && !playerCovered
                 override fun resolveBackdropScene(host: View): View? = binding?.scene
                 override fun emptyGlasmioSceneColor(dark: Boolean): Int =
                     appleMusicBackdropBase(binding?.scene ?: parent,
                         if (dark) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
-                override fun pauseBackdropWork(host: View) = !present
+                override fun pauseBackdropWork(host: View) = !present || playerCovered
                 override fun resolveAutoDarkMode(host: View) = bottom.isDarkGlass()
                 override fun allowsHostTouch() = false
                 override val allowsSoftwareBackdropCapture = false

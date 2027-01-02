@@ -2,7 +2,6 @@ package io.github.offlineglass.hook.adapters.x
 
 import android.graphics.Canvas
 import android.graphics.Matrix
-import android.graphics.Path
 import android.graphics.RectF
 import android.view.View
 import java.lang.reflect.Field
@@ -63,7 +62,8 @@ internal class XComposeBridge(val bindings: XBindingResolver.Bindings) {
     private var cornerRadius=0f
     data class DrawAccess(val canvas: List<Field>,val size: List<Field>)
     data class Frame(val canvas: Canvas,val width: Float,val height: Float,val size: Long)
-    data class Shape(val path: Path,val radius: Float)
+    data class Shape(val radius: Float)
+    val defaultShape=Shape(0f)
     fun fields(type: Class<*>): List<Field> = fieldCache.getOrPut(type) {
         generateSequence(type) { it.superclass }.flatMap { it.declaredFields.asSequence() }
             .filter { !Modifier.isStatic(it.modifiers) }.onEach { it.isAccessible=true }.toList()
@@ -102,15 +102,15 @@ internal class XComposeBridge(val bindings: XBindingResolver.Bindings) {
     fun coordinator(node: Any): Any? = coordinateField.get(node)
     fun isDrawing(scope: Any,node: Any): Boolean = scopeNodeField.get(scope)===node
     fun shape(node: Any,scope: Any,frame: Frame): Shape {
-        val outline=outlineMethod ?: return Shape(Path(),0f)
-        val start=coordinator(node) ?: return Shape(Path(),0f)
+        val outline=outlineMethod ?: return defaultShape
+        val start=coordinator(node) ?: return defaultShape
         val key=start to frame.size
-        if(cornerKey==key) return Shape(Path(),cornerRadius)
+        if(cornerKey==key) return Shape(cornerRadius)
         val ownerField=fields(start.javaClass).singleOrNull { field ->
             field.type.name.startsWith("androidx.compose.ui.node.") && field.type.declaredMethods.any {
                 it.parameterCount==0 && it.returnType.name.startsWith("androidx.compose.runtime.collection.")
             }
-        } ?: return Shape(Path(),0f)
+        } ?: return defaultShape
         val owner=ownerField.get(start)
         val queue=ArrayDeque<Pair<Any,Int>>();queue.add(start to 0)
         val seen=java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any,Boolean>())
@@ -134,15 +134,17 @@ internal class XComposeBridge(val bindings: XBindingResolver.Bindings) {
                     val radii=corners.flatMap { listOf(Float.fromBits((it ushr 32).toInt()),Float.fromBits(it.toInt())) }
                     if(radii.all { it.isFinite() && it>0 && kotlin.math.abs(it-radii.first())<.1f }) {
                         cornerKey=key;cornerRadius=radii.first()
-                        return Shape(Path(),cornerRadius)
+                        return Shape(cornerRadius)
                     }
                 }
             }
         }
-        return Shape(Path(),0f)
+        return defaultShape
     }
+    private fun nativeBounds(coordinate: Any) = runCatching { boundsMethod.invoke(null,coordinate,false) }.getOrNull()
+    fun hasBounds(coordinate: Any) = nativeBounds(coordinate)!=null
     fun bounds(coordinate: Any): RectF? {
-        val rect=runCatching { boundsMethod.invoke(null,coordinate,false) }.getOrNull() ?: return null
+        val rect=nativeBounds(coordinate) ?: return null
         var ordered=rectFields[rect.javaClass]
         if(ordered==null) {
             val numbers=Regex("[-+]?[0-9]+(?:\\.[0-9]+)?").findAll(rect.toString()).map { it.value.toFloat() }.toList()
@@ -154,11 +156,21 @@ internal class XComposeBridge(val bindings: XBindingResolver.Bindings) {
         }
         return RectF(ordered[0].getFloat(rect),ordered[1].getFloat(rect),ordered[2].getFloat(rect),ordered[3].getFloat(rect))
     }
-    fun transform(from: Any,to: Any): Matrix {
-        val m=FloatArray(16);m[0]=1f;m[5]=1f;m[10]=1f;m[15]=1f
+    // Both the draw and the overlay position callback run on the UI thread.
+    // Matrix.setValues copies the values, never publish the scratch buffers.
+    private val matrix4=FloatArray(16)
+    private val matrix3=FloatArray(9)
+    fun transform(from: Any,to: Any,out: Matrix=Matrix()): Matrix {
+        val m=matrix4
+        m.fill(0f);m[0]=1f;m[5]=1f;m[10]=1f;m[15]=1f
         relativeTransform.invoke(to,from,m)
         require(m.all { it.isFinite() })
-        return Matrix().apply { setValues(floatArrayOf(m[0],m[4],m[12],m[1],m[5],m[13],m[3],m[7],m[15])) }
+        val v=matrix3
+        v[0]=m[0];v[1]=m[4];v[2]=m[12]
+        v[3]=m[1];v[4]=m[5];v[5]=m[13]
+        v[6]=m[3];v[7]=m[7];v[8]=m[15]
+        out.setValues(v)
+        return out
     }
     fun invalidate(node: Any) { bindings.methods["backgroundInvalidation"]?.invoke(null,node) }
     fun resetScene() { cornerKey=null;cornerRadius=0f }

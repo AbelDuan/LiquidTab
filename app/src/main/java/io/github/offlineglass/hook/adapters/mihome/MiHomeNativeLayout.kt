@@ -91,58 +91,23 @@ internal fun GlassHostLayout.adjustMiHomeBottomActions() {
 
         val scrollCandidates = ArrayList<ViewGroup>()
 
-        val scrollStack = ArrayDeque<Pair<View, Int>>()
-
-        scrollStack += root to 0
-
-        while (scrollStack.isNotEmpty()) {
-
-            val (view, depth) = scrollStack.removeLast()
-
-            if (view === this || view === bottomNav) continue
-
-            if (view is ViewGroup) {
-
-                val className = view.javaClass.name
-
-                val scrollLike =
-
-
-                    className.contains("ScrollView") ||
-
-                    className.contains("RecyclerView") ||
-
-                    className.contains("NestedScroll")
-
-                if (scrollLike && view.visibility == View.VISIBLE) {
-
-                    val rect = Rect()
-
-                    if (view.getGlobalVisibleRect(rect) && rect.top < hostRect.top &&
-
-                        rect.bottom > hostRect.top
-
-                    ) {
-
-                        scrollCandidates += view
-
-                    }
-
-                }
-
-                if (depth < 28) {
-
-                    for (index in view.childCount - 1 downTo 0) {
-
-                        scrollStack += view.getChildAt(index) to (depth + 1)
-
-                    }
-
-                }
-
+        val rect = Rect()
+        // Same child order and depth limit as the old reversed stack, without
+        // allocating a (View, depth) pair for every descendant every 160 ms.
+        fun collectScrollers(view: View, depth: Int) {
+            if (view === this || view === bottomNav || view !is ViewGroup) return
+            val name = view.javaClass.name
+            if (view.visibility == View.VISIBLE &&
+                (name.contains("ScrollView") || name.contains("RecyclerView") || name.contains("NestedScroll")) &&
+                view.getGlobalVisibleRect(rect) && rect.top < hostRect.top && rect.bottom > hostRect.top) {
+                scrollCandidates += view
             }
-
+            if (depth < 28) for (index in 0 until view.childCount) {
+                val child = view.getChildAt(index)
+                if (child is ViewGroup) collectScrollers(child, depth + 1)
+            }
         }
+        collectScrollers(root, 0)
 
         for (view in scrollCandidates) {
 
@@ -170,7 +135,7 @@ internal fun GlassHostLayout.adjustMiHomeBottomActions() {
 
                 view.setPadding(base[0], base[1], base[2], wantedBottom)
 
-                view.clipToPadding = false
+                if (view.clipToPadding) view.clipToPadding = false
 
                 view.requestLayout()
 
@@ -243,8 +208,6 @@ internal fun GlassHostLayout.adjustMiHomeBottomActions() {
                 ) {
 
                     val className = view.javaClass.name
-
-                    val rect = Rect()
 
                     val geometryMatches = view.alpha > 0.05f &&
 
@@ -334,12 +297,10 @@ internal fun GlassHostLayout.adjustMiHomeBottomActions() {
 
         repeat(4) {
 
-            ancestor?.clipChildren = false
-
-            ancestor?.clipToPadding = false
-
-            ancestor = ancestor?.parent as? ViewGroup
-
+            val group = ancestor ?: return@repeat
+            if (group.clipChildren) group.clipChildren = false
+            if (group.clipToPadding) group.clipToPadding = false
+            ancestor = group.parent as? ViewGroup
         }
 
     }

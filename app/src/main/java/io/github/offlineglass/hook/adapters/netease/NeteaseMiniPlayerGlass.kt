@@ -10,7 +10,7 @@ import android.view.View
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
 import android.graphics.RuntimeShader
-import io.github.offlineglass.hook.compat.XC_MethodHook
+import io.github.libxposed.api.XposedInterface
 import io.github.offlineglass.hook.compat.XposedBridge
 import io.github.offlineglass.hook.BloomTiltTracker
 import io.github.offlineglass.hook.adapters.setGlasmioContour
@@ -53,8 +53,26 @@ internal fun neteaseSceneBaseColor(source: View, fallback: Int): Int {
 
 
 
-/** Only views explicitly adopted by the NetEase player are protected. */
+// These single-value platform setters never need their original arguments.
+private object NeteasePlayerSetter {
+    val unchanged = Any()
 
+    fun interceptSetter(name: String, parameter: Class<*>, replacement: (View) -> Any?) {
+        val method = View::class.java.getDeclaredMethod(name, parameter)
+        XposedBridge.framework().hook(method)
+            .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
+            .intercept { chain ->
+                val view = chain.thisObject as? View ?: return@intercept chain.proceed()
+                val value = try { replacement(view) } catch (failure: Throwable) {
+                    XposedBridge.log("[LiquidTab][NetEase] player setter failed: $failure")
+                    unchanged
+                }
+                if (value === unchanged) chain.proceed() else chain.proceed(arrayOf(value))
+            }
+    }
+}
+
+/** Only views explicitly adopted by the NetEase player are protected. */
 internal object NeteasePlayerBackgroundGuard {
 
     private class Owned(drawable: Drawable?, host: View) {
@@ -86,92 +104,72 @@ internal object NeteasePlayerBackgroundGuard {
 
 
     fun install() {
-
         if (installed) return
-
         installed = runCatching {
-
-            XposedBridge.hookAllMethods(
-
-                View::class.java, "setBackgroundDrawable",
-
-                object : XC_MethodHook() {
-
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-
-                        val view = param.thisObject as? View ?: return
-
-                        val owned = ownedViews[view] ?: return
-
-                        if (owned.host.get()?.isAttachedToWindow != true) {
-
-                            ownedViews.remove(view)
-
-                            return
-
-                        }
-
-                        // Preserve the glass itself (or no native plate) without
-
-                        // suppressing layout, child drawing, or click dispatch.
-
-                        param.args[0] = owned.drawable.get()
-
-                    }
-
-                },
-
-            )
-
+            NeteasePlayerSetter.interceptSetter("setBackgroundDrawable", Drawable::class.java) { view ->
+                val owned = ownedViews[view] ?: return@interceptSetter NeteasePlayerSetter.unchanged
+                if (owned.host.get()?.isAttachedToWindow != true) {
+                    ownedViews.remove(view)
+                    NeteasePlayerSetter.unchanged
+                } else owned.drawable.get() // A null native plate is also a valid override.
+            }
             true
-
         }.getOrDefault(false)
-
     }
-
 }
 
 /** Keep only the adopted mini-player wrapper opaque during NetEase rebinds. */
 internal object NeteasePlayerAlphaGuard {
     private val owners = java.util.WeakHashMap<View, WeakReference<View>>()
     private val bars = java.util.WeakHashMap<View, WeakReference<io.github.offlineglass.hook.GlassHostLayout>>()
-    private var installed = false
+    private var alphaInstalled = false
+    @Volatile private var visibilityInstalled = false
+    @Volatile private var promotions: List<Class<*>> = emptyList()
+
+    fun installPromotions(types: List<Class<*>>) {
+        promotions = types
+        installVisibility()
+    }
+
+    fun isPromotion(view: View): Boolean {
+        val types = promotions
+        for (i in types.indices) if (types[i].isInstance(view)) return true
+        return false
+    }
 
     fun own(view: View, host: View) {
-        owners[view] = WeakReference(host)
+        if (owners[view]?.get() !== host) owners[view] = WeakReference(host)
     }
 
     fun ownBar(view: View, host: io.github.offlineglass.hook.GlassHostLayout) {
-        bars[view] = WeakReference(host)
+        if (bars[view]?.get() !== host) bars[view] = WeakReference(host)
     }
 
     fun install() {
-        if (installed) return
-        installed = runCatching {
-            XposedBridge.hookAllMethods(View::class.java, "setAlpha", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val view = param.thisObject as? View ?: return
-                    val host = owners[view]?.get() ?: return
-                    if (!host.isAttachedToWindow || !view.isAttachedToWindow) {
-                        owners.remove(view)
-                        return
-                    }
-                    param.args[0] = 1f
-                }
-            })
-            XposedBridge.hookAllMethods(View::class.java, "setVisibility", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val view = param.thisObject as? View ?: return
-                    val host = bars[view]?.get() ?: return
-                    if (!host.isAttachedToWindow || !view.isAttachedToWindow) {
-                        bars.remove(view)
-                        return
-                    }
-                    if (host.selectedIndex == 0 && host.neteaseRuntime.heartbeatActive) {
-                        param.args[0] = View.GONE
-                    }
-                }
-            })
+        if (!alphaInstalled) alphaInstalled = runCatching {
+            NeteasePlayerSetter.interceptSetter("setAlpha", java.lang.Float.TYPE) { view ->
+                val host = owners[view]?.get() ?: return@interceptSetter NeteasePlayerSetter.unchanged
+                if (!host.isAttachedToWindow || !view.isAttachedToWindow) {
+                    owners.remove(view)
+                    NeteasePlayerSetter.unchanged
+                } else 1f
+            }
+            true
+        }.getOrDefault(false)
+        if (!visibilityInstalled) installVisibility()
+    }
+
+    @Synchronized private fun installVisibility() {
+        if (!visibilityInstalled) visibilityInstalled = runCatching {
+            NeteasePlayerSetter.interceptSetter("setVisibility", Integer.TYPE) { view ->
+                if (NeteasePromoVisibilityGuard.owns(view) || isPromotion(view)) return@interceptSetter View.GONE
+                val host = bars[view]?.get() ?: return@interceptSetter NeteasePlayerSetter.unchanged
+                if (!host.isAttachedToWindow || !view.isAttachedToWindow) {
+                    bars.remove(view)
+                    NeteasePlayerSetter.unchanged
+                } else if (host.selectedIndex == 0 && host.neteaseRuntime.heartbeatActive) View.GONE
+                else NeteasePlayerSetter.unchanged
+            }
             true
         }.getOrDefault(false)
     }
@@ -189,7 +187,8 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
     private val opticalNode = RenderNode("NeteasePlayerOptics")
 
-    private val lens = runCatching { io.github.offlineglass.rendering.PostureGlass.shader(shaderSource) }.getOrNull()
+    private var useGlasmio = false
+    private val lens by lazy(LazyThreadSafetyMode.NONE) { runCatching { io.github.offlineglass.rendering.PostureGlass.shader(shaderSource) }.getOrNull() }
 
     private val sourceLocation = IntArray(2)
 
@@ -308,6 +307,7 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
         this.blurTarget = target
         val opticalConfig = io.github.offlineglass.hook.HookConfigReader.read(target.context, target.context.packageName)
+        useGlasmio = opticalConfig.activeGlasmioFace != null
         glass.update(target, scene, opticalConfig, dark)
         postureEnabled = opticalConfig.postureEffectsEnabled
         liquidViscosity = opticalConfig.liquidViscosity
@@ -404,15 +404,15 @@ internal class NeteaseMiniPlayerGlassDrawable(
         val sourceIdentity = System.identityHashCode(sourceNode)
 
         io.github.offlineglass.rendering.PostureGlass.track(target, postureEnabled && liquidGlassEnabled)
-        lens?.let { io.github.offlineglass.rendering.PostureGlass.sync(it, target, postureEnabled && liquidGlassEnabled, liquidViscosity) }
+        if (liquidGlassEnabled) lens?.let { io.github.offlineglass.rendering.PostureGlass.sync(it, target, postureEnabled && liquidGlassEnabled, liquidViscosity) }
         val signature = "$w/$h/$pad/$blurRadius/$radiusPercent/$liquidGlassEnabled/$refractionScale"
 
-        val postureChanged = lens?.let { io.github.offlineglass.rendering.PostureGlass.effectChanged(it) } == true
+        val postureChanged = liquidGlassEnabled && lens?.let { io.github.offlineglass.rendering.PostureGlass.effectChanged(it) } == true
         if (signature != opticalSignature || postureChanged) {
 
             var effect: RenderEffect? = io.github.offlineglass.rendering.NativeBackdropBlur.effect(blurRadius)
 
-            lens?.takeIf { liquidGlassEnabled }?.let { shader ->
+            (if (liquidGlassEnabled) lens else null)?.let { shader ->
 
                 shader.setFloatUniform("size", w.toFloat(), h.toFloat())
 
@@ -554,7 +554,10 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
         if (bounds.isEmpty) return
 
-        if (glass.paint(canvas)) return
+        if (useGlasmio) {
+            glass.paint(canvas)
+            return
+        }
         diagDraws++
 
         val diagStart = System.nanoTime()

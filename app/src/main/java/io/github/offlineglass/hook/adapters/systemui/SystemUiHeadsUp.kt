@@ -79,7 +79,7 @@ internal object SystemUiHeadsUp {
             .intercept { chain ->
                 val params = chain.args[0]
                 val view = normal.get(chain.thisObject) as? View ?: return@intercept chain.proceed()
-                if (SystemUiGlass.config?.enabled != true || !mini.isInstance(params)) {
+                if (SystemUiGlass.config?.controlsShade != true || !mini.isInstance(params)) {
                     if (miniWindowRadii.remove(view) != null) view.invalidateOutline()
                     return@intercept chain.proceed()
                 }

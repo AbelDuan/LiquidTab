@@ -5,6 +5,8 @@ package io.github.offlineglass.hook.adapters.bilibili;
 import io.github.offlineglass.hook.adapters.bilibili.BilibiliCommentIndex.Dex;
 import io.github.offlineglass.hook.adapters.bilibili.BilibiliCommentIndex.Ref;
 import java.io.*;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.function.Predicate;
 import java.util.zip.*;
@@ -16,7 +18,9 @@ public final class BilibiliInCommentIndex {
     private static final String COMPOSE_HOST = "Landroidx/compose/ui/platform/ComposeView;";
     private static final String WRAPPED_COMPOSITION = "Landroidx/compose/ui/platform/WrappedComposition;";
     private static final String VIEW = "Landroidx/compose/ui/platform/AndroidComposeView;";
-    private static final String SCOPE = "Landroidx/compose/ui/graphics/drawscope/DrawScope;";
+    private static final String DRAW_TRACE = "Attempting to drawContent for a `null` node";
+    private static final String SHARED_SCOPE = "getSharedDrawScope";
+    private static final String POLICY_TRACE = "StructuralEqualityPolicy";
     private static final String LAZY_STATE = "Landroidx/compose/foundation/lazy/LazyListState;";
     private static final String STATE = "Landroidx/compose/runtime/MutableState;";
     private static final String NODE = "Landroidx/compose/ui/node/LayoutNode;";
@@ -27,13 +31,13 @@ public final class BilibiliInCommentIndex {
     private static final String F2 = "Lkotlin/jvm/functions/Function2;";
     private static final Set<String> INPUT_KEYS = Set.of("SECTION_BACKGROUND", "CARD_DIVIDER", "INPUT_BAR_BACKGROUND", "SORT");
     private static final List<String> ROLES = List.of("input", "color", "background", "size", "minHeight",
-        "rowPadding", "list", "lazyColumn", "bottomPadding", "consume", "localView", "emptyModifier",
+        "rowPadding", "consume", "localView", "emptyModifier",
         "then", "combined", "sizeElement", "wrapHeight", "drawElement", "positionElement", "drawContent",
         "drawContext", "drawSize", "getCanvas", "setCanvas", "nativeCanvas", "toRoot", "coordinatesSize",
         "newState", "policy");
 
     private static String fingerprint(File source) {
-        return "5:" + source.getAbsolutePath() + ":" + source.length() + ":" + source.lastModified();
+        return "6:" + source.getAbsolutePath() + ":" + source.length() + ":" + source.lastModified();
     }
 
     public static Properties cached(String apk, String cachePath) {
@@ -42,7 +46,9 @@ public final class BilibiliInCommentIndex {
             Properties cached = new Properties();
             cached.load(in);
             if (fingerprint(new File(apk)).equals(cached.getProperty("fingerprint")) &&
-                ROLES.stream().allMatch(cached::containsKey)) return cached;
+                ROLES.stream().allMatch(cached::containsKey) &&
+                (cached.containsKey("listFailure") || cached.keySet().containsAll(List.of("list","lazyColumn","bottomPadding"))))
+                return cached;
         } catch (IOException | IllegalArgumentException ignored) { }
         return null;
     }
@@ -50,6 +56,10 @@ public final class BilibiliInCommentIndex {
     public static Properties resolve(String apk, String cachePath) throws IOException {
         Properties cached = cached(apk, cachePath);
         if (cached != null) return cached;
+        return rebuild(apk, cachePath);
+    }
+
+    public static Properties rebuild(String apk, String cachePath) throws IOException {
         File source = new File(apk);
         File cache = new File(cachePath);
         Properties roles = new Properties();
@@ -70,21 +80,23 @@ public final class BilibiliInCommentIndex {
         roles.setProperty("fingerprint", fingerprint(source));
         File parent = cache.getParentFile();
         if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
-            File temp = File.createTempFile("liquidtab-in-comments-", ".tmp", parent);
+            File temp = null;
             try {
+                temp = File.createTempFile("liquidtab-in-comments-", ".tmp", parent);
                 try (OutputStream out = new FileOutputStream(temp)) {
                     roles.store(out, "International comment contracts for the installed APK");
                 }
-                if (!temp.renameTo(cache)) temp.delete();
+                Files.move(temp.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
             } catch (IOException ignored) {
-                temp.delete();
+                if (temp != null) temp.delete();
             }
         }
         return roles;
     }
 
     private static void bindComments(Index index, Properties out) throws IOException {
-        var input = index.find(KEY, r -> r.result().equals("V") && r.args().size() == 10 &&
+        var input = index.find(KEY, "V", 10, COMPOSER, r -> r.result().equals("V") && r.args().size() == 10 &&
             r.args().get(0).equals("Ljava/lang/String;") && r.args().subList(2, 4).equals(List.of("Z", F1)) &&
             r.args().subList(5, 7).equals(List.of(F0, "Z")) && r.args().subList(8, 10).equals(List.of(COMPOSER, "I")))
             .stream().filter(body -> body.keys.containsAll(INPUT_KEYS)).toList();
@@ -113,9 +125,29 @@ public final class BilibiliInCommentIndex {
         record(out, "size", one("fixed comment button size", sizeHelpers));
         record(out, "sizeElement", one("size element", elements));
 
-        List<Code> listRoots = index.find(KEY, r -> r.result().equals("V") &&
+        try {
+            bindList(index, out, colors, modifier);
+        } catch (IOException failure) {
+            out.setProperty("listFailure", failure.getMessage());
+        }
+    }
+
+    // Compose emits one changed mask per ten value parameters plus a default
+    // mask. Additional optional parameters precede content, never the state.
+    static boolean isLazyColumn(Ref lazy, String modifier) {
+        List<String> args = lazy.args();
+        int composer = args.indexOf(COMPOSER);
+        if (!lazy.result().equals("V") || composer < 8 || composer > 31 ||
+            args.size() != composer + 2 + (composer + 9) / 10) return false;
+        return args.get(0).equals(modifier) && args.get(1).equals(LAZY_STATE) &&
+            args.get(3).equals("Z") && args.get(composer-1).equals(F1) &&
+            args.subList(composer+1, args.size()).stream().allMatch("I"::equals);
+    }
+
+    private static void bindList(Index index, Properties out, Ref colors, String modifier) throws IOException {
+        List<Code> listRoots = index.find(KEY, "V", -1, LAZY_STATE, r -> r.result().equals("V") &&
             r.args().containsAll(Set.of(COMPOSER, LAZY_STATE, LIST))).stream()
-            .filter(code -> code.calls.contains(colors)).toList();
+            .filter(code -> code.keys.contains("PAGE_BACKGROUND") && code.calls.contains(colors)).toList();
         Set<Ref> renderers = new LinkedHashSet<>();
         Set<Ref> lazyColumns = new LinkedHashSet<>();
         Set<Ref> bottom = new LinkedHashSet<>();
@@ -124,12 +156,9 @@ public final class BilibiliInCommentIndex {
                 if (!factory.name().equals("<init>") ||
                     !factory.args().containsAll(Set.of(LIST, LAZY_STATE, colors.owner()))) continue;
                 for (Code renderer : index.owner(factory.owner()).methods) {
-                    if (!renderer.ref.name().equals("invoke")) continue;
+                    if (!renderer.ref.name().equals("invoke") || !signature(renderer.ref, OBJECT, OBJECT, OBJECT)) continue;
                     for (Ref lazy : renderer.calls) {
-                        int composer = lazy.args().indexOf(COMPOSER);
-                        if (!lazy.result().equals("V") || composer < 7 || lazy.args().size() != composer + 3 ||
-                            !lazy.args().subList(0, 2).equals(List.of(modifier, LAZY_STATE)) ||
-                            !lazy.args().subList(composer - 1, composer + 3).equals(List.of(F1, COMPOSER, "I", "I"))) continue;
+                        if (!isLazyColumn(lazy, modifier)) continue;
                         String padding = lazy.args().get(2);
                         if (!factory.args().contains(padding)) continue;
                         renderers.add(renderer.ref);
@@ -139,9 +168,12 @@ public final class BilibiliInCommentIndex {
                 }
             }
         }
-        record(out, "list", one("comment list renderer", renderers));
-        record(out, "lazyColumn", one("comment LazyColumn", lazyColumns));
-        record(out, "bottomPadding", one("comment content bottom padding", bottom));
+        Ref renderer = one("comment list renderer", renderers);
+        Ref column = one("comment LazyColumn", lazyColumns);
+        Ref padding = one("comment content bottom padding", bottom);
+        record(out, "list", renderer);
+        record(out, "lazyColumn", column);
+        record(out, "bottomPadding", padding);
     }
 
     private static void bindViewport(Index index, Properties out) throws IOException {
@@ -228,7 +260,7 @@ public final class BilibiliInCommentIndex {
         field(out, "emptyModifier", index.body(then).fields.stream()
             .filter(f -> f.isStatic && f.owner.equals(f.type) && f.type.startsWith(modifier.substring(0, modifier.length() - 1) + "$")).toList());
 
-        var provider = one("Android CompositionLocal provider", index.find(VIEW,
+        var provider = one("Android CompositionLocal provider", index.find(VIEW, "V", 4, VIEW,
             r -> r.result().equals("V") && r.args().size() == 4 && r.args().get(0).equals(VIEW) &&
                 r.args().subList(2, 4).equals(List.of(COMPOSER, "I")) &&
                 (r.args().get(1).equals(F2) || r.args().get(1).equals("Landroidx/compose/runtime/internal/ComposableLambdaImpl;")))
@@ -238,8 +270,13 @@ public final class BilibiliInCommentIndex {
         method(out, "consume", index.body(entry).calls, r -> r.result().equals(OBJECT) && r.args().size() == 1 &&
             localTypes.contains(r.args().get(0)) && r.owner().startsWith("Landroidx/compose/runtime/"));
 
-        Code drawContent = one("drawContent", index.find(SCOPE, r -> signature(r, "V"))
-            .stream().filter(c -> c.drawContentAnchor).toList());
+        // DrawScope may disappear entirely after R8. Follow the scope returned
+        // by the draw pass itself, then verify the canvas and modifier dispatch.
+        Code drawContent = one("drawContent", index.find(null, "V", 0, null, r -> signature(r, "V"), index.drawFiles)
+            .stream().filter(c -> c.drawContentAnchor || c.calls.stream().anyMatch(r ->
+                r.name().equals(SHARED_SCOPE) && signature(r, c.ref.owner()) &&
+                c.calls.stream().anyMatch(call -> call.owner().equals(c.ref.owner()) &&
+                    call.result().equals("V") && call.args().contains("J")))).toList());
         String scope = drawContent.ref.owner();
         record(out, "drawContent", drawContent.ref);
         Ref getCanvas = one("draw context canvas read", drawContent.calls.stream().filter(r -> r.args().isEmpty() &&
@@ -254,7 +291,7 @@ public final class BilibiliInCommentIndex {
 
         // BackwardsCompatNode dispatches legacy modifier elements through separate
         // draw and global-position contracts. Those call edges survive R8 renaming.
-        Code draw = one("legacy draw dispatch", index.find(scope, r -> signature(r, "V", scope)).stream()
+        Code draw = one("legacy draw dispatch", index.find(scope, "V", 1, scope, r -> signature(r, "V", scope)).stream()
             .filter(c -> c.fields.stream().anyMatch(f -> f.type.startsWith(modifier.substring(0, modifier.length() - 1) + "$")) &&
                 c.calls.stream().anyMatch(r -> signature(r, "V", scope) && c.casts.contains(r.owner()) &&
                     index.ancestors(r.owner()).contains(modifier))).toList());
@@ -276,11 +313,12 @@ public final class BilibiliInCommentIndex {
         Ref position = one("legacy global-position dispatch", positionCalls);
         record(out, "positionElement", position);
         String coordinates = position.args().get(0);
-        var implementations = index.find(coordinates, r -> signature(r, "J", "J") &&
-            index.owner(r.owner()).interfaces.contains(coordinates) && index.owner(r.owner()).fields.stream().anyMatch(f -> f.type.equals(NODE)));
+        var implementations = index.find(coordinates, "J", 1, "J", r -> signature(r, "J", "J"));
         Set<Ref> roots = new LinkedHashSet<>();
         for (Code body : implementations) {
-            if (body.calls.stream().anyMatch(r -> r.name().equals("getRectManager") && r.args().isEmpty())) {
+            if (body.calls.stream().anyMatch(r -> r.name().equals("getRectManager") && r.args().isEmpty()) &&
+                index.owner(body.ref.owner()).interfaces.contains(coordinates) &&
+                index.owner(body.ref.owner()).fields.stream().anyMatch(f -> f.type.equals(NODE))) {
                 index.owner(coordinates).refs().stream().filter(r -> r.name().equals(body.ref.name()) && signature(r, "J", "J"))
                     .forEach(roots::add);
             }
@@ -288,12 +326,12 @@ public final class BilibiliInCommentIndex {
         record(out, "toRoot", one("layout coordinates local-to-root", roots));
         method(out, "coordinatesSize", index.owner(coordinates).refs(), r -> signature(r, "J"));
 
-        Code policy = one("structural snapshot policy", index.find(null, r -> r.name().equals("toString") &&
-            signature(r, "Ljava/lang/String;")).stream().filter(c -> c.structuralPolicyAnchor).toList());
+        Code policy = one("structural snapshot policy", index.find(null, "Ljava/lang/String;", 0, null, r -> r.name().equals("toString") &&
+            signature(r, "Ljava/lang/String;"), index.policyFiles).stream().filter(c -> c.structuralPolicyAnchor).toList());
         field(out, "policy", index.owner(policy.ref.owner()).fields.stream().filter(f -> f.isStatic &&
             f.type.equals(policy.ref.owner())).toList());
         String policyInterface = one("snapshot policy interface", index.owner(policy.ref.owner()).interfaces);
-        Ref state = one("snapshot state constructor", index.find(STATE, r -> r.name().equals("<init>") &&
+        Ref state = one("snapshot state constructor", index.find(policyInterface, "V", 2, policyInterface, r -> r.name().equals("<init>") &&
             signature(r, "V", OBJECT, policyInterface) && index.ancestors(r.owner()).contains(STATE))
             .stream().map(c -> c.ref).toList());
         record(out, "newState", state);
@@ -348,8 +386,8 @@ public final class BilibiliInCommentIndex {
                 if (width < 1 || pos + width > count) throw new IOException("DEX instruction width");
                 if (op == 0x1a || op == 0x1b) {
                     String string = dex.str(op == 0x1a ? dex.u2(next) : dex.u4(next));
-                    drawContentAnchor |= string.startsWith("Attempting to drawContent for a `null` node");
-                    structuralPolicyAnchor |= string.equals("StructuralEqualityPolicy");
+                    drawContentAnchor |= string.startsWith(DRAW_TRACE);
+                    structuralPolicyAnchor |= string.equals(POLICY_TRACE);
                     commentViewportAnchor |= string.equals("TheseusCommentViewport");
                 }
                 if (op == 0x1f) casts.add(dex.type(dex.u2(next)));
@@ -409,7 +447,10 @@ public final class BilibiliInCommentIndex {
         private final ZipFile zip;
         private final Map<String, Site> sites = new HashMap<>();
         private final Map<String, Type> types = new HashMap<>();
-        private final Map<ZipEntry, Set<String>> references = new LinkedHashMap<>();
+        // Hashes are only a file prefilter. All matches below still compare the
+        // complete descriptors, including after collisions or R8 renaming.
+        private final Map<ZipEntry, int[]> references = new LinkedHashMap<>();
+        private final Set<ZipEntry> drawFiles = new HashSet<>(), policyFiles = new HashSet<>();
         private final Map<String, Field> wrappers = new HashMap<>();
         private final Set<String> ambiguousWrappers = new HashSet<>();
         private ZipEntry current;
@@ -422,16 +463,27 @@ public final class BilibiliInCommentIndex {
                     if (!entry.getName().matches("classes[0-9]*\\.dex")) continue;
                     if (entry.getSize() < 112 || entry.getSize() > 64L * 1024 * 1024) throw new IOException("DEX size");
                     Dex file = load(entry);
-                    Set<String> refs = new HashSet<>();
-                    for (int i = 0; i < file.u4(64); i++) refs.add(file.type(i));
+                    if (file.hasStringPrefix(DRAW_TRACE) || file.hasStringPrefix(SHARED_SCOPE)) drawFiles.add(entry);
+                    if (file.hasStringPrefix(POLICY_TRACE)) policyFiles.add(entry);
+                    int[] refs = new int[file.u4(64)];
+                    int canvas = -1;
+                    for (int i = 0; i < refs.length; i++) {
+                        String name = file.type(i);
+                        refs[i] = name.hashCode();
+                        if (name.equals("Landroid/graphics/Canvas;")) canvas = i;
+                    }
+                    Arrays.sort(refs);
                     references.put(entry, refs);
+                    BitSet canvasOwners = new BitSet();
+                    if (canvas >= 0) for (int i = 0; i < file.u4(80); i++) {
+                        int field = file.fields + i * 8;
+                        if (file.u2(field + 2) == canvas) canvasOwners.set(file.u2(field));
+                    }
                     for (int i = 0; i < file.u4(96); i++) {
                         int def = file.u4(100) + i * 32;
                         String name = file.type(file.u4(def));
                         if (sites.putIfAbsent(name, new Site(entry, def)) != null) throw new IOException("Duplicate DEX type");
-                        Type metadata = read(file, def, null);
-                        if (metadata.fields.stream().anyMatch(f -> f.type.equals("Landroid/graphics/Canvas;")) &&
-                            !metadata.interfaces.isEmpty()) {
+                        if (canvasOwners.get(file.u4(def)) && file.u4(def + 12) != 0) {
                             Type candidate = read(file, def, r -> true);
                             for (String contract : candidate.interfaces) {
                                 if (candidate.methods.stream().noneMatch(c -> c.calls.stream().anyMatch(r ->
@@ -450,7 +502,11 @@ public final class BilibiliInCommentIndex {
 
         Dex load(ZipEntry entry) throws IOException {
             if (current != entry) {
-                try (InputStream in = zip.getInputStream(entry)) { dex = new Dex(in.readAllBytes()); }
+                try (DataInputStream in = new DataInputStream(zip.getInputStream(entry))) {
+                    byte[] bytes = new byte[(int) entry.getSize()];
+                    in.readFully(bytes);
+                    dex = new Dex(bytes);
+                }
                 current = entry;
             }
             return dex;
@@ -484,24 +540,56 @@ public final class BilibiliInCommentIndex {
         Code body(Ref ref) throws IOException {
             return one("method definition", owner(ref.owner()).methods.stream().filter(c -> c.ref.equals(ref)).toList());
         }
-        List<Code> find(String referencedType, Predicate<Ref> match) throws IOException {
+        List<Code> find(String referencedType, String result, int arity, String argument,
+                        Predicate<Ref> match) throws IOException {
+            return find(referencedType, result, arity, argument, match, references.keySet());
+        }
+        List<Code> find(String referencedType, String result, int arity, String argument,
+                        Predicate<Ref> match, Set<ZipEntry> candidates) throws IOException {
             var found = new ArrayList<Code>();
             for (var entry : references.entrySet()) {
-                if (referencedType != null && !entry.getValue().contains(referencedType)) continue;
+                if (!candidates.contains(entry.getKey())) continue;
+                if (referencedType != null && Arrays.binarySearch(entry.getValue(), referencedType.hashCode()) < 0) continue;
                 Dex file = load(entry.getKey());
+                // Reject unrelated prototypes before materializing method names,
+                // argument lists, classes or code. A prototype is shared by many methods.
+                BitSet protos = new BitSet();
+                for (int i = 0; i < file.u4(72); i++) {
+                    int proto = file.protos + i * 12;
+                    int params = file.u4(proto + 8);
+                    int count = params == 0 ? 0 : file.u4(params);
+                    if ((arity >= 0 && count != arity) || !file.type(file.u4(proto + 4)).equals(result)) continue;
+                    if (argument == null) protos.set(i);
+                    else for (int j = 0; j < count; j++) {
+                        if (file.type(file.u2(params + 4 + j * 2)).equals(argument)) {
+                            protos.set(i);
+                            break;
+                        }
+                    }
+                }
+                if (protos.isEmpty()) continue;
+                BitSet owners = new BitSet();
+                for (int i = 0; i < file.u4(88); i++) {
+                    int method = file.methods + i * 8;
+                    if (protos.get(file.u2(method + 2))) owners.set(file.u2(method));
+                }
                 for (int i = 0; i < file.u4(96); i++) {
                     int def = file.u4(100) + i * 32;
-                    found.addAll(read(file, def, match).methods);
+                    if (owners.get(file.u4(def))) found.addAll(read(file, def, match, protos).methods);
                 }
             }
             return found;
         }
 
         private static Type read(Dex file, int def, Predicate<Ref> match) throws IOException {
+            return read(file, def, match, null);
+        }
+
+        private static Type read(Dex file, int def, Predicate<Ref> match, BitSet protos) throws IOException {
             int parentId = file.b.getInt(def + 8), interfacesOffset = file.u4(def + 12), data = file.u4(def + 24);
             String parent = parentId == -1 ? null : file.type(parentId);
             List<String> interfaces = new ArrayList<>();
-            if (interfacesOffset != 0) for (int i = 0; i < file.u4(interfacesOffset); i++) {
+            if (protos == null && interfacesOffset != 0) for (int i = 0; i < file.u4(interfacesOffset); i++) {
                 interfaces.add(file.type(file.u2(interfacesOffset + 4 + i * 2)));
             }
             List<Field> fields = new ArrayList<>();
@@ -514,6 +602,7 @@ public final class BilibiliInCommentIndex {
                 for (int j = 0; j < (pass == 0 ? statics : instances); j++) {
                     id += c.leb();
                     c.leb();
+                    if (protos != null) continue;
                     int f = file.fields + id * 8;
                     fields.add(new Field(file.type(file.u2(f)), file.str(file.u4(f + 4)), file.type(file.u2(f + 2)), pass == 0));
                 }
@@ -524,7 +613,7 @@ public final class BilibiliInCommentIndex {
                     id += c.leb();
                     c.leb();
                     int code = c.leb();
-                    if (match == null) continue;
+                    if (protos != null && !protos.get(file.u2(file.methods + id * 8 + 2))) continue;
                     Ref ref = file.ref(id);
                     if (match.test(ref)) methods.add(new Code(ref, file, code));
                 }

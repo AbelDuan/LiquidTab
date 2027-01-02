@@ -97,6 +97,10 @@ internal class MiMarketUpgradeHeader(
     fun clipOwner(root: ViewGroup): ViewGroup? =
         (actions?.bar?.parent as? ViewGroup)?.takeIf { it === root.parent }
 
+    fun onNativeLayout() {
+        if (reported) retryAfter = 0L
+    }
+
     /** Returns the first safe window Y for native notices and list content. */
     fun update(root: ViewGroup, config: GlassConfig): Int? {
         val parent = root.parent as? FrameLayout ?: return null

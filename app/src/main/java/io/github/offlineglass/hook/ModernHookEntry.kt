@@ -18,9 +18,28 @@ class ModernHookEntry : XposedModule() {
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
         XposedBridge.initialize(this)
+        if (!XiaomiSystemTargets.isAvailable(processName.substringBefore(':'))) return
+        if (processName == io.github.offlineglass.config.ConfigContract.PERMISSION_CONTROLLER_PACKAGE) {
+            io.github.offlineglass.hook.adapters.permissiondialog.permissionDialog.install()
+        }
+        if (processName == io.github.offlineglass.config.ConfigContract.SECURITY_CORE_PACKAGE) {
+            io.github.offlineglass.hook.adapters.securitycore.DualAppDialog.install()
+        }
+        if (processName == io.github.offlineglass.config.WallpaperSwitches.SERVICE ||
+            processName == io.github.offlineglass.config.WallpaperSwitches.EDITOR_PROCESS) {
+            io.github.offlineglass.hook.adapters.mi_wallpaper.WallpaperHooks.install(processName)
+        }
+        if (processName == io.github.offlineglass.config.ConfigContract.MI_SETTINGS_PACKAGE) {
+            runCatching { io.github.offlineglass.hook.adapters.mi_settings.SettingsCards.install() }
+                .onFailure { XposedBridge.log("LiquidTab Settings process entry failed: $it") }
+        }
         if (processName == "com.android.systemui" && XiaomiSystemTargets.isAvailable(processName)) runCatching {
             io.github.offlineglass.hook.adapters.systemui.SystemUiBootstrap.atProcessStart()
         }.onFailure { XposedBridge.log("LiquidTab SystemUI process entry failed: $it") }
+        if (processName == io.github.offlineglass.hook.adapters.securitycenter.PermissionWindow.PROCESS &&
+            XiaomiSystemTargets.isAvailable("com.miui.securitycenter")) {
+            io.github.offlineglass.hook.adapters.securitycenter.PermissionWindow.install()
+        }
         if (processName == "com.miui.securitycenter:ui" &&
             XiaomiSystemTargets.isAvailable("com.miui.securitycenter")) {
             io.github.offlineglass.hook.adapters.securitycenter.SidebarGlass.installAtAttach()

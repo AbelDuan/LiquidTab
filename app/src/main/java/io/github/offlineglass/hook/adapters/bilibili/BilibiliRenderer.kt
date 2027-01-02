@@ -49,7 +49,7 @@ internal object BilibiliRenderer {
             val iconSize = if (glasmio) glasmioIconPx else 23f * density * iconScale * ICON_SCALE
             val baseIconCenterY = (25f - SPACING_DP) * density
             val baseLabelBaseline = (48f + SPACING_DP) * density
-            val unselectedColor = if (darkGlass) Color.rgb(205, 203, 210) else Color.rgb(44, 44, 44)
+            val unselectedColor = BilibiliHomeChannels.labelColor(darkGlass)
             val showCaptions = !iconOnly && feedCollapseLayout?.hidesAllCaptions != true
             val groupOffsetY = if (showCaptions) {
                 labelPaint.textSize = textSize * scaledDensity
@@ -63,7 +63,7 @@ internal object BilibiliRenderer {
             if (detached != null && detached.actionSize > 0f && !hideSelectedForOptics) {
                 val cx = detached.actionLeft + detached.actionSize / 2f
                 val cy = detached.actionCenterY(height.toFloat())
-                iconPaint.color = if (darkGlass) Color.WHITE else Color.rgb(44, 44, 44)
+                iconPaint.color = BilibiliHomeChannels.actionColor(darkGlass)
                 iconPaint.style = Paint.Style.STROKE
                 iconPaint.strokeCap = Paint.Cap.ROUND
                 if (detached.actionIndex == BilibiliAdapter.SEARCH_INDEX) {

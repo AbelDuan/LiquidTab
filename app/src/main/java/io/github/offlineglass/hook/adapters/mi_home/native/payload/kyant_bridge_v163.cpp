@@ -1,6 +1,9 @@
 // Phone Dock experiment. Kyant supplies optics; native PassBlur supplies pixels.
 // No icons, input handlers, whole-screen capture or per-frame tree scans.
 #include <android/log.h>
+#ifdef LIQUIDTAB_LSP_INPROCESS
+#include <android/trace.h>
+#endif
 #include <dlfcn.h>
 #include <link.h>
 #include <sys/mman.h>
@@ -53,6 +56,19 @@ __attribute__((visibility("hidden"))) void* mi_home_hyper_material_original=null
 static uintptr_t engine;
 static unsigned matches;
 static bool ready,failed;static bool widget_snapshot_ready,menu_reveal_ready,wallpaper_feed_ready;
+// Trace only owned glass work when the process is selected by atrace.
+// Do not count the engine's SaveLayer or scene capture as module CPU.
+struct HomeGlassTrace {
+#ifdef LIQUIDTAB_LSP_INPROCESS
+ const bool tracing;
+ explicit HomeGlassTrace(const char* name):tracing(ATrace_isEnabled()){
+  if(tracing)ATrace_beginSection(name);
+ }
+ ~HomeGlassTrace(){if(tracing)ATrace_endSection();}
+#else
+ explicit HomeGlassTrace(const char*){}
+#endif
+};
 static int material_mode=0;
 static int active_material_mode(){return __atomic_load_n(&material_mode,__ATOMIC_ACQUIRE);}
 static bool use_liquid_material(){return active_material_mode()==1;}
@@ -127,6 +143,9 @@ static bool native_blur_capable,native_radius_capable;
 static float (*dock_density)();
 static bool (*matches_dock_backdrop)(int,float,float,float,float,float,float,float);
 static thread_local unsigned unkeyed_dock_slot=~0u,unkeyed_search_slot=~0u;
+// An anonymous shortcut capture can be the first draw of a *new* layer.
+// Remember only a slot index, never an additional native texture or filter.
+static thread_local unsigned last_dock_contour=~0u;
 static uint64_t native_edges[4]{};
 extern "C" __attribute__((visibility("default"))) void mi_home_native_edges(uint64_t* out){
  for(unsigned j=0;j<4;++j)out[j]=__atomic_load_n(&native_edges[j],__ATOMIC_RELAXED);
@@ -151,6 +170,11 @@ static unsigned theme_tint(unsigned packed){
 static unsigned widget_tint_percent=40,desktop_blur_centi=0,desktop_tint_percent=8;
 // Common optical base for native glass widgets in each theme.
 static constexpr uint32_t widget_light_base=0xffffffu,widget_dark_base=0x1a1a1bu;
+static inline void apply_widget_base(float* base,bool dark,bool clock_snapshot){
+ const uint32_t rgb=dark?widget_dark_base:widget_light_base;
+ for(unsigned i=0;i<3;++i)base[i]=float((rgb>>(16-i*8))&255u)/255.f;
+ base[3]=clock_snapshot?0.f:float(__atomic_load_n(&widget_tint_percent,__ATOMIC_ACQUIRE))/100.f;
+}
 static unsigned desktop_tint_drawn=256,folder_tint_drawn=256,dock_tint_drawn=256;
 static unsigned menu_tint_drawn=256;
 static constexpr unsigned default_folder_shape=100u|(100u<<8);
@@ -163,7 +187,8 @@ static WidgetShapeDraw widget_shape_draws[8]{};
 static WidgetShapeDraw folder_shape_draws[16]{};
 static uint64_t widget_optics[8][2]{};
 static uint64_t widget_native_clips;
-static WidgetShapeDraw widget_native_contours[8]{};
+// The high word carries the curve strength, unlike WidgetShapeDraw.style.
+static struct {uint64_t bounds,style;} widget_native_contours[8]{};
 extern "C" __attribute__((visibility("default"))) void mi_home_widget_native_contours(uint64_t* out){
  for(unsigned i=0;i<8;++i){
   out[2*i]=__atomic_load_n(&widget_native_contours[i].bounds,__ATOMIC_ACQUIRE);
@@ -213,8 +238,11 @@ extern "C" {__attribute__((visibility("hidden"))) void* mi_home_clip_original=nu
 static uint64_t (*source_status)();
 static int (*copy_bindings)(home_semantics::Snapshot*,uint64_t*);
 static int (*filter_role)(void*);
+static int (*filter_role_with_exact)(void*,unsigned*);
 static unsigned (*exact_filter_roles)(void*);
 static unsigned (*widget_clip_role)(uint64_t);
+static uint64_t (*widget_scene_clip)(uint64_t);
+static unsigned (*widget_scene_role)(uint64_t);
 static unsigned (*widget_filter_epoch)();
 static unsigned (*folder_filter_epoch)();
 static unsigned (*folder_scene_role)(uint64_t);
@@ -273,10 +301,12 @@ static bool init_program(){
  return true;
 }
 struct Material {
+ uint64_t anonymous_widget_layer=0;
  unsigned widget_epoch=0;
  unsigned folder_epoch=0;
  unsigned folder_geometry_revision=0,typed_folder_role=0;
  unsigned folder_config=default_folder_shape;
+ bool aligned_square=false;
  bool square_widget=false,clock_widget=false,circular_clip=false;
  unsigned reported_widget_style=~0u;
  unsigned reported_folder_style=~0u;
@@ -303,16 +333,25 @@ static thread_local Material cache[128]{};
 static thread_local unsigned cache_size;static thread_local uint64_t cache_clock;
 static thread_local unsigned folder_geometry_revision;
 static thread_local home_role_cache::ObjectIndex<128,256,uint64_t> material_by_layer,material_by_clip,material_by_preview,widget_by_extent;
+static thread_local home_role_cache::ObjectIndex<128,256,uint64_t> anonymous_widgets;
 static thread_local home_role_cache::PointerIndex<128,256> material_by_uniforms;
 static thread_local home_role_cache::PointerIndex<256,512> owned_filters;
+static thread_local home_role_cache::ReplayRequests contour_requests;
 // Only materials used by a replay can own a pending native overlay. Cached
 // entries stay available for subsequent frames and nested replays.
 static thread_local Material* live_materials[sizeof(cache)/sizeof(*cache)]{};
+// Index only widget sources suppressed in this replay. Native folder
+// overlays should not walk the growing list of already drawn surfaces.
+static thread_local home_role_cache::PointerIndex<128,256> live_widget_sources;
+static void set_widget_source(Material* material,void* source){
+ live_widget_sources.replace(unsigned(material-cache),material->widget_replacement_source,source);
+ material->widget_replacement_source=source;
+}
 static thread_local unsigned live_material_count;
 static thread_local Material* last_contents_material;
 static uint64_t cache_recycles,cache_rejections;
 struct SurfaceRow{uint64_t layer;unsigned stage;int owner;unsigned role,flags;float x,y,w,h;};struct SurfaceTrace{uint64_t count;SurfaceRow rows[128];};static thread_local SurfaceTrace surface_trace;
-struct NativeOverlayTrace{uint64_t owned,glass,other,same_live_original;};static volatile NativeOverlayTrace overlay_trace;
+struct NativeOverlayTrace{uint64_t owned,glass,other;};static volatile NativeOverlayTrace overlay_trace;
 struct RuntimeTrace{uint64_t calls,own_stage,selected,full_scene,snapshots,snapshot_selected;unsigned choose_tid,input_tid;};static thread_local RuntimeTrace runtime_trace;
 static bool widget_filter_space_ready;
 struct FolderSceneTrace{uint64_t count,rejected,anisotropic;struct Row{uint64_t layer;float canvas[4],effect[4],snapshot[4],lens[2],offset[2],desktop[4],axis[2];}rows[64];};static FolderSceneTrace folder_scene_trace;
@@ -492,6 +531,7 @@ static bool folder_capture_frame(const Rect4& rect,float (&frame)[4]){
  frame[2]=w*density;frame[3]=h*density;
  return true;
 }
+#include "widget_clip_policy.h"
 struct Radius2 {float x,y;};
 struct Radius4 {float tl,tr,br,bl;};
 struct ClipRecord {
@@ -500,36 +540,72 @@ struct ClipRecord {
  uint64_t large_folder_source=0;
  bool circular=false;
  uint64_t layer=0;
+ unsigned widget_role=0;
 };
 static uintptr_t clip_layer_id_offset;
 static void* round_clip_original;
 static void* super_clip_original;
 static thread_local uint64_t drawing_clip_layer;
+static uint64_t widget_layer_draws;
 template<void** Original> static void apply_layer_clip(void* layer,void* mutator){
  const uint64_t outer=drawing_clip_layer;
  drawing_clip_layer=active_material_mode()?at<uint64_t>(layer,clip_layer_id_offset):0;
+ if(drawing_clip_layer&&widget_clip_role&&widget_clip_role(drawing_clip_layer))
+  __atomic_add_fetch(&widget_layer_draws,1,__ATOMIC_RELAXED);
  reinterpret_cast<void(*)(void*,void*)>(*Original)(layer,mutator);
  drawing_clip_layer=outer;
 }
 static thread_local ClipRecord clips[32]{};static thread_local unsigned clip_tick;
+// The end-of-replay callback also runs for canvases without widgets.
+// Track only the typed entries that must be retired. Nested canvases share
+// this ring on the raster thread, but each owns only its own entries.
+static thread_local uint32_t widget_clip_slots;
+static ClipRecord& next_clip(bool widget=false){
+ const unsigned slot=clip_tick++%32;
+ if(!clip_tick)clip_tick=32; // Full ring, next slot zero even on unsigned wrap.
+ const uint32_t bit=uint32_t(1)<<slot;
+ if(widget)widget_clip_slots|=bit;else widget_clip_slots&=~bit;
+ return clips[slot];
+}
+static void retire_widget_clips(void* canvas){
+ for(uint32_t bits=widget_clip_slots;bits;bits&=bits-1){
+  const unsigned slot=__builtin_ctz(bits);
+  auto& c=clips[slot];
+  if(c.canvas!=canvas)continue;
+  widget_clip_slots&=~(uint32_t(1)<<slot);
+  c={};
+ }
+}
 static thread_local ClipRecord folder_preview_clip;
-struct SquareFolderContour {home_shape::Radii radii{}; bool ready=false;};
-static thread_local SquareFolderContour square_folder_contour;
+// A raster worker's last folder can be a preview, a press animation, or
+// absent entirely. Only a typed, uniform desktop folder can supply the
+// shared 2x2 reference. It is in logical units, independent of page scale.
+static uint32_t square_folder_radius;
+// These comparisons only touch local geometry records. Keep their fixed-size
+// byte comparisons inline and leave the engine ABI checks to the resolver.
+static void observe_square_folder(const ClipRecord& clip){
+ if(__atomic_load_n(&square_folder_radius,__ATOMIC_ACQUIRE))return;
+ const auto& r=clip.raw_radii;
+ if(clip.circular||clip.tilted||fabsf(clip.local_w-clip.local_h)>=1.f||
+    !(r.tl.x>0&&r.tl.x<clip.local_w*.5f)||r.tl.x!=r.tl.y||
+    __builtin_memcmp(&r.tl,&r.tr,sizeof(r.tl))||__builtin_memcmp(&r.tl,&r.br,sizeof(r.tl))||
+    __builtin_memcmp(&r.tl,&r.bl,sizeof(r.tl)))return;
+ uint32_t empty=0,bits;
+ memcpy(&bits,&r.tl.x,sizeof(bits));
+ __atomic_compare_exchange_n(&square_folder_radius,&empty,bits,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+}
 struct DesktopContour {home_shape::Radii radii; unsigned curve; bool continuous;};
 static DesktopContour desktop_contour(const ClipRecord& clip,unsigned settings,bool squareWidget){
  if(clip.circular)return {clip.raw_radii,0,false};
- DesktopContour shape{
-  squareWidget&&square_folder_contour.ready?square_folder_contour.radii:clip.raw_radii,
-  settings>>8,false
- };
- const unsigned percent=settings&255u;
- const float limit=fminf(clip.local_w,clip.local_h)*.5f;
- if(percent!=100||squareWidget){
-  for(auto* corner:{&shape.radii.tl,&shape.radii.tr,&shape.radii.bl,&shape.radii.br}){
-   corner->x=fminf(corner->x*(percent*.01f),limit);
-   corner->y=fminf(corner->y*(percent*.01f),limit);
-  }
+ DesktopContour shape{clip.raw_radii,settings>>8,false};
+ if(squareWidget&&home_widget_clip::card(clip.local_w,clip.local_h,clip.raw_radii)){
+  const auto bits=__atomic_load_n(&square_folder_radius,__ATOMIC_ACQUIRE);
+  float radius;memcpy(&radius,&bits,sizeof(radius));
+  if(radius>0)shape.radii={{radius,radius},{radius,radius},{radius,radius},{radius,radius}};
  }
+ const unsigned percent=settings&255u;
+ if(percent!=100||squareWidget)
+  shape.radii=home_widget_clip::scaled(shape.radii,clip.local_w,clip.local_h,percent);
  shape.continuous=shape.curve&&(shape.radii.tl.x>0||shape.radii.tr.x>0||
   shape.radii.bl.x>0||shape.radii.br.x>0);
  return shape;
@@ -547,8 +623,8 @@ static float native_edge(const Material& v,const ClipRecord* clip){
     __atomic_load_n(&folder_shape,__ATOMIC_ACQUIRE):default_folder_shape;
  const auto shape=desktop_contour(*clip,settings,v.square_widget);
  const auto& r=shape.radii;
- if(r.tl.x!=r.tl.y||memcmp(&r.tl,&r.tr,sizeof(r.tl))||memcmp(&r.tl,&r.bl,sizeof(r.tl))||
-    memcmp(&r.tl,&r.br,sizeof(r.tl))||(!r.tl.x&&(settings&255)))return -1;
+ if(r.tl.x!=r.tl.y||__builtin_memcmp(&r.tl,&r.tr,sizeof(r.tl))||__builtin_memcmp(&r.tl,&r.bl,sizeof(r.tl))||
+    __builtin_memcmp(&r.tl,&r.br,sizeof(r.tl))||(!r.tl.x&&(settings&255)))return -1;
  const float density=dock_density?dock_density():0;
  return home_surface::glass_radius(r.tl.x,density>0?density:clip->scale,shape.curve,clip->local_w,clip->local_h);
 }
@@ -575,9 +651,12 @@ struct NativePathGeometry {
 };
 static_assert(offsetof(NativePathGeometry,path)==48&&sizeof(NativePathGeometry)==72);
 struct NativePathCache {
+ home_glasmio::CornerSamples corners;
  struct Entry {
   Rect4 rect{};
   home_shape::Radii radii{};
+  uint64_t widget_layer=0;
+  home_shape::Radii widget_raw{};
   unsigned strength=0;
   NativePathGeometry geometry;
  } entries[16];
@@ -602,12 +681,13 @@ extern "C" __attribute__((visibility("default"))) bool mi_home_dock_quadrant(flo
  return true;
 }
 
-static void* native_contour_path(const Rect4& rect,const DesktopContour& shape){
+static void* native_contour_path(const Rect4& rect,const DesktopContour& shape,const ClipRecord* widget=nullptr){
  if(!native_path.vtable||rect.right<=rect.left||rect.bottom<=rect.top)return nullptr;
  static thread_local NativePathCache cache;
  for(auto& entry:cache.entries){
-  if(entry.geometry.vtable&&entry.strength==shape.curve&&
-     !memcmp(&entry.rect,&rect,sizeof(rect))&&!memcmp(&entry.radii,&shape.radii,sizeof(shape.radii)))
+  if(entry.geometry.vtable&&entry.strength==shape.curve&&entry.widget_layer==(widget?widget->layer:0)&&
+     (!widget||!__builtin_memcmp(&entry.widget_raw,&widget->raw_radii,sizeof(entry.widget_raw)))&&
+     !__builtin_memcmp(&entry.rect,&rect,sizeof(rect))&&!__builtin_memcmp(&entry.radii,&shape.radii,sizeof(shape.radii)))
    return &entry.geometry;
  }
  constexpr unsigned segments=home_glasmio::segments;
@@ -617,16 +697,17 @@ static void* native_contour_path(const Rect4& rect,const DesktopContour& shape){
  const home_shape::Point radii[]={shape.radii.tl,shape.radii.tr,shape.radii.br,shape.radii.bl};
  const home_shape::Point inward[]={{1,1},{-1,1},{-1,-1},{1,-1}};
  const float halfW=(rect.right-rect.left)*.5f,halfH=(rect.bottom-rect.top)*.5f;
- // A single quadrant serves all equal corners. Geometry is retained across
- // frames and reused by the corresponding long-press / widget captures.
- home_shape::Point solved[segments+1]{},last{};
+ // Translation and scale can force a new native path even though the
+ // normalized corner is identical. Reuse its exact 64-segment solution.
+ const home_shape::Point* solved=nullptr;
+ home_shape::Point last{};
  unsigned count=0;
  for(unsigned i=0;i<4;i++){
   const auto r=radii[i];
   if(r.x<=0||r.y<=0){points[count++]=corners[i];continue;}
-  if(last.x!=r.x||last.y!=r.y){
+  if(!solved||last.x!=r.x||last.y!=r.y){
    const home_glasmio::Corner field(halfW,halfH,r.x,r.y,shape.curve);
-   for(unsigned j=0;j<=segments;j++)solved[j]=field.point(j,segments);
+   solved=cache.corners.get(field);
    last=r;
   }
   for(unsigned j=0;j<=segments;j++){
@@ -643,6 +724,8 @@ static void* native_contour_path(const Rect4& rect,const DesktopContour& shape){
  native_path.init(entry.geometry.path,&sk_path);
  native_path.release(sk_path.data);
  entry.geometry.vtable=native_path.vtable;
+ entry.widget_layer=widget?widget->layer:0;
+ if(widget)entry.widget_raw=widget->raw_radii;
  entry.rect=rect;entry.radii=shape.radii;entry.strength=shape.curve;
  return &entry.geometry;
 }
@@ -668,13 +751,33 @@ static bool owned_menu_clip(const home_menu_curve::Clip&clip){
  if(!curve_ready||!shortcut_scene_active||!shortcut_scene_active()){++menu_curve_trace.inactive;return false;}
  uint64_t generation=curve_generation();if(!generation)return false;++menu_curve_trace.checks;
  struct Entry {uint64_t generation;home_menu_curve::Clip clip;bool result;};static thread_local Entry entries[16]{};static thread_local unsigned tick;
- for(const auto&e:entries)if(e.generation==generation&&!memcmp(&e.clip,&clip,sizeof(clip))){++menu_curve_trace.cached;return e.result;}
+ for(const auto&e:entries)if(e.generation==generation&&!__builtin_memcmp(&e.clip,&clip,sizeof(clip))){++menu_curve_trace.cached;return e.result;}
  bool match=curve_matches(&clip)==1;entries[tick++&15]={generation,clip,match};if(!match)++menu_curve_trace.rejected;return match;
 }
 
 static ContinuousGeometry* rounded_superellipse(const Rect4&rect,const home_shape::Radii&raw){
  auto&replacement=curve_geometries[curve_geometry_tick++&31];replacement={engine+kMenuContinuousVtable,{rect.left,rect.top,rect.right,rect.bottom},raw};
  return &replacement;
+}
+// A DlPath is still the stable identity across display-list recording and
+// replay. FillPathGeometry, however, loses the rounded clip parameters that
+// Impeller transfers to the composed texture on Restore. Supply the verified
+// typed geometry at consumption time, including for cached display lists.
+static bool widget_sdf_ready;
+static uint64_t widget_sdf_clips;
+static bool widget_sdf_shape(const DesktopContour& shape){
+ const auto& r=shape.radii;
+ return widget_sdf_ready&&active_material_mode()==1&&shape.continuous&&shape.curve==100&&
+        r.tl.x>0&&r.tl.x==r.tl.y&&r.tl.x==r.tr.x&&r.tl.x==r.tr.y&&
+        r.tl.x==r.bl.x&&r.tl.x==r.bl.y&&r.tl.x==r.br.x&&r.tl.x==r.br.y;
+}
+static void* widget_sdf_geometry(const Rect4& rect,const DesktopContour& shape){
+ if(!widget_sdf_shape(shape))return nullptr;
+ __atomic_add_fetch(&widget_sdf_clips,1,__ATOMIC_RELAXED);
+ return rounded_superellipse(rect,shape.radii);
+}
+extern "C" __attribute__((visibility("default"))) uint64_t mi_home_widget_sdf_status(){
+ return (__atomic_load_n(&widget_sdf_clips,__ATOMIC_RELAXED)<<1)|uint64_t(widget_sdf_ready);
 }
 static void* continuous_geometry(const Rect4&rect,const home_shape::Radii&raw,const home_menu_curve::Clip&clip,unsigned operation){
  auto* replacement=rounded_superellipse(rect,raw);
@@ -683,13 +786,18 @@ static void* continuous_geometry(const Rect4&rect,const home_shape::Radii&raw,co
 static void* desktop_clip(void* original,const ClipRecord&clip,const DesktopContour&shape,bool nativeMaterial){
  const auto& rect=clip.local_rect;
  const auto& r=shape.radii;
- const bool uniform=!memcmp(&r.tl,&r.tr,sizeof(r.tl))&&!memcmp(&r.tl,&r.bl,sizeof(r.tl))&&
-                    !memcmp(&r.tl,&r.br,sizeof(r.tl));
- if(shape.continuous||!uniform){
+ // The path already carries all four radii. Only the fallback needs to
+ // classify uniform corners when the continuous outline is available.
+ if(shape.continuous)
   if(void* path=native_contour_path(rect,shape))return path;
+ const bool uniform=!__builtin_memcmp(&r.tl,&r.tr,sizeof(r.tl))&&!__builtin_memcmp(&r.tl,&r.bl,sizeof(r.tl))&&
+                    !__builtin_memcmp(&r.tl,&r.br,sizeof(r.tl));
+ if(!uniform){
+  if(!shape.continuous)
+   if(void* path=native_contour_path(rect,shape))return path;
   // An engine without the validated path ABI can still let the shader own
   // liquid coverage. Preserve native nonuniform geometry on unsupported ROMs.
-  if(!uniform&&nativeMaterial)return original;
+  if(nativeMaterial)return original;
  }
  auto& replacement=rounded_geometries[rounded_geometry_tick++&31];
  const bool shaderClip=shape.continuous&&!nativeMaterial;
@@ -710,11 +818,204 @@ static void report_widget_contour(const ClipRecord& clip,const DesktopContour& s
  const bool first=__atomic_add_fetch(&widget_native_clips,1,__ATOMIC_RELAXED)==1;
  if(first&&report_desktop_glass)report_desktop_glass();
 }
+// A DlCanvas can record the clip for later playback. At playback the
+// ApplyClip stack (and thus its retained widget ID) may already be gone.
+// Submit the Glasmio path while both ownership and the unscaled radii exist.
+using CanvasPath=void(*)(void*,const void*,unsigned,bool);
+static CanvasPath canvas_path;
+static void *canvas_round_original,*canvas_super_original;
+static uint64_t widget_path_submissions;
+static unsigned widget_path_routes;
+extern "C" __attribute__((visibility("default"))) uint64_t mi_home_widget_path_status(uint64_t* layers){
+ *layers=__atomic_load_n(&widget_layer_draws,__ATOMIC_RELAXED);
+ return (__atomic_load_n(&widget_path_submissions,__ATOMIC_RELAXED)<<2)|
+        __atomic_load_n(&widget_path_routes,__ATOMIC_ACQUIRE);
+}
+// A DisplayList copies DlPath's shared object and control block. Keep one
+// reference per entry so allocator reuse cannot alias a stale recording.
+// Store no canvas, matrix, or Dart pointer; those belong to a single pass.
+struct SubmittedClip {ClipRecord clip;DesktopContour shape;Pair path;};
+static pthread_mutex_t widget_path_mutex=PTHREAD_MUTEX_INITIALIZER;
+static SubmittedClip recorded_paths[128]{};
+static home_role_cache::PointerIndex<128,256> recorded_by_path;
+static home_role_cache::ObjectIndex<128,256,uint64_t> recorded_by_layer;
+// Every Path clip reaches replay, including paths unrelated to widgets.
+// Publish only bucket occupancy for lock-free rejection. All positive hits
+// still verify both shared_ptr identities under the recording mutex.
+static unsigned char widget_path_counts[256]{};
+static unsigned widget_path_bucket(const void* object){
+ const uintptr_t bits=reinterpret_cast<uintptr_t>(object)>>4;
+ return (bits^(bits>>11)^(bits>>22))&255;
+}
+static void change_widget_path_count(unsigned bucket,int delta){
+ // Writers are serialized by widget_path_mutex (at most 128 entries).
+ auto& count=widget_path_counts[bucket];
+ __atomic_store_n(&count,__atomic_load_n(&count,__ATOMIC_RELAXED)+delta,__ATOMIC_RELEASE);
+}
+static unsigned recording_cursor;
+static uint64_t widget_replays,widget_restyled,widget_filter_contours,widget_scene_contours;
+static uint64_t widget_scene_material,widget_clip_material,widget_anonymous_material,
+                widget_role_misses,widget_cached_no_clip,widget_resized;
+extern "C" __attribute__((visibility("default"))) void mi_home_widget_material_counts(uint64_t* counts){
+ unsigned i=0;
+ for(auto* value:{&widget_scene_material,&widget_clip_material,&widget_anonymous_material,
+                  &widget_role_misses,&widget_cached_no_clip,&widget_resized})
+  counts[i++]=__atomic_load_n(value,__ATOMIC_RELAXED);
+}
+extern "C" __attribute__((visibility("default"))) void mi_home_widget_replays(uint64_t* counts){
+ counts[0]=__atomic_load_n(&widget_replays,__ATOMIC_RELAXED);
+ counts[1]=__atomic_load_n(&widget_restyled,__ATOMIC_RELAXED);
+ counts[2]=__atomic_load_n(&widget_filter_contours,__ATOMIC_RELAXED);
+ counts[3]=__atomic_load_n(&widget_scene_contours,__ATOMIC_RELAXED);
+}
+static Pair path_identity(const void* path){
+ Pair result{};
+ memcpy(&result,static_cast<const unsigned char*>(path)+sizeof(uintptr_t),sizeof(result));
+ return result;
+}
+static bool widget_recording(SubmittedClip& item,bool publish){
+ if(!item.path.object||!item.path.control)return false;
+ const unsigned bucket=widget_path_bucket(item.path.object);
+ if(!publish&&!__atomic_load_n(&widget_path_counts[bucket],__ATOMIC_ACQUIRE))return false;
+ Pair retired{};
+ pthread_mutex_lock(&widget_path_mutex);
+ const unsigned match=recorded_by_path.find(item.path.object,[&](unsigned i,const void* object){
+  const auto& path=recorded_paths[i].path;
+  return path.object==object&&path.control==item.path.control;
+ });
+ if(match<128){
+  auto& saved=recorded_paths[match];
+  if(publish)saved.clip.widget_role=item.clip.widget_role;
+  else item=saved;
+  pthread_mutex_unlock(&widget_path_mutex);
+  return true;
+ }
+ if(publish){
+  const unsigned i=recording_cursor++%128;
+  auto& slot=recorded_paths[i];
+  retired=slot.path;
+  home_engine_shared::retain(item.path);
+  recorded_by_path.replace(i,retired.object,item.path.object);
+  recorded_by_layer.replace(i,slot.clip.layer,item.clip.layer);
+  slot=item;
+  const unsigned old=widget_path_bucket(retired.object);
+  if(!retired.object||old!=bucket){
+   change_widget_path_count(bucket,1);
+   if(retired.object)change_widget_path_count(old,-1);
+  }
+ }
+ pthread_mutex_unlock(&widget_path_mutex);
+ home_engine_shared::release(retired,release_owner());
+ return publish;
+}
+static void clear_widget_recordings(){
+ Pair retired[128]{};
+ pthread_mutex_lock(&widget_path_mutex);
+ for(unsigned i=0;i<128;i++){
+  retired[i]=recorded_paths[i].path;
+  recorded_paths[i]={};
+ }
+ recorded_by_path={};
+ recorded_by_layer={};
+ for(auto& count:widget_path_counts)__atomic_store_n(&count,0,__ATOMIC_RELEASE);
+ pthread_mutex_unlock(&widget_path_mutex);
+ for(auto& path:retired)home_engine_shared::release(path,release_owner());
+ __atomic_store_n(&square_folder_radius,0,__ATOMIC_RELEASE);
+}
+static bool recorded_widget_base(uint64_t id,const Rect4& local,ClipRecord& base){
+ const auto role=id&&widget_clip_role?widget_clip_role(id):0;
+ if(!role)return false;
+ unsigned selected=128;
+ pthread_mutex_lock(&widget_path_mutex);
+ recorded_by_layer.find(id,[&](unsigned i,uint64_t){
+  const auto& clip=recorded_paths[i].clip;
+  if(clip.layer!=id||clip.widget_role!=role||
+     fabsf(local.right-local.left-clip.local_w)>.05f||fabsf(local.bottom-local.top-clip.local_h)>.05f)return false;
+  if(selected<128&&__builtin_memcmp(&recorded_paths[selected].clip.raw_radii,&clip.raw_radii,sizeof(clip.raw_radii))){
+   selected=128;
+   return true; // Ambiguous contour, stop searching.
+  }
+  // Preserve the previous array order when several records agree.
+  if(selected==128||i>selected)selected=i;
+  return false;
+ });
+ if(selected<128)base=recorded_paths[selected].clip;
+ pthread_mutex_unlock(&widget_path_mutex);
+ return selected<128;
+}
+static bool submit_widget_clip(void* delegate,const void* value,unsigned op,bool aa){
+ if(!drawing_clip_layer||!canvas_path||!widget_clip_role||!value||op!=1||
+    !active_material_mode()||!use_widget_contour())return false;
+ const auto role=widget_clip_role(drawing_clip_layer);
+ if(!role)return false;
+ SubmittedClip submission{};
+ auto& c=submission.clip;
+ static_assert(sizeof(Rect4)==16&&sizeof(c.raw_radii)==32);
+ memcpy(&c.local_rect,value,sizeof(Rect4));
+ memcpy(&c.raw_radii,static_cast<const unsigned char*>(value)+sizeof(Rect4),sizeof(c.raw_radii));
+ c.local_w=c.local_rect.right-c.local_rect.left;
+ c.local_h=c.local_rect.bottom-c.local_rect.top;
+ if(!home_widget_clip::card(c.local_w,c.local_h,c.raw_radii))return false;
+ c.layer=drawing_clip_layer;
+ c.widget_role=role;
+ submission.shape=desktop_contour(c,__atomic_load_n(&folder_shape,__ATOMIC_ACQUIRE),role==2);
+ auto* path=static_cast<NativePathGeometry*>(native_contour_path(c.local_rect,submission.shape,&c));
+ if(!path)return false;
+ // The first word is DlPath's shared vtable. The dispatcher copies the
+ // backing path pair starting at +8 (verified by resolve_native_contour).
+ submission.path=path_identity(path->path);
+ if(!widget_recording(submission,true))return false;
+ canvas_path(delegate,path->path,op,aa);
+ if(__atomic_add_fetch(&widget_path_submissions,1,__ATOMIC_RELAXED)==1&&report_desktop_glass)
+  report_desktop_glass();
+ return true;
+}
+static void canvas_round(void* self,const void* rect,unsigned op,bool aa,bool image,unsigned corner){
+ if(!submit_widget_clip(self,rect,op,aa))
+  reinterpret_cast<decltype(&canvas_round)>(canvas_round_original)(self,rect,op,aa,image,corner);
+}
+static void canvas_super(void* self,const void* rect,unsigned op,bool aa,bool mask){
+ if(!submit_widget_clip(self,rect,op,aa))
+  reinterpret_cast<decltype(&canvas_super)>(canvas_super_original)(self,rect,op,aa,mask);
+}
+static void* replay_widget_path(void* canvas,void* geometry){
+  if(!widget_clip_role||!use_widget_contour())return geometry;
+  SubmittedClip saved{};
+  saved.path=path_identity(static_cast<unsigned char*>(geometry)+offsetof(NativePathGeometry,path));
+  if(!widget_recording(saved,false))return geometry;
+  auto c=saved.clip;
+  if(widget_clip_role(c.layer)!=c.widget_role)return geometry;
+  const auto shape=desktop_contour(c,__atomic_load_n(&folder_shape,__ATOMIC_ACQUIRE),c.widget_role==2);
+  // Recompute from unscaled radii. Never tessellate an updated polygon
+  // when the final clip can be expressed directly as a superellipse.
+  const bool changed=shape.curve!=saved.shape.curve||
+                     __builtin_memcmp(&shape.radii,&saved.shape.radii,sizeof(shape.radii));
+  if(auto* typed=widget_sdf_geometry(c.local_rect,shape))geometry=typed;
+  else if(changed){
+   auto* updated=native_contour_path(c.local_rect,shape);
+   if(!updated)return geometry;
+   geometry=updated;
+  }
+  if(changed)__atomic_add_fetch(&widget_restyled,1,__ATOMIC_RELAXED);
+  float m[16];
+  if(!matrix(canvas,m))return geometry;
+  c.tilted=home_folder_filter_space::needs_projection(m);
+  home_folder_filter_space::ProjectedFrame frame{};
+  if(!surface_frame(c.local_rect,m,c.tilted,frame))return geometry;
+  c.canvas=canvas;c.x=frame.x;c.y=frame.y;c.w=frame.width;c.h=frame.height;c.scale=frame.scale;
+  const auto& r=c.raw_radii;
+  c.radii={r.tl.x*c.scale,r.tr.x*c.scale,r.br.x*c.scale,r.bl.x*c.scale};
+  next_clip(true)=c;
+  __atomic_add_fetch(&widget_replays,1,__ATOMIC_RELAXED);
+  report_widget_contour(c,shape);
+  return geometry;
+}
 extern "C" __attribute__((visibility("hidden"))) void* mi_home_prepare_clip(void* canvas,void* geometry,unsigned operation){
  const auto mode=active_material_mode();
  if(!mode||!geometry)return geometry;
  const bool liquid=mode==1;
  uintptr_t vt=at<uintptr_t>(geometry,0);bool super=vt==engine+kVtRoundSuperellipse;
+ if(operation==1&&native_path.vtable&&vt==native_path.vtable)return replay_widget_path(canvas,geometry);
  const bool circular=widget_ellipse_vtable&&vt==engine+widget_ellipse_vtable;
  const bool rectangle=widget_rect_vtable&&vt==engine+widget_rect_vtable;
  if(!rectangle&&!circular&&!super&&vt!=engine+kVtRoundRect&&vt!=engine+kVtFillRoundRect)return geometry;
@@ -768,7 +1069,7 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_prepare_clip(void
  home_folder_filter_space::ProjectedFrame frame{};
  if(!surface_frame(rect,m,tilted,frame))return geometry;
  ClipRecord extra{};
- auto& c=rectangle?extra:clips[clip_tick++%32];
+ auto& c=rectangle?extra:next_clip();
  const float s=frame.scale;
  c={canvas,frame.x,frame.y,frame.width,frame.height,rect.right-rect.left,rect.bottom-rect.top,
     s,{radii.tl*s,radii.tr*s,radii.br*s,radii.bl*s},raw,super,rect,tilted};
@@ -781,7 +1082,16 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_prepare_clip(void
  unsigned curve=__atomic_load_n(&dock_curve_percent,__ATOMIC_ACQUIRE);
  const unsigned folderSettings=__atomic_load_n(&folder_shape,__ATOMIC_ACQUIRE);
  const bool widgetContourEnabled=!liquid||__atomic_load_n(&widget_glass_enabled,__ATOMIC_RELAXED);
- const unsigned nativeWidgetRole=!cutout&&!rectangle&&c.layer&&widget_clip_role?widget_clip_role(c.layer):0;
+ const unsigned nativeWidgetRole=widgetContourEnabled&&!cutout&&!rectangle&&c.layer&&widget_clip_role?widget_clip_role(c.layer):0;
+ if(nativeWidgetRole){
+  if(!home_widget_clip::card(c.local_w,c.local_h,raw))return geometry;
+  c.widget_role=nativeWidgetRole;
+  widget_clip_slots|=uint32_t(1)<<unsigned(&c-clips);
+  const auto shape=desktop_contour(c,folderSettings,nativeWidgetRole==2);
+  report_widget_contour(c,shape);
+  if(auto* typed=widget_sdf_geometry(c.local_rect,shape))return typed;
+  return desktop_clip(geometry,c,shape,true);
+ }
  // Default radii also need Glasmio coverage, including superellipse replays.
  if(!failed&&source_status&&cache_size){
   constexpr unsigned dock=1,largeFolder=2,folder=4,squareWidget=8,widget=16,other=32;
@@ -797,7 +1107,7 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_prepare_clip(void
    if((extentOnly?v.widget_extent:v.clip_key)!=key||
       fabsf(v.clip_rect[2]-v.clip_rect[0]-c.local_w)>.001f||
       fabsf(v.clip_rect[3]-v.clip_rect[1]-c.local_h)>.001f)return 0u;
-   const bool sameLocal=!memcmp(v.clip_rect,&rect,sizeof(rect));
+   const bool sameLocal=!__builtin_memcmp(v.clip_rect,&rect,sizeof(rect));
    const bool isWidget=v.owner==-16;
    if(extentOnly&&!isWidget)return 0u;
    const bool captureWidget=isWidget&&widget_snapshot_depth;
@@ -805,19 +1115,21 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_prepare_clip(void
    const bool sameCenter=fabsf(b[0]-c.x)<=2&&fabsf(b[1]-c.y)<=2;
    const bool sameExtent=fabsf(b[2]-c.w)<=2&&fabsf(b[3]-c.h)<=2;
    const bool sameReplay=sameLocal&&v.canvas==canvas&&sameCenter&&(sameExtent||isWidget||v.folder);
-   const bool sameRadius=!memcmp(&v.clip_raw,&raw,sizeof(raw));
+   const bool sameRadius=!__builtin_memcmp(&v.clip_raw,&raw,sizeof(raw));
    // During a page swipe the retained Flutter clip moves in device space.
    // Match its inherited layer identity and native local contour. A shortcut
    // preview still uses its changed extent to identify the captured source.
-   const bool movingFolder=v.folder&&!v.interaction&&!v.folder_preview&&c.layer&&v.clip_layer==c.layer&&
-    sameLocal&&sameRadius&&(sameExtent||!(shortcut_scene_active&&shortcut_scene_active()));
+    const bool movingFolder=v.folder&&!v.interaction&&!v.folder_preview&&c.layer&&v.clip_layer==c.layer&&
+     sameLocal&&sameRadius&&(sameExtent||!(shortcut_scene_active&&shortcut_scene_active()));
+    const bool movingWidget=isWidget&&!cutout&&!rectangle&&c.layer&&v.clip_layer==c.layer&&
+     sameLocal&&sameRadius&&!v.circular_clip;
    const bool ownedCutout=extentOnly&&shortcut&&sameCenter&&sameExtent;
    // The widget's background host may clip the same frame with its own
    // radius. Only inherit a different contour for that exact canvas frame.
    if(!sameRadius&&!(extentOnly&&(ownedCutout||(sameLocal&&((sameReplay&&sameExtent)||captureWidget)))))return 0u;
    if(v.dock&&sameLocal&&
       ((v.canvas==canvas&&(uniform||sameReplay))||(c.layer&&v.clip_layer==c.layer)))return dock;
-   if(!sameReplay&&!movingFolder&&!ownedCutout&&!(captureWidget&&sameLocal)){
+    if(!sameReplay&&!movingFolder&&!movingWidget&&!ownedCutout&&!(captureWidget&&sameLocal)){
     if(!v.folder||v.interaction||v.folder_preview)return 0u;
     // The folder source can be captured before the menu backdrop exists.
     // Confirm the native folder's desktop frame, or its explicitly recorded
@@ -840,8 +1152,8 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_prepare_clip(void
    if(v.dock)return dock;
    if(v.folder)return v.large_folder?largeFolder:folder;
    if(isWidget){
-    if(widgetContour&&(widgetContour->circular_clip!=v.circular_clip||
-       memcmp(&widgetContour->clip_raw,&v.clip_raw,sizeof(v.clip_raw))))ambiguousWidgetContour=true;
+     if(widgetContour&&(widgetContour->circular_clip!=v.circular_clip||widgetContour->square_widget!=v.square_widget||
+       __builtin_memcmp(&widgetContour->clip_raw,&v.clip_raw,sizeof(v.clip_raw))))ambiguousWidgetContour=true;
     if(!sameRadius)interactionPath|=8;
     if(rectangle)interactionPath|=16;
     if(ownedCutout)interactionPath|=32;
@@ -880,40 +1192,53 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_prepare_clip(void
    if(ownedWidget){
     c.raw_radii=widgetContour->clip_raw;
     c.circular=widgetContour->circular_clip;
-    if(rectangle&&!cutout)clips[clip_tick++%32]=c;
+    if(rectangle&&!cutout)next_clip()=c;
    }
    const auto shape=desktop_contour(c,settings,roles==squareWidget);
-   if(ownedWidget&&nativeWidgetRole)report_widget_contour(nativeClip,shape);
-   return desktop_clip(geometry,nativeClip,shape,!liquid||(ownedWidget&&nativeWidgetRole));
+   if(ownedWidget&&!cutout){
+    if(auto* typed=widget_sdf_geometry(nativeClip.local_rect,shape))return typed;
+   }
+   return desktop_clip(geometry,nativeClip,shape,!liquid||ownedWidget);
   }
   if(roles&(roles-1))++dock_clip_trace.ambiguous;
- }
- // A composited Flutter clip can belong to a widget with no backdrop at all.
- // Its verified native layer identity supplies ownership independently of glass.
- if(nativeWidgetRole){
-  const home_shape::Point corners[]={raw.tl,raw.tr,raw.br,raw.bl};
-  bool rounded=false,circle=fabsf(c.local_w-c.local_h)<.01f;
-  const float half_short=fminf(c.local_w,c.local_h)*.5f;
-  for(const auto& corner:corners){
-   rounded|=corner.x>0&&corner.y>0;
-   circle&=corner.x>=half_short-.01f&&corner.y>=half_short-.01f;
-  }
-  if(rounded&&!circle){
-   const auto shape=desktop_contour(c,folderSettings,nativeWidgetRole==2);
-   report_widget_contour(c,shape);
-   return desktop_clip(geometry,c,shape,true);
-  }
  }
  return geometry;
 }
 static const ClipRecord* clip_for(void* canvas,float x,float y,float w,float h,bool tilted=false,
-                                 const Rect4* intrinsic=nullptr){
+                                 const Rect4* intrinsic=nullptr,bool widgetOnly=false,uint64_t expected=0){
  const ClipRecord* approximate=nullptr;
+ auto matches=[&](const ClipRecord& c){
+  return c.canvas==canvas&&c.tilted==tilted&&fabsf(c.w-w)<2&&fabsf(c.h-h)<2&&
+         fabsf(c.x-x)<2&&fabsf(c.y-y)<2;
+ };
+ if(widgetOnly){
+  if(!widget_clip_slots)return nullptr;
+  // Rotate the newest slot to bit 31. Examine only live widget clips, in
+  // replay order, and keep checking for conflicting owners after a match.
+  const unsigned pivot=clip_tick%32;
+  uint32_t bits=(widget_clip_slots>>pivot)|(widget_clip_slots<<((32-pivot)%32));
+  while(bits){
+   const unsigned bit=31u-__builtin_clz(bits);
+   bits^=uint32_t(1)<<bit;
+   const auto& c=clips[(pivot+bit)%32];
+   if(!matches(c))continue;
+   // Clip and filter can use different local origins. The transformed
+   // frame above must still agree, as must the unscaled card extent.
+   const bool sameSize=intrinsic&&c.scale>0&&
+    fabsf(intrinsic->right-intrinsic->left-c.local_w)*c.scale<2&&
+    fabsf(intrinsic->bottom-intrinsic->top-c.local_h)*c.scale<2;
+   if(c.widget_role&&(!expected||expected==c.layer)&&sameSize&&
+      widget_clip_role&&widget_clip_role(c.layer)==c.widget_role){
+    if(approximate&&approximate->layer!=c.layer)return nullptr;
+    if(!approximate)approximate=&c;
+   }
+  }
+  return approximate;
+ }
  for(unsigned i=0;i<32&&i<clip_tick;i++){
   const auto& c=clips[(clip_tick-i-1)%32];
-  if(c.canvas!=canvas||c.tilted!=tilted||!(fabsf(c.w-w)<2&&fabsf(c.h-h)<2&&
-     fabsf(c.x-x)<2&&fabsf(c.y-y)<2))continue;
-  if(!intrinsic||!memcmp(intrinsic,&c.local_rect,sizeof(*intrinsic)))return &c;
+  if(!matches(c))continue;
+  if(!intrinsic||!__builtin_memcmp(intrinsic,&c.local_rect,sizeof(*intrinsic)))return &c;
   if(!approximate)approximate=&c;
  }
  return approximate;
@@ -1036,7 +1361,7 @@ static unsigned known_folder_material(void*original,const ClipRecord& clip){
   const bool same_contour=!v.interaction&&!v.folder_preview&&v.typed_folder_role&&v.clip_key&&
    !(fabsf(v.clip_rect[2]-v.clip_rect[0]-clip.local_w)>.05f||
      fabsf(v.clip_rect[3]-v.clip_rect[1]-clip.local_h)>.05f||
-     memcmp(&v.clip_raw,&clip.raw_radii,sizeof(v.clip_raw)));
+     __builtin_memcmp(&v.clip_raw,&clip.raw_radii,sizeof(v.clip_raw)));
   if(matched&&(!same_contour||(roles&v.typed_folder_role)==v.typed_folder_role))continue;
   if(!reinterpret_cast<bool(*)(void*,void*)>(engine+kNativeGlassEquals)(v.canonical.object,original))continue;
   matched=true;
@@ -1074,10 +1399,12 @@ static bool apply_shape(Material& material,const ClipRecord& original){
  float* u=material.uniforms;
  u[kHome_dockCurve]=0;
  const bool widget=material.owner==-16;
+ bool widgetEdge=false;
  const unsigned folderShape=(material.large_folder||widget)?
   __atomic_load_n(&folder_shape,__ATOMIC_ACQUIRE):default_folder_shape;
  material.folder_config=folderShape;
  if(widget||material.folder||material.dock){
+  material.aligned_square=widget&&material.square_widget&&__atomic_load_n(&square_folder_radius,__ATOMIC_ACQUIRE);
   const auto settings=material.dock?
    dock_settings():folderShape;
   const auto shape=desktop_contour(original,settings,material.square_widget);
@@ -1086,31 +1413,46 @@ static bool apply_shape(Material& material,const ClipRecord& original){
   adjusted.radii={shape.radii.tl.x*original.scale,shape.radii.tr.x*original.scale,
                   shape.radii.br.x*original.scale,shape.radii.bl.x*original.scale};
   if(!original.circular){
-   // Desktop roles need only four aspect ratios, not Impeller's octants.
    u[kHome_dockCurve]=1+shape.curve*.01f;
-   const home_shape::Point radii[]={shape.radii.tl,shape.radii.tr,shape.radii.br,shape.radii.bl};
-   for(unsigned j=0;j<4;++j)
-    u[kHome_nativeClipParameters+j]=radii[j].x>0?radii[j].y/radii[j].x:0.f;
-   material.shape_ready=false;
+   widgetEdge=widget&&widget_sdf_shape(shape);
+   if(!widgetEdge){
+    u[kHome_nativeClipInfo+1]=0;
+    const home_shape::Point radii[]={shape.radii.tl,shape.radii.tr,shape.radii.br,shape.radii.bl};
+    for(unsigned j=0;j<4;++j)
+     u[kHome_nativeClipParameters+j]=radii[j].x>0?radii[j].y/radii[j].x:0.f;
+    material.shape_ready=false;
+   }
   }
  }
  const ClipRecord&c=adjusted;
  for(unsigned i=0;i<4;i++)u[kHome_cornerRadii+i]=reinterpret_cast<const float*>(&c.radii)[i];
  u[kHome_nativeClipInfo]=c.super?1:0;u[kHome_nativeClipInfo+2]=c.scale;
- if(!c.super||u[kHome_dockCurve]>0)return true;
- if(!material.shape_ready||material.local_width!=c.local_w||material.local_height!=c.local_h||memcmp(&material.radii,&c.raw_radii,sizeof(c.raw_radii))){
+ // For equal-radius widgets retain Glasmio optics but use the compositing
+ // clip's own octants for the rim. Cache by logical size and radii only.
+ if(!c.super||(u[kHome_dockCurve]>0&&!widgetEdge))return true;
+ if(!material.shape_ready||material.local_width!=c.local_w||material.local_height!=c.local_h||__builtin_memcmp(&material.radii,&c.raw_radii,sizeof(c.raw_radii))){
   home_shape::Rect rect{0,0,c.local_w,c.local_h};home_shape::Parameters params{};
   reinterpret_cast<void(*)(void*,const void*,const void*)>(engine+kEngineMakeSuperellipse)(&params,&rect,&c.raw_radii);
   const float* raw=reinterpret_cast<const float*>(&params);
-  for(unsigned i=0;i<104;i++)if(!isfinite(raw[i]))return false;
-  home_shape::pack(u+kHome_nativeClipParameters,params);u[kHome_nativeClipInfo+1]=params.same?1:0;
+  bool valid=true;
+  for(unsigned i=0;i<104;i++)if(!isfinite(raw[i])){valid=false;break;}
+  if(widgetEdge&&(!valid||!params.same)){
+   // Preserve the glass and its fill even if this engine declines symmetry.
+   u[kHome_nativeClipInfo+1]=0;
+   for(unsigned j=0;j<4;++j)u[kHome_nativeClipParameters+j]=1;
+  }else{
+   if(!valid)return false;
+   home_shape::pack(u+kHome_nativeClipParameters,params);
+   u[kHome_nativeClipInfo+1]=widgetEdge?-1:(params.same?1:0);
+  }
   material.local_width=c.local_w;material.local_height=c.local_h;material.radii=c.raw_radii;material.shape_ready=true;
  }
  return true;
 }
 static void refresh_widget_shape(Material& material){
  if(material.circular_clip||!material.clip_key||
-    material.folder_config==__atomic_load_n(&folder_shape,__ATOMIC_ACQUIRE)||
+     (material.folder_config==__atomic_load_n(&folder_shape,__ATOMIC_ACQUIRE)&&
+      (!material.square_widget||material.aligned_square||!__atomic_load_n(&square_folder_radius,__ATOMIC_ACQUIRE)))||
     !(material.world_scale>0.f))return;
  ClipRecord clip{};
  memcpy(&clip.local_rect,material.clip_rect,sizeof(clip.local_rect));
@@ -1147,6 +1489,7 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
  bool classic=classic_type&&scoped_role==4; // Menu reveal only; other Classic passes stay native.
  if(classic)++reveal_stats.matched;
  if(!glass&&!classic&&!composed)return original;
+ HomeGlassTrace timing("LT.home.choose");
  if(!copy_bindings(&semantic,&semantic_revision))return original;if(trace)trace->stage=2;
  float m[16];if(!matrix(canvas,m))return original;
  float scale=hypotf(m[0],m[1]);
@@ -1194,30 +1537,64 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
  // desktop material while both can be replayed in one frame.
  if(folderPreview)layer_id=clip->large_folder_source;
  const unsigned scene_folder=layer_id&&glass&&!folderPreview&&folder_scene_role?folder_scene_role(layer_id):0;
+ // The same SaveLayer can test dock, widget and folder ownership. Read
+ // each registry result at most once here, never across calls or frames.
+ bool exactKnown=false;
+ unsigned exactValue=0;
+ const auto readExact=[&](){
+  if(!exactKnown){
+   exactValue=exact_filter_roles?exact_filter_roles(original):0u;
+   exactKnown=true;
+  }
+  return exactValue;
+ };
  auto& layerIndex=folderPreview?material_by_preview:material_by_layer;
  // A search SaveLayer can lose its backdrop ID when replayed. Only a
  // unique, exact native search owner may use this separate cache slot.
+ const unsigned anonymousRole=!layer_id&&glass?readExact():0u;
  const bool anonymousSearch=!layer_id&&glass&&liquid&&clip&&!clip->circular&&
-    !widget_snapshot_depth&&exact_filter_roles&&exact_filter_roles(original)==2u;
- const unsigned resident=layer_id?layerIndex.find(layer_id,[](unsigned i,uint64_t id){return cache[i].layer==id; }):(anonymousSearch?unkeyed_search_slot:unkeyed_dock_slot);
+    !widget_snapshot_depth&&anonymousRole==2u;
+ // Some display lists omit the backdrop ID. Keep those materials in a
+ // separate index keyed by the verified outer clip, never by screen bounds.
+ const auto liveWidgetClip=[&]()->const ClipRecord*{
+  if(!glass||!liquid||!widgetContourEnabled||scene_folder||folderPreview||anonymousSearch)return nullptr;
+  const float* b=&at<float>(original,8);
+  const Rect4 local{b[0],b[1],b[0]+b[2],b[1]+b[3]};
+  return clip_for(canvas,x,y,width,height,tilted_widget,&local,true);
+ };
+ const auto* anonymousClip=!layer_id?liveWidgetClip():nullptr;
+ const auto anonymousWidget=anonymousClip?
+  home_surface_role::widget_material(0,anonymousRole,anonymousClip->widget_role):0;
+ const uint64_t anonymousKey=anonymousWidget?anonymousClip->layer:0;
+ const unsigned resident=anonymousKey?anonymous_widgets.find(anonymousKey,[](unsigned i,uint64_t id){
+   // The same clip can paint twice before the first replay releases its
+   // uniforms. Use another free slot until that pass has finished.
+   return cache[i].anonymous_widget_layer==id&&!cache[i].live;
+  }):layer_id?layerIndex.find(layer_id,[](unsigned i,uint64_t id){return cache[i].layer==id; }):(anonymousSearch?unkeyed_search_slot:unkeyed_dock_slot);
  Material* material=resident<cache_size?&cache[resident]:nullptr;
  // A SaveLayer can be anonymous. Never borrow another filter's identity
  // or put a fake ID into the shared folder/widget layer map.
  bool verifiedDock=false;
- if(glass&&!anonymousSearch&&!folderPreview&&!scene_folder&&!widget_snapshot_depth&&semantic.has_hotseat&&
+ if(glass&&!anonymousSearch&&!anonymousWidget&&!folderPreview&&!scene_folder&&semantic.has_hotseat&&
     (!layer_id||!material||!material->dock)){
   const float vw=semantic.viewport[0],vh=semantic.viewport[1];
   const bool inRow=!projected&&width>height&&y>vh*.5f&&fabsf(x-vw*.5f)<scale;
-  if(!layer_id||inRow){
-   const auto exact=exact_filter_roles?exact_filter_roles(original):0u;
-   const bool measured=!exact&&inRow&&clip&&!clip->circular&&matches_dock_backdrop&&
+  // Shortcut capture can change the canvas origin, layer ID and density.
+  // Only the typed hotseat producer survives those changes. Never infer
+  // ownership from the rectangle of a captured widget or shortcut panel.
+  if(!layer_id||inRow||widget_snapshot_depth||(shortcut_scene_active&&shortcut_scene_active())){
+   const auto exact=layer_id?readExact():anonymousRole;
+   const bool measured=!widget_snapshot_depth&&!exact&&inRow&&clip&&!clip->circular&&matches_dock_backdrop&&
      matches_dock_backdrop(semantic.hotseat.id,vw,vh,x,y,width,height,scale);
-   verifiedDock=home_dock::confirms_backdrop(exact,measured);
+   verifiedDock=home_dock::confirms_backdrop(exact,measured,widget_snapshot_depth!=0);
    if(verifiedDock&&!( __atomic_load_n(&surface_policy,__ATOMIC_RELAXED)&1)){surface_event(2);return nullptr;}
    if(verifiedDock&&measured)surface_event(2048);
   }
  }
- if(anonymousSearch){
+ if(anonymousWidget){
+  if(material&&material->owner!=-16)return original;
+  clip=anonymousClip;
+ }else if(anonymousSearch){
   if(material&&(!material->search||material->live))return original;
  }else if(!layer_id){
   if(!verifiedDock)return original;
@@ -1237,7 +1614,38 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
  }
  const unsigned widget_epoch=widget_filter_epoch?widget_filter_epoch():0;
  const unsigned folder_epoch=folder_filter_epoch?folder_filter_epoch():0;
+ unsigned widgetEvidence=anonymousWidget;
+ if(glass&&liquid&&widgetContourEnabled&&layer_id&&!verifiedDock&&!scene_folder&&!folderPreview&&
+    (!material||material->widget_epoch!=widget_epoch||material->widget_filter!=original)&&
+    (!material||material->owner==-16||(material->folder&&!material->typed_folder_role&&!material->interaction))){
+  const auto scene=widget_scene_role?widget_scene_role(layer_id):0;
+  const auto* live=scene?nullptr:liveWidgetClip();
+  if(scene||live){
+   const auto exact=readExact();
+   widgetEvidence=home_surface_role::widget_material(scene,exact,live?live->widget_role:0);
+   if(widgetEvidence){
+    if(live)clip=live;
+    first_glass_event(scene?widget_scene_material:widget_clip_material);
+   }
+  }
+ }
  ClipRecord retainedClip;
+ bool roleKnown=false;
+ int roleValue=0;
+ const auto readRole=[&](){
+  if(!roleKnown){
+   if(exactValue)roleValue=int(home_surface_role::resolved(exactValue,0));
+   else if(!exactKnown&&filter_role_with_exact&&exact_filter_roles){
+    // Only this SaveLayer may reuse the mask. Keep exact-only probes
+    // cheap and the legacy two-call path available for older role libraries.
+    roleValue=filter_role_with_exact(original,&exactValue);
+    exactKnown=true;
+   }
+   else if(filter_role)roleValue=filter_role(original);
+   roleKnown=true;
+  }
+  return roleValue;
+ };
  auto useContour=[&](const home_shape::Radii& raw,bool circular,const Rect4& local){
   retainedClip={canvas,x,y,width,height,local.right-local.left,local.bottom-local.top,scale,
     {raw.tl.x*scale,raw.tr.x*scale,raw.br.x*scale,raw.bl.x*scale},
@@ -1245,9 +1653,21 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   clip=&retainedClip;
  };
  auto useWidgetContour=[&](const Material& source,const Rect4& local){
-  useContour(source.clip_raw,source.circular_clip,local);
+   useContour(source.clip_raw,source.circular_clip,local);
+   retainedClip.layer=source.clip_layer;
  };
  const bool animated_dock_transform=glass&&(projected||fabsf(m[5]-scale)>.001f);
+ if(!clip&&verifiedDock&&!material&&last_dock_contour<cache_size){
+  const auto& src=cache[last_dock_contour];
+  if(src.dock&&src.owner==semantic.hotseat.id&&src.clip_key&&src.canonical.object){
+   const float* b=&at<float>(original,8);
+   const Rect4 local{b[0],b[1],b[0]+b[2],b[1]+b[3]};
+   Rect4 recorded{};memcpy(&recorded,src.clip_rect,sizeof(recorded));
+   if(aligned_rect(local,recorded)&&
+      reinterpret_cast<bool(*)(void*,void*)>(engine+kNativeGlassEquals)(src.canonical.object,original))
+    useContour(src.clip_raw,false,local);
+  }
+ }
  if(!clip&&material&&((projected&&material->folder)||material->dock)&&!material->interaction&&
     !material->folder_preview&&material->clip_key){
   const float* bounds=&at<float>(original,8);
@@ -1276,28 +1696,32 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   material->folder_epoch=folder_epoch;
   material->folder_geometry_revision=++folder_geometry_revision;
   material->square_widget=material->clock_widget=material->circular_clip=false;
-  material->widget_filter=material->widget_replacement_source=nullptr;
-  if(glass_request_frame)glass_request_frame();
+  material->widget_filter=nullptr;
+  set_widget_source(material,nullptr);
+  contour_requests.once(canvas,glass_request_frame);
  }
  unsigned capturedWidgetRole=0;
- if(glass&&!scene_folder&&widget_snapshot_depth&&widgetContourEnabled){
+ if(glass&&!verifiedDock&&!scene_folder&&!folderPreview&&widgetContourEnabled&&
+    (widget_snapshot_depth||(!clip&&!material&&layer_id))){
   const float* bounds=&at<float>(original,8);
   const home_shape::Rect local{bounds[0],bounds[1],bounds[0]+bounds[2],bounds[1]+bounds[3]};
   home_widget_snapshot::Contour contour{};
   pthread_mutex_lock(&widget_anchor_mutex);
+  widget_anchors.viewport(semantic.viewport[0],semantic.viewport[1]);
   const bool matched=widget_anchors.lookup_contour(layer_id,local,contour);
   pthread_mutex_unlock(&widget_anchor_mutex);
   // An image can raster on a different worker. That worker has its own
   // material bank, so use the source's layer identity and intrinsic bounds.
-  if(matched&&(!material||material->owner==-16)){
+  if(matched&&(!material||material->owner==-16)&&
+     (widget_snapshot_depth||widgetEvidence||(filter_role&&home_surface_role::widget(readRole())))){
    capturedWidgetRole=contour.role;
    useContour(contour.radii,contour.circular,{local.left,local.top,local.right,local.bottom});
   }
  }
  if(material&&glass&&!scene_folder&&material->folder&&!material->folder_preview&&!material->interaction&&
-    material->widget_epoch!=widget_epoch){
+     (material->widget_epoch!=widget_epoch||widgetEvidence)){
   material->widget_epoch=widget_epoch;
-  const auto role=filter_role?filter_role(original):0;
+  const auto role=widgetEvidence?widgetEvidence:readRole();
   if(home_surface_role::widget(role)){
    if(material->typed_folder_role)++folder_geometry_revision;
    material->typed_folder_role=0;
@@ -1306,15 +1730,55 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
    material->clock_widget=(role&home_surface_role::kClockWidget)!=0;
   }
  }
+ // A nested background clip can follow the real card on the same canvas.
+ // Prefer the verified outer layer over an equal-sized internal decoration
+ // or an older retained material, only after confirming a widget filter.
+ auto preferWidgetClip=[&](){
+  const float* b=&at<float>(original,8);
+  const Rect4 local{b[0],b[1],b[0]+b[2],b[1]+b[3]};
+  if(clip&&clip->widget_role&&material&&clip->layer==material->clip_layer&&
+     widget_clip_role&&widget_clip_role(clip->layer)==clip->widget_role&&aligned_rect(local,clip->local_rect))return true;
+  const auto expected=widget_scene_clip&&layer_id?widget_scene_clip(layer_id):0;
+  if(clip&&clip->widget_role)clip=nullptr;
+  if(const auto* live=clip_for(canvas,x,y,width,height,tilted_widget,&local,true,expected)){
+   if(aligned_rect(local,live->local_rect))clip=live;
+   else{
+    useContour(live->raw_radii,false,local);
+    retainedClip.layer=live->layer;
+    retainedClip.widget_role=live->widget_role;
+   }
+   return true;
+  }
+  if(capturedWidgetRole||!expected)return false;
+  if(material&&material->clip_layer==expected&&material->clip_key&&
+     !__builtin_memcmp(material->clip_rect,&local,sizeof(local))){
+   useWidgetContour(*material,local);
+   retainedClip.widget_role=widget_clip_role?widget_clip_role(expected):0;
+   return true;
+  }
+  // A separate SaveLayer canvas has no parent clip stack. Only the unique
+  // backdrop/clip pair of this widget may carry geometry across canvases.
+  ClipRecord base{};
+  if(recorded_widget_base(expected,local,base)){
+   useContour(base.raw_radii,false,local);
+   retainedClip.layer=base.layer;
+   retainedClip.widget_role=base.widget_role;
+   __atomic_add_fetch(&widget_scene_contours,1,__ATOMIC_RELAXED);
+   return true;
+  }
+  return false;
+ };
  if(material&&material->owner==-16){
-  material->widget_replacement_source=nullptr;
+  set_widget_source(material,nullptr);
   if(!glass||!widgetContourEnabled)return original;
   if(material->widget_filter!=original||material->widget_epoch!=widget_epoch){
-   const int role=capturedWidgetRole?capturedWidgetRole:filter_role?filter_role(original):0;
+   const int role=widgetEvidence?widgetEvidence:capturedWidgetRole?capturedWidgetRole:readRole();
    // The display list can replace its native clone while keeping its layer.
    // Use the retained canonical filter to confirm a role-cache miss.
    if(!home_surface_role::widget(role)&&(role||!material->canonical.object||
-      !reinterpret_cast<bool(*)(void*,void*)>(engine+kNativeGlassEquals)(material->canonical.object,original)))return original;
+      !reinterpret_cast<bool(*)(void*,void*)>(engine+kNativeGlassEquals)(material->canonical.object,original))){
+    first_glass_event(widget_role_misses);return original;
+   }
    material->widget_filter=original;
    material->widget_epoch=widget_epoch;
    if(home_surface_role::widget(role)){
@@ -1325,13 +1789,31 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   // A cached or pressed widget can replay its filter on a canvas with a
   // different outer clip. The same retained layer and local glass rectangle
   // still identify its contour. Keep the configured shape in the replay.
-  if(material->clip_key&&!capturedWidgetRole){
+  if(!preferWidgetClip()&&material->clip_key&&!capturedWidgetRole){
    const float* bounds=&at<float>(original,8);
    const Rect4 local{bounds[0],bounds[1],bounds[0]+bounds[2],bounds[1]+bounds[3]};
    Rect4 stored{};memcpy(&stored,material->clip_rect,sizeof(stored));
-   if(aligned_rect(local,stored)&&(!clip||(aligned_rect(clip->local_rect,stored)&&
-      (clip->circular!=material->circular_clip||memcmp(&clip->raw_radii,&material->clip_raw,sizeof(clip->raw_radii)))))){
+   if(aligned_rect(local,stored)&&(!clip||!aligned_rect(clip->local_rect,stored)||
+      clip->circular!=material->circular_clip||__builtin_memcmp(&clip->raw_radii,&material->clip_raw,sizeof(clip->raw_radii)))){
     useWidgetContour(*material,local);
+   }
+   if(!clip&&layer_id&&liquid){
+    // A verified backdrop can be repainted at a different local origin
+    // or size without resubmitting its clip. Verify the current producer
+    // independently of clip registration before reusing the logical base.
+    const auto scene=widget_scene_role?widget_scene_role(layer_id):0;
+    const auto exact=readExact();
+    const bool confirmed=home_surface_role::widget_material(scene,exact,0)||
+                         home_surface_role::widget(home_surface_role::unique(exact));
+    const float w=local.right-local.left,h=local.bottom-local.top;
+    if(confirmed&&material->circular_clip&&fabsf(w-h)<.05f){
+     const float r=w*.5f;
+     useContour({{r,r},{r,r},{r,r},{r,r}},true,local);
+     retainedClip.layer=material->clip_layer;
+    }else if(confirmed&&!material->circular_clip&&home_widget_clip::card(w,h,material->clip_raw)){
+     useWidgetContour(*material,local);
+    }
+    if(clip)first_glass_event(widget_resized);
    }
   }
  }
@@ -1339,19 +1821,21 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   int owner_id=-1;bool dock=false,search=false,menu=false,transient=false;
   unsigned role=scoped_role;
   if(folderPreview)role=home_surface_role::kLargeFolder;
+  else if(widgetEvidence)role=widgetEvidence;
   else if(capturedWidgetRole)role=capturedWidgetRole;
   else if(scene_folder)role=scene_folder;
   else if(anonymousSearch)role=2;
   else if(verifiedDock)role=8;
-  else if(glass&&filter_role)role=filter_role(original);
+  else if(glass&&filter_role)role=readRole();
   unsigned typed_folder_role=0;
   if(glass&&!folderPreview){
    if(role==home_surface_role::kLargeFolder)typed_folder_role=role;
-   else if(role==1&&exact_filter_roles&&exact_filter_roles(original)==1)typed_folder_role=role;
+   else if(role==1&&readExact()==1)typed_folder_role=role;
   }
   const bool widget_role=home_surface_role::widget(role);
   if(glass&&widget_role){
    first_glass_event(widget_glass_matches);
+   preferWidgetClip();
    if(!clip&&(widget_snapshot_depth||(shortcut_scene_active&&shortcut_scene_active()))){
     const float* bounds=&at<float>(original,8);
     const Rect4 local{bounds[0],bounds[1],bounds[0]+bounds[2],bounds[1]+bounds[3]};
@@ -1364,7 +1848,7 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
      if(!aligned_rect(local,stored)||
         !reinterpret_cast<bool(*)(void*,void*)>(engine+kNativeGlassEquals)(candidate.canonical.object,original))return 0u;
      if(source&&(source->circular_clip!=candidate.circular_clip||
-        memcmp(&source->clip_raw,&candidate.clip_raw,sizeof(source->clip_raw))))ambiguous=true;
+        __builtin_memcmp(&source->clip_raw,&candidate.clip_raw,sizeof(source->clip_raw))))ambiguous=true;
      source=&candidate;
      return 0u;
     });
@@ -1372,6 +1856,17 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
      useWidgetContour(*source,local);
      if(!(__atomic_fetch_or(&interaction_contours,64u,__ATOMIC_RELAXED)&64u)&&report_desktop_glass)
       report_desktop_glass();
+    }
+   }
+   // Some SaveLayers are submitted without a clip on this canvas. Require
+   // a live, exact widget producer and the verified native radius reader.
+   if(!clip&&widgetContourEnabled&&native_radius_capable&&dock_density&&
+      (widgetEvidence||home_surface_role::unique(readExact())==role)){
+    const float* b=&at<float>(original,8);
+    home_shape::Radii raw{};
+    if(home_widget_clip::filter_base(b[2],b[3],at<float>(original,48),dock_density(),raw)){
+     useContour(raw,false,{b[0],b[1],b[0]+b[2],b[1]+b[3]});
+     __atomic_add_fetch(&widget_filter_contours,1,__ATOMIC_RELAXED);
     }
    }
    if(!clip)first_glass_event(widget_no_clip);
@@ -1405,8 +1900,8 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
     const auto candidates=material_by_clip.roles(key,[&](unsigned i,uint64_t id){
      const auto& previous=cache[i];
      if(previous.clip_key!=id||!previous.folder||previous.interaction||
-        memcmp(previous.clip_rect,&clip->local_rect,sizeof(clip->local_rect))||
-        memcmp(&previous.clip_raw,&clip->raw_radii,sizeof(clip->raw_radii))||
+        __builtin_memcmp(previous.clip_rect,&clip->local_rect,sizeof(clip->local_rect))||
+        __builtin_memcmp(&previous.clip_raw,&clip->raw_radii,sizeof(clip->raw_radii))||
         !equal_bounds(previous.scene_frame,sourceFrame))return 0u;
      return previous.large_folder?home_surface_role::kLargeFolder:1u;
     });
@@ -1450,6 +1945,7 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
    if(slot==128){++cache_rejections;return original;}
   }
   Material next{};
+  next.anonymous_widget_layer=anonymousKey;
   next.layer=layer_id;next.owner=owner_id;next.dock=dock;next.search=search;next.interaction=transient||!glass;next.menu=menu;
   next.folder_preview=folderPreview;
   next.folder=!dock&&!search&&!menu&&owner_id!=-16;next.offscreen=offscreen;
@@ -1471,12 +1967,14 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   retain_native_identity(next,original);
   material=&cache[slot];
   auto& oldIndex=material->folder_preview?material_by_preview:material_by_layer;
+  anonymous_widgets.replace(slot,material->anonymous_widget_layer,next.anonymous_widget_layer);
   oldIndex.replace(slot,material->layer,0);
   if(unkeyed_dock_slot==slot)unkeyed_dock_slot=~0u;
+  if(last_dock_contour==slot)last_dock_contour=~0u;
   if(unkeyed_search_slot==slot)unkeyed_search_slot=~0u;
   if(next.layer)layerIndex.replace(slot,0,next.layer);
   else if(next.search)unkeyed_search_slot=slot;
-  else unkeyed_dock_slot=slot;
+  else if(!anonymousKey)unkeyed_dock_slot=slot;
   material_by_uniforms.replace(slot,material->uniforms,next.uniforms);
   owned_filters.replace(2*slot,material->filter,next.filter);
   owned_filters.replace(2*slot+1,material->composed_filter,next.composed_filter);
@@ -1491,17 +1989,17 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   material->folder_geometry_revision=folder_geometry_revision;
   // ClipGeometry precedes the first role binding. Only request a second
   // frame for a new slot, never in the recycling/scrolling loop.
-  if(fresh&&!next.interaction&&glass_request_frame&&(next.folder||next.dock||next.owner==-16))
-   glass_request_frame();
+  if(fresh&&!next.interaction&&(next.folder||next.dock||next.owner==-16))
+   contour_requests.once(canvas,glass_request_frame);
  }else __atomic_add_fetch(&moving_hits,1,__ATOMIC_RELAXED);
  if(glass&&material->folder&&!material->folder_preview&&(scene_folder||filter_role)&&
     (material->folder_filter!=original||material->folder_epoch!=folder_epoch||
      material->folder_geometry_revision!=folder_geometry_revision||
      (scene_folder&&scene_folder!=material->typed_folder_role))){
-  auto role=scene_folder?scene_folder:filter_role(original);
+  auto role=scene_folder?scene_folder:readRole();
   if(clip&&!material->interaction){
    const auto typed=scene_folder||role==home_surface_role::kLargeFolder?role:
-     role==1&&exact_filter_roles&&exact_filter_roles(original)==1?1u:0u;
+     role==1&&readExact()==1?1u:0u;
    if(typed&&material->typed_folder_role!=typed){
     material->typed_folder_role=typed;
     ++folder_geometry_revision;
@@ -1513,15 +2011,14 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   }
   if(home_surface_role::folder(role)){
    const bool large=role==home_surface_role::kLargeFolder;
-   if(large&&!material->large_folder&&glass_request_frame)glass_request_frame();
+   if(large&&!material->large_folder)contour_requests.once(canvas,glass_request_frame);
    material->large_folder=large;
   }
   material->folder_filter=original;
   material->folder_epoch=folder_epoch;
   material->folder_geometry_revision=folder_geometry_revision;
  }
- if(material->dock&&!animated_dock_transform){
-  if(!observe_dock_paint){auto dock=dlopen(home_runtime_path("libliquidtab_home_dock_layout_v16.so"),RTLD_NOW|RTLD_NOLOAD);if(dock)observe_dock_paint=reinterpret_cast<decltype(observe_dock_paint)>(dlsym(dock,"mi_home_observe_dock_paint"));}
+ if(material->dock&&!animated_dock_transform&&!widget_snapshot_depth){
   if(observe_dock_paint){
    observe_dock_paint(x,y,width,height,scale,clip?clip->raw_radii.tl.x:-1);
    if(clip)surface_event(32);
@@ -1531,6 +2028,12 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
  // SaveLayer accepts a null backdrop. Preserve the layer, its foreground
  // icons and hit testing, including projected Dock replays during app exit.
  if(glass&&material->dock&&!(surfacePolicy&1)){surface_event(2);return nullptr;}
+ if(material->owner==-16){
+  // A snapshot can leave its uniforms in texture coordinates. Never feed
+  // those scaled values back into world_radius on the next SaveLayer.
+  if(!clip){first_glass_event(widget_cached_no_clip);return original;}
+  if(clip->widget_role)material->square_widget=clip->widget_role==2;
+ }
  if(glass&&material->offscreen){
   if(read_interactions()&&!interaction.source_active){
    int rebound=-1;
@@ -1572,11 +2075,14 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   widget_by_extent.replace(index,material->widget_extent,extent);
   material->clip_key=key;
   material->clip_layer=clip->layer;
+  if(material->dock&&!clip->circular&&clip!=&retainedClip&&!widget_snapshot_depth)
+   last_dock_contour=index;
   material->widget_extent=extent;
   memcpy(material->clip_rect,&clip->local_rect,16);material->clip_raw=clip->raw_radii;
   material->circular_clip=material->owner==-16&&clip->circular;
-  if(material->large_folder&&!material->interaction&&!clip->tilted&&fabsf(clip->local_w-clip->local_h)<1.f)
-   square_folder_contour={clip->raw_radii,true};
+   if(material->large_folder&&material->typed_folder_role==home_surface_role::kLargeFolder&&
+      !material->interaction&&!material->folder_preview&&!widget_snapshot_depth&&!clip->widget_role)
+    observe_square_folder(*clip);
  }
  const home_widget_snapshot::Frame widget_frame{x,y,width,height};
  float widget_mapping[4]{};
@@ -1610,6 +2116,7 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
  }
  if(state&&at<void*>(state,0x28)&&at<void*>(state,0x60)){
   // Import a pending backdrop for refraction without retaining its hardware buffer.
+  HomeGlassTrace pending("LT.home.import");
   reinterpret_cast<void(*)(void*)>(engine+kEngineConsumeBackdrop)(state);
  }
  const Pair texture=state?at<Pair>(state,0):Pair{};
@@ -1654,7 +2161,10 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
   float* base=material->uniforms+kHome_baseColor;
   material->clock_snapshot=material->clock_widget&&widget_snapshot_depth;
   material->uniforms[kHome_glasmioDarkWeight]=dark?1.f:0.f;
-  memset(base,0,4*sizeof(float));
+  // The first filter can enter the retained scene before the sampler is
+  // acquired. Its base must already match subsequent input submissions.
+  if(material->owner==-16)apply_widget_base(base,dark,material->clock_snapshot);
+  else memset(base,0,4*sizeof(float));
   material->uniforms[kHome_edgeAppearance]=home_desktop_edge::uniform(
    __atomic_load_n(&edge_appearance,__ATOMIC_RELAXED),dark,material->clock_snapshot);
  }
@@ -1698,7 +2208,8 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_choose_filter(voi
  if(trace)trace->stage=8;
  if(material->folder_preview)record_folder_preview(16);
  if(material->owner==-16){
-  material->widget_replacement_source=original;
+  if(material->live)set_widget_source(material,original);
+  if(anonymousKey)first_glass_event(widget_anonymous_material);
   __atomic_add_fetch(&widget_glass_paints,1,__ATOMIC_RELAXED);
   if(capturedWidgetRole)first_glass_event(widget_capture_contours);
  }
@@ -1721,12 +2232,11 @@ extern "C" __attribute__((visibility("hidden"))) int mi_home_skip_native_materia
  }
  if(type==engine+kVtGlassFilter){
   ++overlay_trace.glass;
-  for(unsigned i=0;i<live_material_count;i++){
-   const auto& material=*live_materials[i];
-   if(material.canvas!=canvas)continue;
-   if(material.widget_replacement_source==filter){++overlay_trace.owned;return 1;}
-   if(material.original==filter)++overlay_trace.same_live_original;
-  }
+  const auto index=live_widget_sources.find(filter,[&](unsigned i,const void* key){
+   const auto& material=cache[i];
+   return material.live&&material.canvas==canvas&&material.widget_replacement_source==key;
+  });
+  if(index<cache_size){++overlay_trace.owned;return 1;}
  }else ++overlay_trace.other;
  return 0;
 }
@@ -1792,6 +2302,7 @@ static bool project_surface_snapshot(Material& folder,void* snapshot,const float
 }
 extern "C" __attribute__((visibility("hidden"))) void mi_home_runtime_snapshot(void*self,void*caller_sp,const void*entity){
  if(!use_liquid_material()||failed||at<void*>(self,0x298)!=owned_stage)return;++runtime_trace.snapshots;
+ HomeGlassTrace timing("LT.home.map");
  auto* snapshot=static_cast<unsigned char*>(caller_sp)+filter_layout.snapshot_stack;
  if(at<unsigned char>(snapshot,filter_layout.valid_offset)!=1)return;
  Material*v=contents_material(self);if(v)++runtime_trace.snapshot_selected;
@@ -1956,15 +2467,17 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_runtime_snapshot(v
 }
 extern "C" __attribute__((visibility("hidden"))) void* mi_home_runtime_inputs(void* self,void* original){
  if(!use_liquid_material()||failed||at<void*>(self,0x298)!=owned_stage)return original;
+ HomeGlassTrace timing("LT.home.inputs");
  const Pair& native_backdrop=raster_source.backdrop;
  if(!runtime_trace.input_tid)runtime_trace.input_tid=gettid();
  Material* selected=contents_material(self);if(selected){++runtime_trace.selected;if(selected->full_scene)++runtime_trace.full_scene;}
  void* descriptors=at<void*>(self,0x2b8);uintptr_t length=reinterpret_cast<uintptr_t>(at<void*>(self,0x2c0))-reinterpret_cast<uintptr_t>(descriptors);
  if(!selected||!descriptors||length!=filter_layout.sampler_bytes())return original;
- if(!selected->scene_only&&(!native_backdrop.object||!native_backdrop.control))return original;
- first_glass_event(edge_runtime_paints);
  const unsigned menuTint=theme_tint(__atomic_load_n(&menu_tint_packed,__ATOMIC_ACQUIRE));
  const bool dark=(menuTint&128)!=0;
+ if(selected->owner==-16)apply_widget_base(selected->uniforms+kHome_baseColor,dark,selected->clock_snapshot);
+ if(!selected->scene_only&&(!native_backdrop.object||!native_backdrop.control))return original;
+ first_glass_event(edge_runtime_paints);
  float* uniforms=selected->uniforms;
  update_liquid_optics(*selected);
  uniforms[kHome_glasmioDarkWeight]=dark?1.f:0.f;
@@ -2034,20 +2547,11 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_runtime_inputs(vo
  }
  if(selected->owner==-16){
   refresh_widget_shape(*selected);
-  // Retained layers also read the current setting here. The clock face
-  // remains in the foreground, and cached clock captures keep their clear base.
-  const unsigned opacity=__atomic_load_n(&widget_tint_percent,__ATOMIC_ACQUIRE);
   auto* base=selected->uniforms+kHome_baseColor;
-  if(!selected->clock_snapshot){
-   const uint32_t argb=dark?widget_dark_base:widget_light_base;
-   for(unsigned i=0;i<3;i++)base[i]=float((argb>>(16-i*8))&255u)/255.f;
-   base[3]=float(opacity)/100.f;
-  }else{
-   base[3]=0.f;
-  }
   first_glass_event(widget_runtime_paints);
   const unsigned style=(selected->square_widget?1u:0u)|(selected->uniforms[kHome_nativeClipInfo]>.5f?2u:0u)|
-   (selected->circular_clip?4u:0u)|(selected->clock_widget?8u:0u);
+   (selected->circular_clip?4u:0u)|(selected->clock_widget?8u:0u)|
+   (selected->uniforms[kHome_nativeClipInfo+1]<0.f?16u:0u);
   if(!selected->clock_snapshot&&selected->world_scale>0.f){
    const unsigned radius=unsigned(lroundf(100.f*selected->world_radius[0]/selected->world_scale));
    const uint64_t optics=uint64_t(radius)<<32|uint64_t(selected->folder_config)<<16|
@@ -2128,7 +2632,9 @@ extern "C" __attribute__((visibility("hidden"))) void* mi_home_runtime_inputs(vo
 extern "C" void mi_home_end_replay_hook();
 extern "C" {__attribute__((visibility("hidden"))) void* mi_home_end_replay_original=nullptr;}
 extern "C" __attribute__((visibility("hidden"))) void mi_home_end_replay(void*canvas){
+ contour_requests.finish(canvas);
  if(folder_preview_clip.canvas==canvas)folder_preview_clip={};
+ retire_widget_clips(canvas);
  unsigned remaining=0;
  for(unsigned i=0;i<live_material_count;i++){
   auto* material=live_materials[i];
@@ -2137,7 +2643,7 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_end_replay(void*ca
    continue;
   }
   material->live=false;
-  material->widget_replacement_source=nullptr;
+  set_widget_source(material,nullptr);
  }
  live_material_count=remaining;
 }
@@ -2153,6 +2659,8 @@ struct Patch {
 static Patch patches[]={
  {&engine,uintptr_t{},reinterpret_cast<void*>(apply_layer_clip<&round_clip_original>),&round_clip_original,{},nullptr},
  {&engine,uintptr_t{},reinterpret_cast<void*>(apply_layer_clip<&super_clip_original>),&super_clip_original,{},nullptr},
+ {&engine,uintptr_t{},reinterpret_cast<void*>(canvas_round),&canvas_round_original,{},nullptr},
+ {&engine,uintptr_t{},reinterpret_cast<void*>(canvas_super),&canvas_super_original,{},nullptr},
  {&engine,kNativeGlassShared,reinterpret_cast<void*>(mi_home_widget_share_hook),&mi_home_widget_share_original,{},nullptr},
  {&engine,kWidgetSnapshot_call,reinterpret_cast<void*>(mi_home_widget_capture_hook),nullptr,{},nullptr},
  {&engine,kEngineEndReplay,reinterpret_cast<void*>(mi_home_end_replay_hook),&mi_home_end_replay_original,{},nullptr},
@@ -2203,6 +2711,14 @@ __attribute__((constructor)) static void prepare(){
   if(clip_layer_id_offset){
    patches[0].offset=offsets[1];
    patches[1].offset=offsets[2];
+   uintptr_t routes[3]{};
+   auto resolve=reinterpret_cast<void(*)(uintptr_t*)>(dlsym(runtime,"mi_home_widget_canvas_clips"));
+   if(resolve)resolve(routes);
+   if(routes[2]){
+    if(offsets[1])patches[2].offset=routes[0];
+    if(offsets[2])patches[3].offset=routes[1];
+    canvas_path=reinterpret_cast<CanvasPath>(routes[2]);
+   }
   }
  }else return;
  // Validate the ACTUAL patch plan as well as the discovery descriptors. A
@@ -2216,6 +2732,7 @@ __attribute__((constructor)) static void prepare(){
  char name[128]{};FILE* f=fopen("/proc/self/cmdline","r");if(!f)return;
  fread(name,1,sizeof(name)-1,f);fclose(f);if(strcmp(name,"com.miui.home"))return;
  dl_iterate_phdr(find_engine,nullptr);if(matches!=1)return;
+ if(canvas_path)canvas_path=reinterpret_cast<CanvasPath>(engine+reinterpret_cast<uintptr_t>(canvas_path));
  widget_filter_space_ready=true;for(const auto&c:kWidgetFilterSpaceChecks)if(!c.pc||memcmp(reinterpret_cast<void*>(engine+c.pc),c.bytes,4))widget_filter_space_ready=false;
  if(!widget_filter_space_ready)log("widget filter-space unavailable: native producer/consumer contract mismatch");
  for(const auto&c:kWidgetStageChecks)if(!c.pc||memcmp(reinterpret_cast<void*>(engine+c.pc),c.bytes,c.size))return;
@@ -2247,8 +2764,11 @@ __attribute__((constructor)) static void prepare(){
  void* roles=dlopen("/data/local/tmp/liquidtab-home-probe/libliquidtab_home_material_roles_v59.so",RTLD_NOW|RTLD_NOLOAD);
  if(roles){
   filter_role=reinterpret_cast<decltype(filter_role)>(dlsym(roles,"mi_home_filter_role"));
+  filter_role_with_exact=reinterpret_cast<decltype(filter_role_with_exact)>(dlsym(roles,"mi_home_filter_role_with_exact"));
   exact_filter_roles=reinterpret_cast<decltype(exact_filter_roles)>(dlsym(roles,"mi_home_exact_filter_roles"));
   widget_clip_role=reinterpret_cast<decltype(widget_clip_role)>(dlsym(roles,"mi_home_widget_clip_role"));
+  widget_scene_clip=reinterpret_cast<decltype(widget_scene_clip)>(dlsym(roles,"mi_home_widget_scene_clip"));
+  widget_scene_role=reinterpret_cast<decltype(widget_scene_role)>(dlsym(roles,"mi_home_widget_scene_role"));
   widget_filter_epoch=reinterpret_cast<decltype(widget_filter_epoch)>(dlsym(roles,"mi_home_widget_filter_epoch"));
   folder_filter_epoch=reinterpret_cast<decltype(folder_filter_epoch)>(dlsym(roles,"mi_home_folder_filter_epoch"));
   folder_scene_role=reinterpret_cast<decltype(folder_scene_role)>(dlsym(roles,"mi_home_folder_scene_role"));
@@ -2261,6 +2781,9 @@ __attribute__((constructor)) static void prepare(){
  if(roles){curve_generation=reinterpret_cast<uint64_t(*)()>(dlsym(roles,"mi_home_menu_curve_generation"));curve_matches=reinterpret_cast<int(*)(const home_menu_curve::Clip*)>(dlsym(roles,"mi_home_menu_curve_matches"));}
  void*curve_scene=dlopen("/data/local/tmp/liquidtab-home-probe/libliquidtab_home_menu_scene_background_v11.so",RTLD_NOW|RTLD_NOLOAD);
  if(curve_scene)shortcut_scene_active=reinterpret_cast<uint64_t(*)()>(dlsym(curve_scene,"mi_home_shortcut_scene_active"));
+ // The version-independent geometry contracts are validated by the engine
+ // resolver. A shortcut menu caller's instruction stream is not a widget ABI.
+ widget_sdf_ready=kVtRoundSuperellipse&&kEngineMakeSuperellipse&&kEngineGeoRadii4&&kEngineGeoRect;
  curve_ready=curve_generation&&curve_matches&&shortcut_scene_active;
  for(const auto&check:kMenuContinuousChecks)if(memcmp(reinterpret_cast<void*>(engine+check.pc),check.bytes,check.size))curve_ready=false;
 
@@ -2298,6 +2821,7 @@ __attribute__((constructor)) static void prepare(){
   auto radius_capable=reinterpret_cast<bool(*)()>(dlsym(runtime,"mi_home_native_radius_capable"));
   native_radius_capable=radius_capable&&radius_capable();
   if(auto dock=dlopen(home_runtime_path("libliquidtab_home_dock_layout_v16.so"),RTLD_NOW|RTLD_NOLOAD)){
+   observe_dock_paint=reinterpret_cast<decltype(observe_dock_paint)>(dlsym(dock,"mi_home_observe_dock_paint"));
    matches_dock_backdrop=reinterpret_cast<decltype(matches_dock_backdrop)>(dlsym(dock,"mi_home_matches_dock_backdrop"));
    dock_density=reinterpret_cast<decltype(dock_density)>(dlsym(dock,"mi_home_dock_density"));
   }
@@ -2354,7 +2878,8 @@ extern "C" __attribute__((visibility("default"))) uint64_t mi_home_bridge_set_en
     log("widget snapshot mapping disabled: patch unavailable");continue;
    }
    if(p.original==&mi_home_widget_share_original){patch(p,false);copy_filter_role=nullptr;continue;}
-   if(p.original==&round_clip_original||p.original==&super_clip_original){patch(p,false);p.offset=0;continue;}
+    if(p.original==&round_clip_original||p.original==&super_clip_original||
+       p.original==&canvas_round_original||p.original==&canvas_super_original){patch(p,false);p.offset=0;continue;}
    patch(p,false);
    for(auto& q:patches)if(q.active&&!required(q,old_mode)&&patch(q,false))q.active=false;
    return mi_home_bridge_status();
@@ -2364,9 +2889,12 @@ extern "C" __attribute__((visibility("default"))) uint64_t mi_home_bridge_set_en
  // Switch the rendering policy before removing liquid-only hooks. Their
  // fallback still calls the original engine if a replay is already in flight.
  __atomic_store_n(&material_mode,value,__ATOMIC_RELEASE);
+ if(!value)clear_widget_recordings();
  set_animation_glass(value==1);
- set_widget_animation(value==1&&__atomic_load_n(&widget_glass_enabled,__ATOMIC_ACQUIRE));
+ set_widget_animation(value==2?2u:unsigned(value==1&&__atomic_load_n(&widget_glass_enabled,__ATOMIC_ACQUIRE)));
  for(auto& p:patches)if(p.active&&!required(p,value)&&patch(p,false))p.active=false;
+ const unsigned routes=(patches[0].active&&patches[2].active?1u:0u)|(patches[1].active&&patches[3].active?2u:0u);
+ __atomic_store_n(&widget_path_routes,native_path.vtable?routes:0u,__ATOMIC_RELEASE);
  return mi_home_bridge_status();
 }
 
@@ -2396,7 +2924,7 @@ extern "C" __attribute__((visibility("default"))) uint64_t mi_home_set_menu_tint
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_set_widget_glass(uint64_t value){
  if(!ready||value>1)return 0;
  __atomic_store_n(&widget_glass_enabled,value,__ATOMIC_RELEASE);
- set_widget_animation(value&&use_liquid_material());settings_dirty=true;return 1;
+ set_widget_animation(active_material_mode()==2?2u:unsigned(value&&use_liquid_material()));settings_dirty=true;return 1;
 }
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_set_widget_tint(uint64_t percent){
  if(!ready||percent>100)return 0;

@@ -7,10 +7,35 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifdef __ANDROID__
+#include <zlib.h>
+#endif
 extern "C" {
 #include "xz/xz.h"
 }
 namespace home_dock_app {
+// Startup discovery can run on either the loader callback or the settings
+// worker. Initialize the decoder tables once, before either reads them.
+inline void init_xz(){
+ static const bool initialized=[](){
+  xz_crc32_init();
+#if XZ_INTERNAL_CRC64
+  xz_crc64_init();
+#endif
+  return true;
+ }();
+ (void)initialized;
+}
+inline uint32_t image_crc32(const std::vector<unsigned char>&bytes){
+#ifdef __ANDROID__
+ // APK entries are bounded at 64 MiB. Let Android's zlib select the CPU's
+ // accelerated IEEE CRC path, while checking the entire stored entry.
+ return uint32_t(crc32(0,bytes.data(),static_cast<uInt>(bytes.size())));
+#else
+ init_xz();
+ return xz_crc32(bytes.data(),bytes.size(),0);
+#endif
+}
 // Android's linker names a directly mapped library as APK!/lib/ABI/name.so.
 // That name is NOT a filesystem path. Read the unique ZIP_STORED entry in
 // place, without extraction, cache files, shell commands or another dlopen.
@@ -66,7 +91,7 @@ class ImageFile {
   const uint64_t begin=uint64_t(local)+30+name.size()+u16(header+28);
   if(begin>central_offset||length>central_offset-begin)return fail("Dock APK library overlaps directory");
   out.resize(length);if(!read(begin,out.data(),out.size()))return fail("Dock APK library incomplete");
-  xz_crc32_init();if(xz_crc32(out.data(),out.size(),0)!=crc)return fail("Dock APK library checksum rejected");
+  if(image_crc32(out)!=crc)return fail("Dock APK library checksum rejected");
   return true;
  }
 };

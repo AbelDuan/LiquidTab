@@ -20,7 +20,7 @@ import io.github.offlineglass.hook.adapters.bilibili.BilibiliAdapter
 import io.github.offlineglass.hook.adapters.meituan.MeituanTakeoutAdapter
 import io.github.offlineglass.hook.adapters.meituan_main.MeituanMainAdapter
 import io.github.offlineglass.hook.adapters.mi_market.MiMarketAdapter
-import io.github.offlineglass.hook.adapters.mi_file_manager.FileManagerAdapter
+import io.github.offlineglass.hook.adapters.mi_navigation.MiNavigationAdapter
 import io.github.offlineglass.hook.adapters.mi_health.MiHealthAdapter
 import io.github.offlineglass.hook.adapters.mihome.MiHomeAdapter
 import io.github.offlineglass.hook.adapters.netease.NeteaseAdapter
@@ -36,7 +36,6 @@ import io.github.offlineglass.hook.adapters.jd.JdAdapter
 import io.github.offlineglass.hook.adapters.qqmusic.QqMusicAdapter
 import io.github.offlineglass.hook.adapters.spotify.SpotifyAdapter
 import io.github.offlineglass.hook.adapters.apple_music.AppleMusicAdapter
-import io.github.offlineglass.hook.adapters.xjtu.XjtuAdapter
 import io.github.offlineglass.hook.adapters.chatgpt.ChatGptAdapter
 import io.github.offlineglass.hook.adapters.x.XAdapter
 import io.github.offlineglass.hook.adapters.instagram.InstagramAdapter
@@ -87,6 +86,8 @@ internal interface TargetAdapter {
     val rendersBottomEdgeInPage: Boolean get() = false
     /** Recover when startup or home reconstruction replaces an already installed source. */
     val recheckNavigationBindingOnLayout: Boolean get() = false
+    /** A hidden page may pause recovery without giving up this window's listener. */
+    val retainNavigationLayoutListener: Boolean get() = recheckNavigationBindingOnLayout
 
     /** Restore overlay ordering when the app appends home content after startup. */
     val keepNavigationOverlayOnTop: Boolean get() = false
@@ -108,6 +109,8 @@ internal interface TargetAdapter {
     val staticGlasmioArtwork: Boolean get() = false
     /** A native row can supply host-space icons and badges without its original captions. */
     val glasmioHostArtwork: Boolean get() = false
+    // A compound bar can supply its own tab art in main-bar coordinates.
+    val glasmioAdapterArtwork: Boolean get() = glasmioHostArtwork
 
     val ownsNavigationDrawing: Boolean get() = false
     /** Draw projected native artwork before the liquid indicator so the lens refracts it. */
@@ -140,6 +143,8 @@ internal interface TargetAdapter {
     fun hostWidthSlotCount(slots: Int, config: GlassConfig): Int = slots
     val alwaysFullTabWidth: Boolean get() = false
     val useGlasmioContour: Boolean get() = false
+    /** Opt-in continuous inner contour, shared with the Settings search field. */
+    val standardSearchOutline: Boolean get() = false
     /** Optional compound width built from the standard tab-row widths. */
     fun compactHostWidth(
         config: GlassConfig, density: Float, height: Int, tabRowWidth: (Int) -> Int,
@@ -205,15 +210,18 @@ internal interface TargetAdapter {
     fun isBackPeekTab(selectedIndex: Int): Boolean = false
     fun isBackPeekActivity(activity: Activity): Boolean = false
     val backPeekDurationMs: Long get() = 0L
+    /** Opt in when a navigation state consumes back independently of a peek tab. */
+    val handlesNavigationBack: Boolean get() = backPeekDurationMs > 0L
     val sceneVisibilityAnimation: Boolean
-        get() = TargetSpecRegistry.byKey[key]?.sceneVisibilityAnimation == true
+        get() = TargetSpecRegistry.forKey(key)?.sceneVisibilityAnimation == true
     val drawsNavigationInOptics: Boolean
-        get() = TargetSpecRegistry.byKey[key]?.drawsNavigationInOptics == true
+        get() = TargetSpecRegistry.forKey(key)?.drawsNavigationInOptics == true
+    /** Opt in only when suppression on rebind covers the full host suppression for this same row. */
     val suppressSourceOnHostRebind: Boolean get() = false
     val snapIndicatorToSelectionOnRebind: Boolean get() = false
     val refreshHostGeometryOnRebind: Boolean get() = false
     val glasmioLabelInlineActions: Boolean get() = false
-    val accentColor: Int? get() = TargetSpecRegistry.byKey[key]?.glassAccentColor
+    val accentColor: Int? get() = TargetSpecRegistry.forKey(key)?.glassAccentColor
     val reverseVisualSlotOrder: Boolean get() = false
     val actionOnlyIndices: Set<Int> get() = emptySet()
     /** Live native routing may replace the scene while a bar gesture is animating. */
@@ -325,7 +333,7 @@ internal interface TargetAdapter {
     val darkPanelHighlightColor: Int? get() = null
     fun dispatchNavigationTap(source: ViewGroup?, index: Int, slotCount: Int): Boolean = false
     fun configureNavigationInsets(decor: View, enabled: Boolean) = Unit
-    fun immersionWasReset(immersiveStub: Any?): Boolean = false
+    val monitorsImmersionReset: Boolean get() = false
     fun pushedConfig(): GlassConfig? = null
     fun acceptPushedConfig(config: GlassConfig): Boolean = false
     fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? = null
@@ -387,6 +395,8 @@ internal data class AdapterBarLayout(
     val mainLeft: Float = 0f,
     /** Width reference for adapters whose detached action is not a native tab slot. */
     val indicatorPressSlots: Int? = null,
+    /** Stable artwork for a detached button resizing independently of feed collapse. */
+    val actionTransitionSource: AdapterBarLayout? = null,
 ) {
     val mainRight: Float get() = mainLeft + mainWidth
     val isSettledMainCircle: Boolean get() = collapsesToIconCircle && collapseProgress >= 1f
@@ -522,6 +532,8 @@ internal interface AppNavigationState {
     fun glasmioArtworkAccent(index: Int, dark: Boolean): Int? = glasmioSelectedAccent()
     /** Immutable identity of artwork, colors and layout state. Null keeps live recording. */
     fun glasmioArtworkKey(): Any? = null
+    /** Applies to retained artwork and labels, never the backdrop or surface. */
+    fun glasmioArtworkOpacity(): Float = 1f
     /** Draw artwork transferred out of the common tab row, in the host's coordinates. */
     fun drawGlasmioFoldArtwork(canvas: Canvas) = Unit
     val tracksGlasmioIconCenters: Boolean get() = false
@@ -532,6 +544,7 @@ internal interface AppNavigationState {
     /** Optional animated indicator center/width; null keeps normal slot geometry. */
     fun indicatorHorizontalGeometry(center: Float, width: Float): Pair<Float, Float>? = null
     /** Map physical touch coordinates into the host's uniform slot coordinate space. */
+    fun glasmioChannelLayout(): io.github.offlineglass.hook.topbar.TopBarTabLayout? = null
     fun uniformSlotTouchX(x: Float, hostWidth: Int, padding: Float): Float = x
     /** Optional detached action feedback; zero preserves existing adapters. */
     fun actionButtonPressProgress(): Float = 0f
@@ -557,6 +570,9 @@ internal interface AppNavigationState {
     /** Some native scenes contain GPU-only assets and cannot be drawn to a Bitmap Canvas. */
     val allowsSoftwareBackdropCapture: Boolean get() = true
     /** A new native page/content revision must not reuse a previous-page software input. */
+    /** A plain bitmap-only input may coalesce pixel-identical publications.
+     * Keep native textures, per-frame transforms and external crops independent. */
+    fun canCompareSoftwarePixels(): Boolean = false
     fun needsFreshSoftwareBackdrop(): Boolean = false
     fun onSoftwareBackdropRecorded() = Unit
     /** Lightweight adapter-owned work that runs from the shared pre-draw cadence. */
@@ -762,7 +778,9 @@ internal interface AppNavigationState {
     fun adjustFloatingActions(host: View, source: ViewGroup?) = Unit
     fun draw(canvas: Canvas, frame: AdapterNavigationFrame) = Unit
     fun logDiagnostic(message: String) = Unit
-    fun requestVideoBackdrop(host: View, pageAllowed: Boolean) = Unit
+    // Navigation visibility may inspect a whole native hierarchy. Only a real
+    // sampler should request this additional page check, not every glass host.
+    fun requestVideoBackdrop(host: GlassHostLayout) = Unit
     // TextureView playback may have no separate bitmap even when video is active.
     val hasVideoScene: Boolean get() = videoBackdrop() != null
     fun videoBackdrop(): AppVideoBackdrop? = null
@@ -782,6 +800,8 @@ internal interface AppNavigationState {
     fun skipNavigationExitAnimation(root: View?): Boolean = false
     /** A verified return handoff can opt into immediate visibility once. */
     fun consumeImmediateNavigationEntrance(root: View?): Boolean = false
+    /** Called after the bar has committed visibility, before its sibling overlays draw. */
+    fun onImmediateNavigationEntrance(host: GlassHostLayout) = Unit
     /** Null leaves system navigation-bar immersion to the common page policy. */
     fun forceNavigationBarImmersed(host: io.github.offlineglass.hook.GlassHostLayout): Boolean? = null
     fun handleSystemBack(host: View): Boolean = false
@@ -797,62 +817,61 @@ internal interface AppNativeChromeController {
 
 /** Explicit registry: an app adapter cannot accidentally run in another package. */
 internal object TargetAdapterRegistry {
-    private val custom = listOf(
-        QqMusicAdapter,
-        SpotifyAdapter,
-        AppleMusicAdapter,
-        io.github.offlineglass.hook.adapters.apple_classical.AppleClassicalAdapter,
-        DouyinAdapter,
-        io.github.offlineglass.hook.adapters.tiktok.TikTokAdapter,
-        NeteaseAdapter,
-        PddAdapter,
-        AmapAdapter,
-        HelloBikeAdapter,
-        HongguoAdapter,
-        MiCommunityAdapter,
-        XhsAdapter,
-        BilibiliAdapter,
-        BilibiliInAdapter,
-        MiHealthAdapter,
-        MiHomeAdapter,
-        MeituanTakeoutAdapter,
-        MeituanMainAdapter,
-        FileManagerAdapter,
-        TiebaAdapter,
-        WeChatAdapter,
-        io.github.offlineglass.hook.adapters.weread.WeReadAdapter,
-        io.github.offlineglass.hook.adapters.fanqie.FanqieAdapter,
-        WeiboAdapter,
-        MiMarketAdapter,
-        YouTubeAdapter,
-        TaobaoAdapter,
-        JdAdapter,
-        XianyuAdapter,
-        CainiaoAdapter,
-        XjtuAdapter,
-        io.github.offlineglass.hook.adapters.zhihu.ZhihuAdapter,
-        ChatGptAdapter,
-        io.github.offlineglass.hook.adapters.huawei_health.HuaweiHealthAdapter,
-        XAdapter,
-        InstagramAdapter,
-        io.github.offlineglass.hook.adapters.facebook.FacebookAdapter,
-        io.github.offlineglass.hook.adapters.reddit.RedditAdapter,
-        io.github.offlineglass.hook.adapters.quora.QuoraAdapter,
-        io.github.offlineglass.hook.adapters.telegram.TelegramAdapter,
-    ).associateBy(TargetAdapter::key)
+    private val metadata = java.util.concurrent.ConcurrentHashMap<String, TargetAdapter>()
 
-    private val byKey: Map<String, TargetAdapter> = TargetSpecRegistry.all.associate { spec ->
-        spec.key to (custom[spec.key] ?: MetadataOnlyAdapter(spec.key))
+    fun forSpec(spec: TargetSpec): TargetAdapter? = forKey(spec.key)
+
+    fun forPackage(packageName: String): TargetAdapter? =
+        TargetSpecRegistry.forPackage(packageName)?.let(::forSpec)
+
+    // Kotlin object references inside a branch initialize only the selected adapter.
+    fun forKey(key: String): TargetAdapter? = when (key) {
+        "qqmusic" -> QqMusicAdapter
+        "spotify" -> SpotifyAdapter
+        "apple_music" -> AppleMusicAdapter
+        "apple_classical" -> io.github.offlineglass.hook.adapters.apple_classical.AppleClassicalAdapter
+        "douyin" -> DouyinAdapter
+        "tiktok" -> io.github.offlineglass.hook.adapters.tiktok.TikTokAdapter
+        "netease" -> NeteaseAdapter
+        "pdd" -> PddAdapter
+        "amap" -> AmapAdapter
+        "hellobike" -> HelloBikeAdapter
+        "hongguo" -> HongguoAdapter
+        "mi_community" -> MiCommunityAdapter
+        "xhs" -> XhsAdapter
+        "bilibili" -> BilibiliAdapter
+        "bilibili_in" -> BilibiliInAdapter
+        "mi_health" -> MiHealthAdapter
+        "mihome" -> MiHomeAdapter
+        "meituan" -> MeituanTakeoutAdapter
+        "meituan_main" -> MeituanMainAdapter
+        "mi_file_manager" -> MiNavigationAdapter.files
+        "mi_clock" -> MiNavigationAdapter.clock
+        "mi_calendar" -> MiNavigationAdapter.calendar
+        "tieba" -> TiebaAdapter
+        "wechat" -> WeChatAdapter
+        "weread" -> io.github.offlineglass.hook.adapters.weread.WeReadAdapter
+        "fanqie" -> io.github.offlineglass.hook.adapters.fanqie.FanqieAdapter
+        "weibo" -> WeiboAdapter
+        "mi_market" -> MiMarketAdapter
+        "youtube" -> YouTubeAdapter
+        "taobao" -> TaobaoAdapter
+        "jd" -> JdAdapter
+        "xianyu" -> XianyuAdapter
+        "cainiao" -> CainiaoAdapter
+        "zhihu" -> io.github.offlineglass.hook.adapters.zhihu.ZhihuAdapter
+        "chatgpt" -> ChatGptAdapter
+        "doubao" -> io.github.offlineglass.hook.adapters.doubao.DoubaoAdapter
+        "huawei_health" -> io.github.offlineglass.hook.adapters.huawei_health.HuaweiHealthAdapter
+        "x" -> XAdapter
+        "instagram" -> InstagramAdapter
+        "facebook" -> io.github.offlineglass.hook.adapters.facebook.FacebookAdapter
+        "reddit" -> io.github.offlineglass.hook.adapters.reddit.RedditAdapter
+        "quora" -> io.github.offlineglass.hook.adapters.quora.QuoraAdapter
+        "telegram" -> io.github.offlineglass.hook.adapters.telegram.TelegramAdapter
+        else -> if (TargetSpecRegistry.forKey(key) == null) null
+            else metadata.computeIfAbsent(key) { MetadataOnlyAdapter(it) }
     }
-    private val byPackage: Map<String, TargetAdapter> = TargetSpecRegistry.all.flatMap { spec ->
-        (listOf(spec.packageName) + spec.aliasPackages).map { pkg -> pkg to byKey.getValue(spec.key) }
-    }.toMap()
-
-    fun forSpec(spec: TargetSpec): TargetAdapter? = byKey[spec.key]
-
-    fun forKey(key: String): TargetAdapter? = byKey[key]
-
-    fun forPackage(packageName: String): TargetAdapter? = byPackage[packageName]
 
     private class MetadataOnlyAdapter(override val key: String) : TargetAdapter
 }

@@ -30,20 +30,27 @@ object TargetHooks {
         // actual return failure is handled at the navigation binding layer.
         // Registry already consults the adapter. Merge by class/method so mixed
         // providers and overlapping lists never install the same hook twice.
-        val signals = (signalsFor(spec.key) + adapter?.hookSignals().orEmpty())
+        val signals = TargetHookSignalsRegistry.forKey(spec.key)
             .groupBy { it.className }
             .map { (name, entries) -> Signal(name, entries.flatMap { it.methods }.distinct()) }
         signals.forEach { signal ->
             val targetClass = runCatching {
                 XposedHelpers.findClass(signal.className, lpparam.classLoader)
             }.getOrNull() ?: return@forEach
+            val methods = runCatching {
+                targetClass.declaredMethods.filter { it.name in signal.methods }.groupBy { it.name }
+            }
+                .getOrNull() ?: return@forEach
             signal.methods.forEach { method ->
                 runCatching {
-                    XposedBridge.hookAllMethods(targetClass, method, object : XC_MethodHook() {
+                    val callback = object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
+                            // Losing focus is a departure, never a new navigation owner.
+                            if (method == "onWindowFocusChanged" && param.args.singleOrNull() != true) return
                             dispatch(param.thisObject, spec)
                         }
-                    })
+                    }
+                    methods[method]?.forEach { XposedBridge.hookMethod(it, callback) }
                 }
             }
         }
@@ -62,10 +69,5 @@ object TargetHooks {
             }
         }
     }
-
-    private fun signalsFor(key: String): List<Signal> = if (key == "qq") listOf(
-            Signal("com.tencent.mobileqq.activity.home.MainFragment", listOf("onViewCreated", "onTabChanged", "b9", "onResume")),
-            Signal("com.tencent.mobileqq.activity.SplashActivity", listOf("openMainFragment", "updateMain", "onWindowFocusChanged")),
-        ) else TargetHookSignalsRegistry.forKey(key)
 
 }

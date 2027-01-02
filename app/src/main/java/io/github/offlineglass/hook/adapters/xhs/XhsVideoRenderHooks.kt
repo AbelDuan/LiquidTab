@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
@@ -18,14 +19,24 @@ internal object XhsVideoRenderHooks {
     fun install(loader: ClassLoader) {
         runCatching {
             val player = XposedHelpers.findClass("com.xingin.redplayer.ui.RedPlayerView", loader)
-            check(player.getDeclaredMethod("getRenderViewSurfaceType").returnType == Int::class.javaPrimitiveType)
-            XposedBridge.hookAllMethods(player, "getRenderViewSurfaceType", object : XC_MethodHook() {
+            val host = XposedHelpers.findClass(XhsVideoViewport.PLAYER, loader)
+            check(ViewGroup::class.java.isAssignableFrom(host) && ViewGroup::class.java.isAssignableFrom(player))
+            // Resolve once from the feed item's typed player accessor. The
+            // implementation subclass is renamed independently of RedPlayerView.
+            val feedPlayer = host.declaredMethods.filter {
+                !it.isSynthetic && !java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                    it.parameterCount == 0 && it.returnType != player && player.isAssignableFrom(it.returnType)
+            }.map { it.returnType }.distinct().single()
+            val selector = player.getDeclaredMethod("getRenderViewSurfaceType")
+            check(selector.returnType == Int::class.javaPrimitiveType &&
+                player.getDeclaredMethod("initAndAddRenderView").returnType == Void.TYPE)
+            XposedBridge.hookMethod(selector, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.result != 1 || !XhsVideoButtons.needsVideoPixels()) return
                     val view = param.thisObject as? View ?: return
-                    if (view.javaClass.name != "com.xingin.matrix.detail.item.video.widget.VideoViewV2") return
+                    if (!feedPlayer.isInstance(view)) return
                     val activity = activity(view.context) ?: return
-                    if (activity.javaClass.name != "com.xingin.matrix.detail.activity.DetailFeedActivity") return
+                    if (activity.javaClass.name != XhsVideoViewport.ACTIVITY) return
                     if (activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0) return
                     // The native factory creates/binds the TextureView itself,
                     // so existing surface callbacks and pooling stay in charge.

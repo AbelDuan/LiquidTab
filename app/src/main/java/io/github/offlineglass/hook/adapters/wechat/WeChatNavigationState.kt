@@ -107,15 +107,12 @@ internal class WeChatNavigationState : AppNavigationState {
         glass?.let { sceneResume.update(it, enabled, source?.parent as? View) }
         managerEnglishLabels = config?.localizeNavigationLabels ?: managerEnglishLabels
         currentNavigationSource = source
+        if (enabled && tabsRenderer.discoveryDotChanged(source)) glass?.invalidateNavigationSnapshot()
         val page = selected()
         contactsEndLayout.update(host, source, enabled, density)
-        var context = host.context
-        while (context is android.content.ContextWrapper && context !is android.app.Activity) {
-            context = context.baseContext
-        }
         // Hold theme classification before the 25% threshold starts the exit.
         // Native taskbar colours change as soon as the pull-down begins.
-        val visibleFraction = recentDrawerDetector.visibleHeightFraction(context as? android.app.Activity)
+        val visibleFraction = recentDrawerDetector.visibleHeightFraction(host.rootView as? ViewGroup)
         recentBackdropHeld = visibleFraction >= 0.02f
         val open = visibleFraction >= 0.25f
         recentGeometryMoving = visibleFraction != recentVisibleFraction
@@ -133,6 +130,13 @@ internal class WeChatNavigationState : AppNavigationState {
             foldController, contentTargetProbe, veilController, surfaceColor,
         )
     }
+
+    override fun drawAppBadgeOverlay(canvas: Canvas, host: View, contentScale: Float) {
+        if (host is io.github.offlineglass.hook.GlassHostLayout) foldController.drawAction(canvas, host)
+    }
+
+    override fun interceptNavigationTouch(host: View, event: android.view.MotionEvent): Boolean? =
+        (host as? io.github.offlineglass.hook.GlassHostLayout)?.let { foldController.touchAction(it, event) }
 
     override fun syncVisibilityCompanion(host: View, selectedIndex: Int): Boolean {
         if (host is io.github.offlineglass.hook.GlassHostLayout) foldController.syncHost(host)
@@ -271,8 +275,7 @@ internal class WeChatNavigationState : AppNavigationState {
         }
         val badges = ArrayList<WeChatTabsRenderer.BadgeSpec>(4)
         canvas.save()
-        val mainWidth = if (frame.glasmio) frame.width.toFloat()
-            else frame.barLayout?.mainWidth ?: frame.width.toFloat()
+        val mainWidth = frame.barLayout?.mainWidth ?: frame.width.toFloat()
         val inset = if (frame.glasmio) 4f * frame.density else 0f
         canvas.translate((frame.barLayout?.mainLeft ?: 0f) + inset, 0f)
         canvas.scale(frame.extraScale, frame.extraScale, mainWidth / 2f, frame.height / 2f)

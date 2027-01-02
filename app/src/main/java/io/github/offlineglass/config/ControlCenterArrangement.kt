@@ -118,8 +118,30 @@ internal data class ControlCenterArrangement(
         val controls: List<ControlCenterLayout.Control>,
         private val shiftedFrom: Int = Int.MAX_VALUE,
         private val offsetY: Int = 0,
+        private val labelEnds: List<Int> = emptyList(),
+        private val labelGap: Int = 0,
     ) {
-        fun gridY(y: Int): Int = if (y >= shiftedFrom) y - offsetY else y
+        // Only the native editor always shows captions, even in icon-only
+        // mode. Keep this extra space entirely out of the saved grid.
+        fun withLabels(gap: Int): DisplayLayout {
+            if (gap <= 0 || labelEnds.isNotEmpty()) return this
+            val ends = controls.filter { it.circular }.map { it.y + it.height }.distinct().sorted()
+            if (ends.isEmpty()) return this
+            val spaced = controls.map { control ->
+                val i = ends.binarySearch(control.y)
+                control.copy(y = control.y + gap * (if (i >= 0) i + 1 else -i - 1))
+            }
+            return copy(controls = spaced, labelEnds = ends, labelGap = gap)
+        }
+
+        fun gridY(y: Int): Int {
+            var raw = y
+            for (end in labelEnds) {
+                if (raw < end) break
+                raw = (raw - labelGap).coerceAtLeast(end)
+            }
+            return if (raw >= shiftedFrom) raw - offsetY else raw
+        }
     }
 
     fun alignedControls() = displayLayout().controls
@@ -153,7 +175,7 @@ internal data class ControlCenterArrangement(
         }, bottom + spacing / 2, offset)
     }
 
-    private class Grid(val board: ControlCenterLayout.Snapshot, val top: Int) {
+    internal class Grid(val board: ControlCenterLayout.Snapshot, val top: Int) {
         private val wide = board.controls.firstOrNull { it.key == "fusion" }
         private val slider = board.controls.firstOrNull { it.slider }
         val fullWidth = wide?.let { it.fusionSize?.fullWidth ?: it.width }
@@ -177,18 +199,6 @@ internal data class ControlCenterArrangement(
             y = top + (pitch * (index / 4)).roundToInt(),
         )
     }
-
-    // Temporary projection only. Never serialize a system-hidden card as a user-hidden tile.
-    fun withoutDeviceCenter(): ControlCenterArrangement? {
-        if ("fusion" in hidden || board.controls.none { it.key == "fusion" }) return this
-        val group = stacks.firstOrNull { stack -> stack.members.any { it.key == "fusion" } }
-        val flat = if (group == null) this else removeStackMember(group.key, "fusion")
-        if ("fusion" in flat.stackedKeys) return null
-        return flat.copy(hidden = flat.hidden + "fusion").compact()
-    }
-
-    fun forStorage(): ControlCenterArrangement? =
-        if ("fusion" in hidden) copy(hidden = hidden - "fusion").compact() else this
 
     fun compact(): ControlCenterArrangement? {
         val grid = Grid(board, top)
@@ -217,17 +227,29 @@ internal data class ControlCenterArrangement(
             ?: return null
         if (item.circular != wide) return this
         val grid = Grid(board, top)
+        return resize(grid, item, oppositeTileSize(grid, item) ?: return null, fromLeft)
+    }
+
+    // All native tiles have a handle. Compute only its endpoint when rendering
+    // the board. Repack the whole grid once the user commits a resize.
+    fun tileHandleTarget(key: String, fromLeft: Boolean): ControlCenterLayout.Control? {
+        val item = board.controls.firstOrNull { it.key == key } ?: return null
+        val grid = Grid(board, top)
+        val resized = oppositeTileSize(grid, item) ?: return null
+        return resizeAnchor(grid, item, resized, fromLeft) ?: resizeAnchor(grid, item, resized, !fromLeft)
+    }
+
+    private fun oppositeTileSize(grid: Grid, item: ControlCenterLayout.Control): ControlCenterLayout.Control? {
         val circle = board.controls.firstOrNull { it.circular && it.key.startsWith("tile:") }
         val slider = board.controls.firstOrNull { it.slider } ?: return null
         val iconSize = circle?.width ?: (grid.cell * 0.95f).roundToInt()
         val card = item.networkCardSize ?: networkCardSize()
-        val resized = if (wide) item.copy(width = card?.width ?: (grid.cell + grid.pitch).roundToInt(),
+        return if (item.circular) item.copy(width = card?.width ?: (grid.cell + grid.pitch).roundToInt(),
             height = card?.height ?: grid.cell, radius = card?.radius ?: slider.radius,
             circular = false, networkCardSize = null)
         else item.copy(width = iconSize, height = iconSize, radius = iconSize / 2f, circular = true,
-            networkCardSize = if (ControlCenterLayout.isNetworkCard(key))
+            networkCardSize = if (ControlCenterLayout.isNetworkCard(item.key))
                 ControlCenterLayout.NetworkCardSize(item.width, item.height, item.radius) else null)
-        return resize(grid, item, resized, fromLeft)
     }
 
     private fun networkCardSize(): ControlCenterLayout.NetworkCardSize? {
@@ -316,9 +338,15 @@ internal data class ControlCenterArrangement(
 
     private fun resize(grid: Grid, item: ControlCenterLayout.Control, resized: ControlCenterLayout.Control,
         fromLeft: Boolean): ControlCenterArrangement? {
+        val anchor = resizeAnchor(grid, item, resized, fromLeft) ?: return null
         val key = item.key
         val next = copy(board = board.copy(controls = board.controls.map { if (it.key == key) resized else it }))
         val order = visible.filterNot { it.key == "edit" }.sortedBy(grid::index)
+        return next.pack(grid, order.filterNot { it.key == key }, anchor)
+    }
+
+    private fun resizeAnchor(grid: Grid, item: ControlCenterLayout.Control, resized: ControlCenterLayout.Control,
+        fromLeft: Boolean): ControlCenterLayout.Control? {
         val column = grid.column(item)
         val spans = grid.columns(resized)
         val previousSpans = grid.columns(item)
@@ -326,7 +354,7 @@ internal data class ControlCenterArrangement(
         val resizedColumn = if (previousSpans == 2 && spans == 4 && column == 1) 0
             else column + if (fromLeft) previousSpans - spans else 0
         if (resizedColumn !in 0..(4 - grid.columns(resized))) return null
-        return next.pack(grid, order.filterNot { it.key == key }, grid.place(resized, grid.row(item.y) * 4 + resizedColumn))
+        return grid.place(resized, grid.row(item.y) * 4 + resizedColumn)
     }
 
     fun move(key: String, x: Int, y: Int): ControlCenterArrangement? {
@@ -421,6 +449,32 @@ internal data class ControlCenterArrangement(
             result = result.add(template.copy(key = key))
         }
         return result
+    }
+
+    // Native +/- changes only the QSListController records. Its list excludes
+    // the fixed network cards, sliders, media and device center. Keep those,
+    // stack membership and custom sizes independent of the native tile order.
+    fun reconcileEditorTiles(previous: List<String>, current: List<String>,
+                             native: ControlCenterLayout.Snapshot): ControlCenterArrangement? {
+        val keys = current.toSet()
+        if (keys.size != current.size || keys.any { !it.startsWith("tile:") }) return null
+        var next = this
+        for (key in previous) {
+            if (key in keys) continue
+            next.stacks.firstOrNull { stack -> stack.members.any { it.key == key } }?.let {
+                next = next.removeStackMember(it.key, key)
+            }
+            if (key in next.stackedKeys) return null
+            next = next.remove(key).let { it.copy(stock = it.stock - key.removePrefix("tile:")) }
+        }
+        for (key in current) {
+            if (key in previous) continue
+            val item = next.board.controls.firstOrNull { it.key == key }
+                ?: native.controls.singleOrNull { it.key == key } ?: return null
+            next = next.add(item)
+            if (next.visible.none { it.key == key }) return null
+        }
+        return next.takeIf { decode(it.encode()) == it }
     }
 
     fun addStock(spec: String): ControlCenterArrangement {

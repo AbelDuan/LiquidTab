@@ -145,7 +145,9 @@ vec3 materialContour(vec2 localPosition, bool smoothJoin) {
     float radius = radiusAt(centered,cornerRadii) / (scaled ? density : 1.0);
     vec3 value;
     if (dockCurve > 0.0) {
-        float aspect = radiusAt(centered,nativeClipParameters[0]);
+        // A negative symmetry flag reserves the octants for the final widget
+        // edge. These clips have equal x/y radii by construction.
+        float aspect = nativeClipInfo.y < -0.5 ? 1.0 : radiusAt(centered,nativeClipParameters[0]);
         value = desktopG2(centered,halfSize,vec2(radius,radius*aspect),dockCurve-1.0);
     } else if (nativeClipInfo.x < 0.5) {
         value = roundedContour(centered,halfSize,radius);
@@ -212,8 +214,9 @@ vec2 desktopPlane(vec2 coord, out mat2 basis) {
     return desktop;
 }
 
-vec3 tiltedContour(vec2 local, mat2 textureToLocal, bool smoothJoin) {
-    vec3 value=materialContour(local,smoothJoin);
+// Project a contour already evaluated in local space. Keep the native and
+// continuous corner programs out of separate tilted/flat inlined copies.
+vec3 tiltedContour(vec3 value, mat2 textureToLocal) {
     vec2 gradient=transpose(textureToLocal)*value.xy;
     float norm=max(length(gradient),0.00001);
     return vec3(gradient/norm,value.z/norm);
@@ -315,7 +318,8 @@ struct BackdropSampling {
     mat2 wallpaperScale;
 };
 
-BackdropSampling backdropSampling(vec2 p, bool hasWallpaper) {
+BackdropSampling backdropSampling(vec2 p, bool hasWallpaper, out vec2 wallTexels) {
+    wallTexels=vec2(0.0);
     vec2 extent=max(canvasSize,vec2(1.0));
     vec2 scale=1.0/extent;
     vec2 center=p*scale;
@@ -331,7 +335,9 @@ BackdropSampling backdropSampling(vec2 p, bool hasWallpaper) {
     if(hasWallpaper){
         if(sceneFlags.x==5.0||sceneFlags.x==7.0) {
             wallpaperCenter=desktopPlane(p,wallpaperScale)/desktopSize;
+            wallTexels=vec2(length(wallpaperScale[0]),length(wallpaperScale[1]));
         } else {
+            wallTexels=abs(sceneToDesktop.xy);
             wallpaperScale=mat2(vec2(sceneToDesktop.x,0.0),vec2(0.0,sceneToDesktop.y));
             wallpaperCenter=(wallpaperScale*p+sceneToDesktop.zw)/desktopSize;
         }
@@ -345,6 +351,10 @@ BackdropSampling backdropSampling(vec2 p, bool hasWallpaper) {
 #endif
     }
     return BackdropSampling(center,scale,0.5/extent,wallpaperCenter,wallpaperScale);
+}
+BackdropSampling backdropSampling(vec2 p, bool hasWallpaper) {
+    vec2 unused;
+    return backdropSampling(p,hasWallpaper,unused);
 }
 
 vec4 sampleDesktopScene(BackdropSampling source, vec2 delta) {
@@ -370,20 +380,20 @@ vec3 sampleDesktopPair(BackdropSampling source, vec2 delta, mat2 wallpaperBasis,
         +compositeDesktopTap(source,negative,-wallpaperDelta);
 }
 
-vec3 sampleWarpedDesktop(vec2 p, bool hasWallpaper, vec2 dx, vec2 dy, float weight){
-    if(weight<=0.0) return resolveDesktop(readBackdropLinear(p),p,hasWallpaper);
-    vec2 offsets[4] = vec2[4](dx+3.0*dy,3.0*dx-dy,5.0*dx-7.0*dy,7.0*dx+5.0*dy);
-    vec3 sum = vec3(0.0);
-    if(linearBackdrop>0.5){
-        BackdropSampling source=backdropSampling(p,hasWallpaper);
-        for(int i=0;i<4;++i){
-            vec2 d=offsets[i]*(1.0/16.0);
+vec3 sampleWarpedDesktop(BackdropSampling source, vec2 p, bool hasWallpaper, vec2 dx, vec2 dy, float weight){
+    // Both backends inline these samplers. Keep one centre ray and one loop
+    // body, without materialising a dynamically indexed vec2[4] per pixel.
+    vec3 center=vec3(0.0);
+    if(weight<1.0) center=resolveDesktop(readBackdropLinear(p),p,hasWallpaper);
+    if(weight<=0.0) return center;
+    vec3 sum=vec3(0.0);
+    for(int i=0;i<4;++i){
+        vec2 d=(i==0 ? dx+3.0*dy : i==1 ? 3.0*dx-dy :
+                i==2 ? 5.0*dx-7.0*dy : 7.0*dx+5.0*dy)*(1.0/16.0);
+        if(linearBackdrop>0.5){
             sum+=sampleDesktopPair(source,source.scale*d,source.wallpaperScale,d,hasWallpaper);
-        }
-    } else {
-        // Vendor-owned samplers still need explicit texel interpolation.
-        for(int i=0;i<4;++i){
-            vec2 d=offsets[i]*(1.0/16.0);
+        } else {
+            // Vendor-owned samplers still need explicit texel interpolation.
             vec2 a=p+d,b=p-d;
             sum+=resolveDesktop(readBackdropLinear(a),a,hasWallpaper)
                 +resolveDesktop(readBackdropLinear(b),b,hasWallpaper);
@@ -391,7 +401,7 @@ vec3 sampleWarpedDesktop(vec2 p, bool hasWallpaper, vec2 dx, vec2 dy, float weig
     }
     vec3 filtered=sum*0.125;
     if(weight>=1.0) return filtered;
-    return mix(resolveDesktop(readBackdropLinear(p),p,hasWallpaper),filtered,weight);
+    return mix(center,filtered,weight);
 }
 
 // The narrow kernel uses the first three Gaussian quadrature points on each
@@ -418,38 +428,77 @@ const vec2 gaussianOffsets[36]=vec2[36](
     vec2(1.339508,0.654904), vec2(0.732519,0.023057), vec2(1.352441,0.184869), vec2(0.726095,-0.334526),
     vec2(0.467256,0.895516), vec2(0.074242,0.801124), vec2(0.957456,-0.899633), vec2(1.446202,-0.367320)
 );
+// Keep constant indices. A dynamic subscript can turn the entire kernel
+// into a private array per fragment on mobile drivers. Process groups of
+// eight in one loop body so the two-texture kernel is not inlined 18 times.
+void desktopOffsets(int block, out vec4 ab, out vec4 cd) {
+#define GROUP(i) ab=vec4(gaussianOffsets[i],gaussianOffsets[i+1]); cd=vec4(gaussianOffsets[i+2],gaussianOffsets[i+3])
+    if (block < 4) {
+        if (block < 2) {
+            if (block == 0) { GROUP(0); } else { GROUP(4); }
+        } else {
+            if (block == 2) { GROUP(8); } else { GROUP(12); }
+        }
+    } else if (block == 4) { GROUP(16); }
+    else if (block < 7) {
+        if (block == 5) { GROUP(20); } else { GROUP(24); }
+    } else {
+        if (block == 7) { GROUP(28); } else { GROUP(32); }
+    }
+#undef GROUP
+}
+
+void desktopFour(inout vec3 sum, BackdropSampling source, mat2 contentBasis,
+                 mat2 wallBasis, bool hasWallpaper, vec2 a, vec2 b) {
+    vec2 x=contentBasis*a, y=contentBasis*b;
+    vec4 p=sampleDesktopScene(source,x), q=sampleDesktopScene(source,-x);
+    vec4 r=sampleDesktopScene(source,y), s=sampleDesktopScene(source,-y);
+    if(hasWallpaper && min(min(p.a,q.a),min(r.a,s.a))<1.0) {
+        vec2 u=wallBasis*a, v=wallBasis*b;
+        // Skip opaque quartets. For a mixed quartet let zero weights
+        // suppress individual wallpaper contributions. This keeps the
+        // four independent lookups together instead of serializing them
+        // behind four divergent alpha branches at moving icon edges.
+        vec4 weight=1.0-clamp(vec4(p.a,q.a,r.a,s.a),0.0,1.0);
+        vec4 center=source.wallpaperCenter.xyxy;
+        vec4 positive=clamp(center+vec4(u,v),0.0,1.0);
+        vec4 negative=clamp(center-vec4(u,v),0.0,1.0);
+        p.rgb+=texture(desktopWallpaper,positive.xy).rgb*weight.x;
+        q.rgb+=texture(desktopWallpaper,negative.xy).rgb*weight.y;
+        r.rgb+=texture(desktopWallpaper,positive.zw).rgb*weight.z;
+        s.rgb+=texture(desktopWallpaper,negative.zw).rgb*weight.w;
+    }
+    sum+=p.rgb+q.rgb;
+    sum+=r.rgb+s.rgb;
+}
+
 vec3 blurDesktopWide(BackdropSampling source, mat2 blurBasis, bool hasWallpaper, float extensionWeight){
     mat2 contentBasis=mat2(source.scale*blurBasis[0],source.scale*blurBasis[1]);
     mat2 wallpaperBasis=hasWallpaper ? source.wallpaperScale*blurBasis : mat2(0.0);
-    vec3 sum=vec3(0.0);
-    for(int i=0;i<20;++i){
-        vec2 tap=gaussianOffsets[i];
-        sum+=sampleDesktopPair(source,contentBasis*tap,wallpaperBasis,tap,hasWallpaper);
+    vec3 core=vec3(0.0), sum=vec3(0.0);
+    int blocks=extensionWeight>0.0 ? 9 : 5;
+    for(int block=0;block<blocks;++block){
+        // Preserve the two independent sums and their exact tap order.
+        if(block==5){core=sum;sum=vec3(0.0);}
+        vec4 ab,cd;
+        desktopOffsets(block,ab,cd);
+        desktopFour(sum,source,contentBasis,wallpaperBasis,hasWallpaper,ab.xy,ab.zw);
+        desktopFour(sum,source,contentBasis,wallpaperBasis,hasWallpaper,cd.xy,cd.zw);
     }
-    if(extensionWeight<=0.0) return sum*(1.0/40.0);
-    vec3 extension=vec3(0.0);
-    for(int i=20;i<36;++i){
-        vec2 tap=gaussianOffsets[i];
-        extension+=sampleDesktopPair(source,contentBasis*tap,wallpaperBasis,tap,hasWallpaper);
-    }
-    return (sum+extension*extensionWeight)/(40.0+32.0*extensionWeight);
+    if(blocks==5) return sum*(1.0/40.0);
+    return (core+sum*extensionWeight)/(40.0+32.0*extensionWeight);
 }
 
 vec3 desktopColor(vec2 p, float radius, bool hasWallpaper, vec2 dx, vec2 dy, bool warpedDesktop){
-    if(radius<=0.0 && !warpedDesktop) return resolveDesktop(sampleBackdrop(p,dx,dy),p,hasWallpaper);
     // Switch based on input texels rather than logical dp. Baked widget
     // captures can map each filter unit to a different desktop texel scale.
     vec2 texelScale=inputSize/max(canvasSize,vec2(1.0));
     if(sceneFlags.x==4.0) texelScale*=abs(sceneToDesktop.xy);
-    if(hasWallpaper){
-        vec2 wallpaperScale=abs(sceneToDesktop.xy);
-        if(sceneFlags.x==5.0||sceneFlags.x==7.0){
-            mat2 basis;
-            desktopPlane(p,basis);
-            wallpaperScale=vec2(length(basis[0]),length(basis[1]));
-        }
-        texelScale=max(texelScale,wallpaperScale);
-    }
+    // A projected exit needs the Jacobian for both the footprint and
+    // the taps. Resolve it once at this pixel, never across frames.
+    vec2 wallTexels;
+    BackdropSampling sampling=backdropSampling(p,hasWallpaper,wallTexels);
+    texelScale=max(texelScale,wallTexels);
     float footprint = warpedDesktop ? max(length(dx*texelScale),length(dy*texelScale)) : 0.0;
     float aaWeight = smoothstep(1.05,1.85,footprint);
     if(aaWeight>0.0){
@@ -458,7 +507,7 @@ vec3 desktopColor(vec2 p, float radius, bool hasWallpaper, vec2 dx, vec2 dy, boo
         dx *= scale;
         dy *= scale;
     }
-    if(radius<=0.0) return sampleWarpedDesktop(p,hasWallpaper,dx,dy,aaWeight);
+    if(radius<=0.0) return sampleWarpedDesktop(sampling,p,hasWallpaper,dx,dy,aaWeight);
     float sigma=0.5773503*radius;
     float sigmaTexels=sigma*max(texelScale.x,texelScale.y);
     mat2 blurBasis=mat2(sigma);
@@ -472,19 +521,23 @@ vec3 desktopColor(vec2 p, float radius, bool hasWallpaper, vec2 dx, vec2 dy, boo
         float yy=sqrt(max(variance,variance+w*dot(v,v)-yx*yx));
         blurBasis=mat2(vec2(xx,yx),vec2(0.0,yy));
     }
-    BackdropSampling sampling=backdropSampling(p,hasWallpaper);
-    float kernelRadius=max(sigmaTexels,min(footprint,24.0)*sqrt(aaWeight/12.0));
+    // The footprint term is at most 24 / sqrt(12) < 8. It can never
+    // introduce the extension taps. Only the narrow crossover needs it.
+    float kernelRadius=sigmaTexels;
+    if(sigmaTexels<1.15)
+        kernelRadius=max(sigmaTexels,min(footprint,24.0)*sqrt(aaWeight/12.0));
     float wide=smoothstep(0.60,1.15,kernelRadius);
-    if(wide<=0.0) return blurDesktopNarrow(sampling,blurBasis,hasWallpaper);
-    vec3 color=blurDesktopWide(sampling,blurBasis,hasWallpaper,smoothstep(8.0,15.0,kernelRadius));
+    vec3 color=vec3(0.0);
+    if(wide>0.0) color=blurDesktopWide(sampling,blurBasis,hasWallpaper,smoothstep(8.0,15.0,sigmaTexels));
     if(wide>=1.0) return color;
-    return mix(blurDesktopNarrow(sampling,blurBasis,hasWallpaper),color,wide);
+    vec3 narrow=blurDesktopNarrow(sampling,blurBasis,hasWallpaper);
+    if(wide<=0.0) return narrow;
+    return mix(narrow,color,wide);
 }
 
 // Scene-only ROMs can provide a transparent pass over the system wallpaper.
 // Keep filtered RGB and alpha together so missing pixels stay transparent.
-vec4 sceneOnlyColor(vec2 p, float radius, vec2 dx, vec2 dy) {
-    if(radius<=0.0) return sampleBackdrop(p,dx,dy);
+vec4 sceneOnlyBlur(vec2 p, float radius) {
     BackdropSampling source=backdropSampling(p,false);
     vec2 stepSize=radius*source.scale;
     vec2 x=vec2(stepSize.x,0.0),y=vec2(0.0,stepSize.y);
@@ -525,8 +578,17 @@ vec2 tiltedRefractCoord(vec2 coord, vec2 local, mat2 basis, vec3 contour, float 
 
 // Finish on the visible contour, never the refracted ray.
 // glasmioRim already shades the sides and the bright band in the same strip.
-vec4 finishDesktopGlass(vec3 color, vec3 shape, float aa, float dp, float darkWeight, float opacity) {
-    vec2 ink = desktopInk(shape.z, aa, 0.53333333 * dp);
+vec4 finishDesktopGlass(vec3 color, vec3 shape, float aa, float dp, float darkWeight, float opacity, bool widgetEdge) {
+    float width = 0.53333333 * dp;
+    vec2 ink = desktopInk(shape.z, aa, width);
+    if (widgetEdge && shape.z > -width - 2.5 * aa) {
+        // The final widget stencil feathers the outermost pixel again.
+        // Keep the fill at the native boundary, but integrate the full rim
+        // one pixel inside it on both edges, independent of subpixel phase.
+        float coverage = desktopCoverage(shape.z - aa, aa);
+        ink.y *= ink.x / max(coverage, 0.00001);
+        ink.x = coverage;
+    }
     if (edgeAppearance < 8.0)
         color = glasmioRim(color, ink.y, shape.x, darkWeight);
     float alpha = opacity * (sceneFlags.x >= 2.0 ? ink.x : 1.0);
@@ -567,7 +629,18 @@ void main() {
     float edgeBand = max(refractionHeight,4.25*pxPerDp);
     bool flatMenuInterior = menu && menuInterior > edgeBand + 2.0;
     vec3 actualContour = flatMenuInterior ? vec3(0.0,0.0,-menuInterior)
-        : tilted ? tiltedContour(localPosition,localBasis,false) : materialContour(localPosition,false);
+        : materialContour(localPosition,false);
+    if (tilted) actualContour = tiltedContour(actualContour,localBasis);
+    vec3 lensContour = actualContour;
+    bool widgetEdge = widget && nativeClipInfo.y < -0.5;
+    // Match the final texture's clip at the rim, without a second backdrop
+    // pass or a second optical evaluation in the body of the card.
+    if (widgetEdge && abs(actualContour.z) < 5.0 * max(pxPerDp, 1.0)) {
+        float density = max(nativeClipInfo.z, 0.00001);
+        vec3 edge = nativeQuadrantDistance(localPosition / density, 0, true, false);
+        vec2 gradient = transpose(localBasis) * edge.xy;
+        actualContour = vec3(gradient, edge.z * density) / max(length(gradient), 0.00001);
+    }
     float sd = actualContour.z;
     // A distance branch must not widen the coverage ramp inside a folder.
     // Its actual contour normal gives the footprint of one raster pixel.
@@ -579,18 +652,21 @@ void main() {
     float aa = clamp(length(vec2(dFdx(sd),dFdy(sd))), 0.8 * nominal, 1.6 * nominal);
     bool outside=sceneFlags.x>=2.0 && sd>=aa;
     // The antialiasing paths need derivatives from all lanes of each quad.
-    bool needsFootprint = desktopBlur<=0.0 || warpedDesktop;
+    bool needsBackdrop = baseColor.a!=1.0;
+    bool needsFootprint = needsBackdrop && (desktopBlur<=0.0 || warpedDesktop);
     if(!needsFootprint && outside){
         fragColor=vec4(0.0);
         return;
     }
     vec2 refracted=coord;
-    if(refractionAmount!=0.0){
+    if(needsBackdrop && refractionAmount!=0.0){
         float pixelJoin = warpedDesktop ? min(0.85*normalPixel/refractionHeight,0.08) : 0.0;
-        vec3 opticalContour = actualContour;
+        vec3 opticalContour = lensContour;
         if(dockCurve == 0.0 && warpedDesktop && nativeClipInfo.x > 0.5 &&
-            needsOpticalContour(localPosition))
-            opticalContour = tilted ? tiltedContour(localPosition,localBasis,true) : materialContour(localPosition,true);
+            needsOpticalContour(localPosition)) {
+            opticalContour = materialContour(localPosition,true);
+            if (tilted) opticalContour = tiltedContour(opticalContour,localBasis);
+        }
         refracted=tilted ? tiltedRefractCoord(coord,localPosition,localBasis,opticalContour,pixelJoin)
             : kyantRefractCoord(coord,opticalContour,pixelJoin,warpedDesktop);
     }
@@ -607,17 +683,24 @@ void main() {
         // Both compositing equations discard the entire background here.
         // Keep the same coverage, inset stroke, tint and specular pass.
         backdrop=baseColor.rgb;
-    }else if(sceneOnly){
-        vec4 scene=sceneOnlyColor(refracted,desktopBlur*pxPerDp,dx,dy);
-        // scene=desktopFog(scene,coord,pxPerDp,true,false);
-        float tint=clamp(baseColor.a,0.0,1.0);
-        surfaceAlpha=tint+scene.a*(1.0-tint);
-        backdrop=(baseColor.rgb*tint+scene.rgb*(1.0-tint))/max(surfaceAlpha,0.0001);
     }else{
         bool hasWallpaper=sceneFlags.x==1.0 || sceneFlags.x==3.0 || tilted;
-        backdrop=desktopColor(refracted,desktopBlur*pxPerDp,hasWallpaper,dx,dy,warpedDesktop);
-        // backdrop=desktopFog(vec4(backdrop,1.0),coord,pxPerDp,false,hasWallpaper).rgb;
-        backdrop=mix(backdrop,baseColor.rgb,baseColor.a);
+        float radius=desktopBlur*pxPerDp;
+        // Ordinary lenses and transparent captures use exactly the same
+        // unblurred footprint. Resolve it once before choosing the composite.
+        bool commonRay=radius<=0.0 && (sceneOnly || !warpedDesktop);
+        vec4 scene=vec4(0.0);
+        if(commonRay) scene=sampleBackdrop(refracted,dx,dy);
+        if(sceneOnly){
+            if(!commonRay) scene=sceneOnlyBlur(refracted,radius);
+            float tint=clamp(baseColor.a,0.0,1.0);
+            surfaceAlpha=tint+scene.a*(1.0-tint);
+            backdrop=(baseColor.rgb*tint+scene.rgb*(1.0-tint))/max(surfaceAlpha,0.0001);
+        }else{
+            if(commonRay) backdrop=resolveDesktop(scene,refracted,hasWallpaper);
+            else backdrop=desktopColor(refracted,radius,hasWallpaper,dx,dy,warpedDesktop);
+            backdrop=mix(backdrop,baseColor.rgb,baseColor.a);
+        }
     }
     // Keep the shortcut menu and compact search wash independent of desktop fill.
     if (menu) {
@@ -627,5 +710,7 @@ void main() {
     } else if (desktopGlassRole == 0.0) {
         backdrop = mix(backdrop, vec3(1.0), tintStrength);
     }
-    fragColor = finishDesktopGlass(backdrop, actualContour, aa, pxPerDp, glasmioDarkWeight, surfaceAlpha);
+    // Retain the extra inset for hard clips without a typed widget stencil.
+    if (widget && !widgetEdge) actualContour.z += 0.5 * aa;
+    fragColor = finishDesktopGlass(backdrop, actualContour, aa, pxPerDp, glasmioDarkWeight, surfaceAlpha, widgetEdge);
 }

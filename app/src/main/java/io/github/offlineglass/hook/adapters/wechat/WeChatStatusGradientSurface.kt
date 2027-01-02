@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 import java.lang.ref.WeakReference
@@ -53,6 +54,9 @@ internal object WeChatStatusGradientSurface {
         var originalColor = window.statusBarColor
         var originalContrast = window.isStatusBarContrastEnforced
         var statusColor = Color.TRANSPARENT
+        var originalIcons: Int? = null
+        var appliedIcons: Int? = null
+        var requestedStatus = false
         val originalFlags = window.decorView.systemUiVisibility
         val drawings = WeakHashMap<View, Drawing>()
         val nativePadding = WeakHashMap<View, Int>()
@@ -81,6 +85,9 @@ internal object WeChatStatusGradientSurface {
     private class ProfilePaint(val tint: ColorDrawable, var height: Int)
     private val windows = WeakHashMap<Window, Surface>()
     private val roots = WeakHashMap<View, Surface>()
+    // A conversation above a separate, already inset list owns only its moving
+    // overlay. It must never enter the window color/appearance interception map.
+    private val localChats = WeakHashMap<View, Drawing>()
     private val nativeStatusOwners = WeakHashMap<View, Surface>()
     private val conversationStatusOwners = WeakHashMap<View, Unit>()
     private val profileStatusOwners = WeakHashMap<View, ProfilePaint>()
@@ -114,7 +121,7 @@ internal object WeChatStatusGradientSurface {
         }
     }
 
-    fun showConversation(owner: View, gradient: WeChatStatusGradient, page: View?, progressive: Boolean) {
+    fun showConversation(owner: View, gradient: WeChatStatusGradient, dark: Boolean, page: View?, progressive: Boolean) {
         val window = windowOf(owner)?.takeIf { it.peekDecorView() === owner.rootView } ?: return
         val decor = window.decorView
         val height = statusHeight(decor)
@@ -137,11 +144,17 @@ internal object WeChatStatusGradientSurface {
         // Keep the overlay aligned to the moving chat rather than filling any
         // portion of the launcher that is still visible during a room slide.
         val left = conversationPosition[0] - drawingPosition[0]
+        if (localChats.containsKey(owner) || (!roots.containsKey(owner) &&
+                WeChatChatWindowScope.isLocal(owner, decor))) {
+            draw(localChats, owner, gradient, height, host, left, top)
+            gradient.update(host, page, progressive)
+            return
+        }
         val surface = windows.getOrPut(window) { Surface(window) }
         roots[owner] = surface
         writing = true
-        try { applyWindow(window) } finally { writing = false }
-        draw(surface, owner, gradient, height, host, left, top)
+        try { applyWindow(window, surface, dark) } finally { writing = false }
+        draw(surface.drawings, owner, gradient, height, host, left, top)
         gradient.update(host, page, progressive)
     }
 
@@ -204,7 +217,7 @@ internal object WeChatStatusGradientSurface {
         } else if (!drawsUnderStatus) {
             val tint = surface.drawings[decor]?.drawable as? ColorDrawable ?: ColorDrawable(color)
             if (tint.color != color) tint.color = color
-            draw(surface, decor, tint, height)
+            draw(surface.drawings, decor, tint, height)
         }
         return surface.profileViewport
     }
@@ -316,15 +329,10 @@ internal object WeChatStatusGradientSurface {
             }
         })
         nativeStatusType = nativeStatus
-        WeChatUiHooks.hookAllMethods(View::class.java, "setPadding", object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                if (writing) return
-                val view = param.thisObject as? View ?: return
-                val surface = nativeStatusOwners[view] ?: return
-                surface.nativePadding[view] = param.args[1] as Int
-                param.args[1] = 0
-            }
-        })
+        WeChatViewHooks.padding({ if (writing) null else nativeStatusOwners[it] }) { view, surface, args ->
+            surface.nativePadding[view] = args[1] as Int
+            args[1] = 0
+        }
     }
 
     private fun activityOf(view: View): Activity? {
@@ -351,7 +359,7 @@ internal object WeChatStatusGradientSurface {
         }
     }
 
-    fun show(container: View, gradient: WeChatStatusGradient, host: View, page: View?, progressive: Boolean) {
+    fun show(container: View, gradient: WeChatStatusGradient, dark: Boolean, host: View, page: View?, progressive: Boolean) {
         val window = windowOf(container) ?: return
         // The launcher can still be shown underneath the native chat during a
         // slide transition. Its window-wide policy must yield to that chat.
@@ -387,28 +395,45 @@ internal object WeChatStatusGradientSurface {
                 }
                 ancestor = ancestor.parent as? View
             }
-            applyWindow(window)
+            applyWindow(window, surface, dark)
         } finally { writing = false }
-        draw(surface, host, gradient, height)
+        draw(surface.drawings, host, gradient, height)
         gradient.update(host, page, progressive)
     }
 
-    private fun applyWindow(window: Window) {
+    private fun applyWindow(window: Window, surface: Surface, dark: Boolean) {
         if (window.statusBarColor != Color.TRANSPARENT) window.statusBarColor = Color.TRANSPARENT
         if (window.isStatusBarContrastEnforced) window.isStatusBarContrastEnforced = false
         val decor = window.decorView
         val flags = decor.systemUiVisibility or layoutFlags
         if (decor.systemUiVisibility != flags) decor.systemUiVisibility = flags
+        val controller = window.insetsController ?: return
+        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+        val current = controller.systemBarsAppearance and mask
+        val target = if (dark) 0 else mask
+        if (current != target) {
+            if (surface.appliedIcons != current) surface.originalIcons = current
+            controller.setSystemBarsAppearance(target, mask)
+            surface.appliedIcons = target
+        }
+        // Request only the status bar, once per hidden interval on the focused page.
+        val bars = WindowInsets.Type.statusBars()
+        if (decor.rootWindowInsets?.isVisible(bars) != false) surface.requestedStatus = false
+        else if (!surface.requestedStatus && decor.hasWindowFocus() &&
+            window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN == 0) {
+            surface.requestedStatus = true
+            controller.show(bars)
+        }
     }
 
     private fun draw(
-        surface: Surface, owner: View, gradient: Drawable, height: Int,
+        drawings: WeakHashMap<View, Drawing>, owner: View, gradient: Drawable, height: Int,
         host: View = owner, left: Int = 0, top: Int = 0,
     ) {
-        val drawing = surface.drawings[owner]
+        val drawing = drawings[owner]
         if (drawing == null || drawing.drawable !== gradient || drawing.host.get() !== host) {
             drawing?.remove()
-            surface.drawings[owner] = Drawing(host, gradient)
+            drawings[owner] = Drawing(host, gradient)
             host.overlay.add(gradient)
         }
         val right = left + owner.width
@@ -419,6 +444,7 @@ internal object WeChatStatusGradientSurface {
     }
 
     fun hide(root: View) {
+        localChats.remove(root)?.remove()
         val surface = roots.remove(root) ?: return
         val window = surface.window.get()
         val decor = surface.decor.get()
@@ -445,6 +471,13 @@ internal object WeChatStatusGradientSurface {
                     }
                     // A status color write can add a system color view to
                     // DecorView. The closing window must finish its own teardown.
+                    surface.originalIcons?.let { original ->
+                        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        window.insetsController?.let { controller ->
+                            if ((controller.systemBarsAppearance and mask) == surface.appliedIcons)
+                                controller.setSystemBarsAppearance(original, mask)
+                        }
+                    }
                     window.statusBarColor = surface.originalColor
                     window.isStatusBarContrastEnforced = surface.originalContrast
                     if (decor != null && surface.extendsIntoStatus) decor.systemUiVisibility = (decor.systemUiVisibility and layoutFlags.inv()) or

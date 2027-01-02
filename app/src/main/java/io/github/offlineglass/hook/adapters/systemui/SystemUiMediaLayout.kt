@@ -44,7 +44,7 @@ internal object SystemUiMediaLayout {
             layout.get(requireNotNull(constraint.invoke(set, id)) { "Missing media constraint $id" })
 
         fun enabled(owner: Any): Boolean {
-            if (SystemUiGlass.config?.enabled != true) return false
+            if (SystemUiGlass.config?.controlsShade != true) return false
             val view = holder.get(owner)?.let { player.get(it) as? View }
             return view == null || SystemUiScope.mode(view) != SystemUiScope.Mode.KEYGUARD
         }

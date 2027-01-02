@@ -4,15 +4,20 @@ import android.view.View
 import android.view.ViewGroup
 import io.github.offlineglass.hook.NavigationCandidate
 import io.github.offlineglass.hook.adapters.AdapterNavigationSearch
-import io.github.offlineglass.hook.adapters.AppNativeChromeController
 import io.github.offlineglass.hook.adapters.TargetAdapter
 import io.github.offlineglass.targets.TargetSpec
 
 /** Native five-cell rows verified in 47.0.3 and 47.1.4. */
 internal object TikTokAdapter : TargetAdapter {
     override val key = "tiktok"
+    override val observeWindowTouches = true
+    override fun onWindowTouch(host: View, event: android.view.MotionEvent) {
+        ((host as? io.github.offlineglass.hook.GlassHostLayout)?.appNavigationState as? TikTokNavigationState)
+            ?.observeSeek(event)
+    }
     override val glasmioTabLabels get() = targetSpec.entryLabels
-    override val feedCollapseUsesDwell = true
+    override fun pageFeedCollapseEnabled(config: io.github.offlineglass.config.GlassConfig) =
+        config.feedScrollCollapse
     override val supportsNativeEnglishLocale = true
     // As in Bilibili, the renderer owns each panel's shadow. The platform
     // outline covers the full host, including the detached action and gap.
@@ -85,9 +90,7 @@ internal object TikTokAdapter : TargetAdapter {
                 0, 0, android.view.Gravity.TOP or android.view.Gravity.START)
     override val keepsOpticalSurfaceDuringBarAnimation = true
     override val opticalSurfaceFollowsBarTransform = false
-    override fun immersionWasReset(immersiveStub: Any?): Boolean = immersiveStub != null &&
-        runCatching { io.github.offlineglass.hook.compat.XposedHelpers.callMethod(immersiveStub, "isForceImmersive") as? Boolean }
-            .getOrNull() == false
+    override val monitorsImmersionReset = true
     override fun configureNavigationInsets(decor: View, enabled: Boolean) = TikTokInsets.configure(decor, enabled)
     override fun installBootstrapHooks(param: io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage.LoadPackageParam) {
         if (param.processName == param.packageName) TikTokNativeTextureFactory.bootstrap(param.classLoader)
@@ -112,13 +115,8 @@ internal object TikTokAdapter : TargetAdapter {
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? =
         TikTokNativeNavigation.find(root)?.let { NavigationCandidate(it, 5, 1000) }
 
-    override fun createNativeChromeController() = object : AppNativeChromeController {
-        override fun update(host: View, source: ViewGroup?) {
-            source?.let(::suppressNativeBottomChrome)
-        }
-    }
     override fun suppressNativeBottomChrome(navigation: ViewGroup) {
-        navigation.background = null
+        if (navigation.background != null) navigation.background = null
         val shell = navigation.parent as? ViewGroup ?: return
         val tolerance = (2f * navigation.resources.displayMetrics.density).coerceAtLeast(1f)
         for (index in 0 until shell.childCount) {

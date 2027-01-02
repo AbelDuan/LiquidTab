@@ -30,7 +30,7 @@ internal object SpotifyTopDrawer {
                 val state=State(drawer,source,child,activity.window.decorView)
                 states[drawer]=state;activities[activity]=WeakReference(state);state.add(layer)
                 if(drawer.javaClass !in hooked) {
-                    // ux41's push-content callback is uniquely void(float).
+                    // The push-content callback is uniquely void(float).
                     // Its name is intentionally not part of the compatibility contract.
                     drawer.javaClass.declaredMethods.singleOrNull { it.returnType==Void.TYPE &&
                         !Modifier.isStatic(it.modifiers) && it.parameterTypes.contentEquals(arrayOf(Float::class.javaPrimitiveType))
@@ -63,6 +63,7 @@ internal object SpotifyTopDrawer {
         private val nativePaint=drawer.javaClass.fields.singleOrNull { it.type==Paint::class.java }
         private val matrix=Matrix();private val rootMatrix=Matrix();private val inverse=Matrix()
         private val visible=Rect();private val clip=RectF();private val clipInt=Rect()
+        private val rootLocation=IntArray(2)
         var open=false;private set
         private var lastOffset=-1f
         fun alive()=source.get()?.isAttachedToWindow==true
@@ -93,7 +94,7 @@ internal object SpotifyTopDrawer {
             var nativeAlpha=1f;var ancestor: View?=native
             while(ancestor!=null && ancestor!==root) { nativeAlpha*=ancestor.alpha;ancestor=ancestor.parent as? View }
             panel.getGlobalVisibleRect(visible)
-            val rootLocation=IntArray(2);root.getLocationOnScreen(rootLocation)
+            root.getLocationOnScreen(rootLocation)
             visible.offset(-rootLocation[0],-rootLocation[1])
             val rtl=drawer.layoutDirection==View.LAYOUT_DIRECTION_RTL
             clip.set(if(rtl)0f else visible.right.toFloat(),0f,if(rtl)visible.left.toFloat() else root.width.toFloat(),root.height.toFloat())

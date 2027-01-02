@@ -155,7 +155,7 @@ internal object SystemUiMediaReturn {
             override fun afterHookedMethod(p: MethodHookParam) {
                 val owner = p.thisObject
                 val config = SystemUiGlass.config
-                if (p.hasThrowable() || config?.enabled != true || !config.usesShadeLiquidGlass ||
+                if (p.hasThrowable() || config?.rendersShadeGlass != true ||
                     collapsing.invoke(owner) != true || closingShade.invoke(owner) == true) {
                     returns.remove(owner)?.release()
                     return

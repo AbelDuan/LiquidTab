@@ -43,6 +43,7 @@ internal object BilibiliCommentGlass {
 
     fun available(): Boolean = bridge != null
     fun isRegisteredView(view: View): Boolean = owners[view]?.get() != null
+    internal fun hasInternationalControls(view: View): Boolean = owners[view]?.get()?.inputParts == 3
 
     fun pageColor(packed: Long) { sceneBaseColor = (packed ushr 32).toInt() or Color.BLACK }
 
@@ -82,7 +83,7 @@ internal object BilibiliCommentGlass {
             val original = args[4] ?: api.empty()
             // Keep the native click targets above a zero-height layout slot.
             // Its sibling list can fill the released space behind both lenses.
-            args[4] = api.pad(api.floatInput(original), side, 0f, side, bottom)
+            args[4] = api.input(original, side, bottom)
             args[9] = (args[9] as Int) and 24576.inv()
             composing.set(owner)
             true
@@ -169,20 +170,16 @@ internal object BilibiliCommentGlass {
         }.onFailure {
             bridge = null
             XposedBridge.log("[LiquidTab/BilibiliCommentGlass] unsupported ABI: $it")
-            val error = it.stackTraceToString()
-            XposedBridge.hookAllMethods(Activity::class.java, "onPostResume", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    (param.thisObject as? Activity)?.getExternalFilesDir(null)
-                        ?.resolve("liquidtab-comment-glass-error.txt")?.writeText(error)
-                }
-            })
+            BilibiliCommentBinding.reportGlassError(it.stackTraceToString())
         }
     }
 
     internal fun decorateInternational(modifier: Any, circular: Boolean): Any? {
         val owner = composing.get() ?: return null
         val spaced = if (circular) modifier else owner.api.pad(modifier, 0f, 0f, 8f, 0f)
-        return (if (circular) owner.emoji else owner.text).decorate(spaced)
+        return (if (circular) owner.emoji else owner.text).decorate(spaced).also {
+            owner.inputParts = owner.inputParts or (if (circular) 2 else 1)
+        }
     }
     internal fun touchActivity(activity: Activity, event: MotionEvent) {
         if (owners.isEmpty()) return
@@ -197,7 +194,7 @@ internal object BilibiliCommentGlass {
         val empty: Any
         fun view(composer: Any?): View?
         fun pad(base: Any, start: Float, top: Float, end: Float, bottom: Float): Any
-        fun floatInput(base: Any): Any
+        fun input(base: Any, side: Float, bottom: Float): Any
         fun decorate(base: Any, draw: (Any) -> Unit, position: (Any) -> Unit): Any
         fun updateBounds(coordinates: Any, view: View, bounds: RectF)
         fun newState(): Any
@@ -267,8 +264,8 @@ internal object BilibiliCommentGlass {
         fun view(composer: Any?): View? = if (intl != null) intl.view(composer)
             else XposedHelpers.callMethod(composer, "consume", localView) as? View
         private val thenModifier by lazy { modifier.getMethod("then", modifier) }
-        fun floatInput(native: Any): Any = intl?.floatInput(native)
-            ?: requireNotNull(thenModifier.invoke(floatingInputModifier, native))
+        fun input(native: Any, side: Float, bottom: Float): Any = intl?.input(native, side, bottom)
+            ?: pad(requireNotNull(thenModifier.invoke(floatingInputModifier, native)), side, 0f, side, bottom)
         fun pad(base: Any, start: Float, top: Float, end: Float, bottom: Float): Any = intl?.pad(base, start, top, end, bottom)
             ?: requireNotNull(padding.invoke(null, base, start, top, end, bottom))
         fun newState(): Any = intl?.newState() ?: state.invoke(null, 0L, null, 2, null)
@@ -339,6 +336,7 @@ internal object BilibiliCommentGlass {
 
     private class Owner(view: View, val api: Bridge) {
         val view = WeakReference(view)
+        var inputParts = 0
         val text = Button(this, false)
         val emoji = Button(this, true)
         private var scene = RenderNode("BilibiliCommentScene")
@@ -427,6 +425,7 @@ internal object BilibiliCommentGlass {
             ambientHost.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
                 override fun onPreDraw(): Boolean {
                     if (!view.isAttachedToWindow) {
+                        if (api.international && owners[view]?.get() === this@Owner) owners.remove(view)
                         text.release()
                         emoji.release()
                         if (separateLists) {
@@ -561,6 +560,7 @@ internal object BilibiliCommentGlass {
                 config = HookConfigReader.read(source.context, source.context.packageName)
                 configTime = SystemClock.uptimeMillis()
             }
+            if (config.solidBarEnabled) return null
             if (scene.hasDisplayList() && !sceneBounds.isEmpty) return scene
             awaitingScene = true
             XposedHelpers.callMethod(sceneRevision, "getValue")
@@ -574,7 +574,7 @@ internal object BilibiliCommentGlass {
         private val node = RenderNode("BilibiliCommentButton")
         private val ambientNode = RenderNode("BilibiliCommentButtonAmbient")
         private val ambientPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private val lens = io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER)
+        private val lens by lazy(LazyThreadSafetyMode.NONE) { io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER) }
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val path = Path()
         private val exterior = Path()
@@ -615,7 +615,9 @@ internal object BilibiliCommentGlass {
                 runCatching { draw(scope) }.onFailure {
                     if (!diagnosticWritten) {
                         diagnosticWritten = true
-                        owner.view.get()?.context?.getExternalFilesDir(null)?.resolve("liquidtab-comment-glass-error.txt")?.writeText(it.stackTraceToString())
+                        owner.view.get()?.context?.let { context ->
+                            writeHomeReport(context, "liquidtab-comment-glass-error.txt", it.stackTraceToString())
+                        }
                     }
                     owner.api.drawContent(scope)
                 }
@@ -623,7 +625,7 @@ internal object BilibiliCommentGlass {
         private val positionCallback: (Any) -> Unit = { coordinates ->
             val first = bounds.isEmpty
             owner.api.updateBounds(coordinates, owner.view, bounds)
-            if (first && !bounds.isEmpty && !embedded && !legacy && !owner.config.solidBarEnabled)
+            if (first && !bounds.isEmpty && (!embedded || lastInput == null) && !legacy && !owner.config.solidBarEnabled)
                 XposedHelpers.callMethod(drawState, "setValue", ++drawVersion)
             owner.invalidateAmbient()
         }
@@ -669,13 +671,20 @@ internal object BilibiliCommentGlass {
             } finally { recording = false }
         }
 
-        private fun drawEmbedded(source: View, canvas: Canvas, scene: RenderNode, dark: Boolean,
+        private fun drawEmbedded(source: View, canvas: Canvas, scene: RenderNode?, dark: Boolean,
                                  width: Int, height: Int): Boolean {
             if (!owner.config.glassmioEnabled || !owner.config.liquidGlassEnabled ||
                 !canvas.isHardwareAccelerated || width <= 0 || height <= 0) return false
+            // The editor and list may relayout in separate frames. Don't replace a
+            // valid lens with an empty scene during the focus handoff.
+            if (!owner.api.international && scene == null && lastInput?.hasDisplayList() == true &&
+                material.hasDisplayList() && material.width == width && material.height == height) {
+                canvas.drawRenderNode(material)
+                return true
+            }
             lastInput = scene
-            lastX = owner.sceneBounds.left - bounds.left
-            lastY = owner.sceneBounds.top - bounds.top
+            lastX = if (scene == null) 0f else owner.sceneBounds.left - bounds.left
+            lastY = if (scene == null) 0f else owner.sceneBounds.top - bounds.top
             material.setPosition(0, 0, width, height)
             val output = material.beginRecording()
             embedded = try {
@@ -771,6 +780,7 @@ internal object BilibiliCommentGlass {
                 }
                 embedded = false
                 legacy = false
+                val scene = owner.capture()
                 if (!owner.config.glassmioEnabled || !owner.config.liquidGlassEnabled || owner.config.solidBarEnabled)
                     control.release()
                 if (owner.config.solidBarEnabled) {
@@ -785,9 +795,12 @@ internal object BilibiliCommentGlass {
                     owner.api.drawContent(scope)
                     return
                 }
-                val scene = owner.capture()
-                if (scene != null && !bounds.isEmpty && drawEmbedded(source, canvas, scene, dark,
-                        width.roundToInt(), height.roundToInt())) {
+                if (owner.config.glassmioEnabled && owner.config.liquidGlassEnabled) {
+                    // Mount once, even before Compose publishes the list coordinates.
+                    // The retained output receives the first real scene via refresh().
+                    drawEmbedded(source, canvas, scene?.takeUnless { bounds.isEmpty }, dark,
+                        width.roundToInt(), height.roundToInt())
+                    if (node.hasDisplayList()) node.discardDisplayList()
                     if (ambientNode.hasDisplayList()) {
                         ambientNode.discardDisplayList()
                         owner.invalidateAmbient()
@@ -819,21 +832,23 @@ internal object BilibiliCommentGlass {
                     legacy = true
                     refresh(source, scene)
                     val postureView = owner.view.get()
-                    postureView?.let { io.github.offlineglass.rendering.PostureGlass.sync(
+                    if (owner.config.liquidGlassEnabled) postureView?.let { io.github.offlineglass.rendering.PostureGlass.sync(
                         lens, it, owner.config.postureEffectsEnabled && owner.config.liquidGlassEnabled && !owner.config.solidBarEnabled,
                         owner.config.liquidViscosity,
                         owner.config.flowHorizontalStrength, owner.config.flowVerticalStrength,
                     ) }
-                    val postureChanged = io.github.offlineglass.rendering.PostureGlass.effectChanged(lens)
+                    val postureChanged = owner.config.liquidGlassEnabled && io.github.offlineglass.rendering.PostureGlass.effectChanged(lens)
                     if (postureChanged || effectWidth != width || effectHeight != height || effectDensity != density ||
                         effectPad != pad || effectBlur != blurRadius || effectLiquid != owner.config.liquidGlassEnabled ||
                         effectRefraction != owner.config.refractionStrength) {
-                        lens.setFloatUniform("size", width, height)
-                        lens.setFloatUniform("offset", -pad.toFloat(), -pad.toFloat())
-                        lens.setFloatUniform("cornerRadii", radius, radius, radius, radius)
-                        lens.setFloatUniform("refractionHeight", min(height / 2f, 24f * density))
-                        lens.setFloatUniform("refractionAmount", -24f * density * owner.config.refractionScale)
-                        lens.setFloatUniform("depthEffect", 0f)
+                        if (owner.config.liquidGlassEnabled) {
+                            lens.setFloatUniform("size", width, height)
+                            lens.setFloatUniform("offset", -pad.toFloat(), -pad.toFloat())
+                            lens.setFloatUniform("cornerRadii", radius, radius, radius, radius)
+                            lens.setFloatUniform("refractionHeight", min(height / 2f, 24f * density))
+                            lens.setFloatUniform("refractionAmount", -24f * density * owner.config.refractionScale)
+                            lens.setFloatUniform("depthEffect", 0f)
+                        }
                         val blur = NativeBackdropBlur.effect(blurRadius)
                         node.setRenderEffect(if (owner.config.liquidGlassEnabled)
                             RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "content"), blur) else blur)

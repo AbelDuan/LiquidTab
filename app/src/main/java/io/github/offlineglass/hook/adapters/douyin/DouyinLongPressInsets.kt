@@ -75,8 +75,8 @@ internal object DouyinLongPressInsets {
                                 .append(" mb=").append((lp as? ViewGroup.MarginLayoutParams)?.bottomMargin).append('\n')
                             node = current.parent as? View
                         }
-                        runCatching { java.io.File(owner.context.getExternalFilesDir(null), "dy_longpress_insets_status.txt")
-                            .writeText("time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()} content=$rect decor=${decor.width}x${decor.height}\n$chain") }
+                        writePageReport(owner.context, "dy_longpress_insets_status.txt",
+                            "time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()} content=$rect decor=${decor.width}x${decor.height}\n$chain")
                     }
                 }
             })

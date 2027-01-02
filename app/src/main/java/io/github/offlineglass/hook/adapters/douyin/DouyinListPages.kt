@@ -36,6 +36,8 @@ internal object DouyinListPages {
         installed = true
     }
 
+    fun directRole(view: View): String? = if (view is ViewGroup) roots[view] else null
+
     fun role(view: View): String? {
         var node: View? = view
         repeat(32) {
@@ -44,6 +46,16 @@ internal object DouyinListPages {
             node = node?.parent as? View
         }
         return null
+    }
+
+    // The tab selection changes after the horizontal drag. During that interval
+    // the feed must not draw buttons over the incoming list.
+    fun coversFeed(window: View, rect: android.graphics.Rect): Boolean {
+        for (page in roots.keys) {
+            if (page.isAttachedToWindow && page.rootView === window && page.isShown && page.alpha > .01f &&
+                page.getGlobalVisibleRect(rect) && rect.width() > 1 && rect.height() > window.height / 2) return true
+        }
+        return false
     }
 
     fun contains(container: View): Boolean = roots.keys.any { page ->
@@ -151,8 +163,8 @@ internal object DouyinListPages {
             if (text != null && text != report) {
                 report = text
                 reports++
-                runCatching { java.io.File(window.context.getExternalFilesDir(null), "dy_list_page_status.txt")
-                    .writeText("time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()}\n$text") }
+                writePageReport(window.context, "dy_list_page_status.txt",
+                    "time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()}\n$text")
             }
         }
 

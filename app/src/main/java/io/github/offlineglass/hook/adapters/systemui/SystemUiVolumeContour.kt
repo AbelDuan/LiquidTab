@@ -59,6 +59,7 @@ internal object SystemUiVolumeContour {
         val output = Outline()
         val path = Path()
         var backings: Backings? = null
+        var progress: WeakReference<View>? = null
         private val matrix = Matrix()
         private var observer = WeakReference<ViewTreeObserver>(null)
         private var original = false
@@ -72,6 +73,7 @@ internal object SystemUiVolumeContour {
         private var smoothing = Float.NaN
 
         fun observe(view: View) {
+            if (!SystemUiGlass.controlsPlates || !view.isAttachedToWindow) return
             val tree = view.viewTreeObserver
             if (observer.get() === tree || !tree.isAlive) return
             observer.get()?.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
@@ -81,6 +83,10 @@ internal object SystemUiVolumeContour {
 
         override fun onPreDraw(): Boolean {
             val group = host.get() ?: return true
+            if (!SystemUiGlass.controls(SystemUiGlass.modeFor(group))) {
+                release(group)
+                return true
+            }
             val owner = surface.get()
             backings?.refresh(group, owner)
             if (owner == null || owner.parent !== group || !owner.isShown ||
@@ -105,7 +111,10 @@ internal object SystemUiVolumeContour {
                 output.alpha = 0f
                 left = x; top = y; width = owner.width; height = owner.height
                 radius = r; smoothing = smooth
-                if (!active) original = group.clipToOutline
+                if (!active) {
+                    original = group.clipToOutline
+                    refreshProgress(group)
+                }
                 active = true
                 group.invalidateOutline()
             }
@@ -113,20 +122,45 @@ internal object SystemUiVolumeContour {
             return true
         }
 
+        fun release(view: View) {
+            backings?.setShared(view, false)
+            restore(view)
+        }
+
+        // RoundRectFrameLayout records its own clip in dispatchDraw. Updating
+        // the outer RenderNode alone cannot remove an already recorded round rect.
+        private fun refreshProgress(group: View) {
+            progress?.get()?.takeIf { it.parent === group }?.invalidate()
+        }
+
         private fun restore(view: View) {
             if (!active) return
             active = false
             view.clipToOutline = original
             view.invalidateOutline()
+            refreshProgress(view)
         }
 
         override fun onViewAttachedToWindow(v: View) = observe(v)
-        override fun onViewDetachedFromWindow(v: View) {
+        override fun onViewDetachedFromWindow(v: View) = pause(v)
+
+        fun pause(v: View) {
             observer.get()?.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
             observer.clear()
-            backings?.setShared(v, false)
-            restore(v)
+            release(v)
         }
+    }
+
+    // A holder may survive a live disable, or be recycled while disabled.
+    // Keep its attach listener and semantic binding for the next enable.
+    fun observationChanged(enabled: Boolean) {
+        hosts.toList().forEach { (view, clip) ->
+            if (enabled) clip.observe(view) else clip.pause(view)
+        }
+    }
+
+    fun release(mode: SystemUiScope.Mode) {
+        hosts.toList().forEach { (view, clip) -> if (SystemUiGlass.modeFor(view) == mode) clip.release(view) }
     }
 
     fun shareSliderBackdrop(host: View, surface: View, layers: List<View>, drawBefore: View? = null) {
@@ -168,10 +202,18 @@ internal object SystemUiVolumeContour {
         }
     }
 
-    private fun enabled(view: View) = SystemUiGlass.config?.let {
-        it.enabled && (SystemUiGlass.circular(view) || it.systemUiGlasmioCurve || it.usesShadeLiquidGlass && it.systemUiShadeContinuousCorners) &&
-            SystemUiMaterial.liveBackdrop(SystemUiGlass.modeFor(view))
-    } == true
+    fun bindProgress(host: View, surface: View, progress: View) {
+        val clip = hosts[host] ?: return
+        if (clip.surface.get() !== surface || surface.parent !== host || progress.parent !== host ||
+            progress === surface || clip.progress?.get() === progress) return
+        clip.progress = WeakReference(progress)
+        if (clip.active) progress.invalidate()
+    }
+
+    private fun enabled(view: View): Boolean {
+        val mode = SystemUiGlass.modeFor(view)
+        return SystemUiGlass.controls(mode) && (mode == SystemUiScope.Mode.POPUP || SystemUiMaterial.liveBackdrop(mode))
+    }
 
     fun hostOf(layer: View): View? {
         val host = members[layer]?.get() ?: return null

@@ -15,13 +15,21 @@
     <queries>
         <package android:name="com.android.systemui" />
         <package android:name="com.miui.aod" />
+        <package android:name="com.miui.miwallpaper" />
+        <package android:name="com.android.thememanager" />
         <package android:name="com.xiaomi.smarthome" />
         <package android:name="com.milink.service" />
         <package android:name="miui.systemui.plugin" />
+        <package android:name="com.miui.gallery" />
         <package android:name="com.miui.home" />
+        <package android:name="com.android.settings" />
         <package android:name="com.miui.personalassistant" />
         <package android:name="com.miui.securitycenter" />
+        <package android:name="com.miui.securitycore" />
+        <package android:name="com.android.permissioncontroller" />
         <package android:name="com.android.calendar" />
+        <package android:name="com.android.deskclock" />
+        <package android:name="com.android.fileexplorer" />
         <package android:name="com.mi.health" />
         <package android:name="com.ss.android.ugc.aweme" />
         <package android:name="com.zhiliaoapp.musically" />
@@ -50,15 +58,27 @@
             android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
                 <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
             </intent-filter>
         </activity>
 
-        
+        <activity-alias
+            android:name=".LauncherIcon"
+            android:targetActivity=".MainActivity"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <receiver android:name=".hook.adapters.mi_gallery.GalleryStartupReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
         <receiver android:name=".hook.adapters.personalassistant.AssistantUpdateReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
@@ -91,4 +111,3 @@
         
     </application>
 </manifest>
-

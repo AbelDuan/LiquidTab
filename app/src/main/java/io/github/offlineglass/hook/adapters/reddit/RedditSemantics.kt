@@ -10,6 +10,7 @@ internal class RedditSemantics {
     private val methods = HashMap<Pair<Class<*>, String>, Method?>()
     private val translations = HashMap<Class<*>, Method>()
     private val geometry = java.util.WeakHashMap<Any, Rect>()
+    private var stripGeometry = emptyMap<Pair<String?, String>, Rect>()
     private var geometryOwner: java.lang.ref.WeakReference<View>? = null
     private var geometrySize = 0L
     private fun method(type: Class<*>, role: String, predicate: (Method) -> Boolean): Method? =
@@ -23,14 +24,54 @@ internal class RedditSemantics {
         val tag get() = properties["TestTag"] as? String
         val selected get() = properties["Selected"] as? Boolean
     }
-    data class Tab(val entry: Entry, val bounds: Rect, val action: Any, val revision: Int, val badge: Any?)
+    data class Tab(val entry: Entry, val bounds: Rect, val action: Any, val revision: Int, val badge: Any?,
+                   val label: String?)
     data class Binding(val owner: View, val bar: Entry, val bounds: Rect, val tabs: List<Tab>,
                        val draw: Method, val canvasType: Class<*>, val canvasField: java.lang.reflect.Field,
-                       val invalidateLayers: Method, val root: Any, val translate: Method, val maskLayout: Any)
+                       val invalidateLayers: Method, val root: Any, val translate: Method, val maskLayout: Any) {
+        val labels = tabs.map { it.label.orEmpty() }.takeIf { values -> values.none(String::isBlank) }
+    }
     var failure = "not resolved"; private set
     var homeFeedLayout: Any? = null; private set
+    var notificationList: Any? = null; private set
+    var expandedSearch: Any? = null; private set
     data class TopControl(val entry: Entry, val bounds: Rect?, val revision: Int)
     var topControls = emptyList<TopControl>(); private set
+    data class Channel(val entry: Entry, val title: String, val selected: Boolean, val bounds: Rect)
+    data class Channels(val row: Any, val tabs: List<Channel>)
+    var channels: Channels? = null; private set
+    var channelStatus = "no home strip"; private set
+
+    private fun readChannels(owner: View, entries: List<Entry>): Channels? {
+        val row = entries.singleOrNull { it.tag == "home_tab_bar" } ?: return null
+        fun under(child: Entry, ancestor: Entry) =
+            generateSequence(child) { it.parent }.any { it === ancestor }
+        val items = entries.filter { it !== row && it.tag?.startsWith("home_tab_") == true && under(it, row) }
+        channelStatus = "home strip: ${items.size} tagged buttons"
+        if (items.size != 2 || items[0].tag == items[1].tag) return null
+        val measured = HashMap<Pair<String?, String>, Rect>()
+        val tabs = items.map { item ->
+            val branch = entries.filter { under(it, item) }
+            val action = branch.singleOrNull { it.selected != null &&
+                it.properties["OnClick"]?.let(::callback) != null }
+            val texts = branch.mapNotNull { (it.properties["Text"] as? List<*>)?.singleOrNull()
+                ?.toString()?.trim()?.takeIf(String::isNotEmpty) }.distinct()
+            channelStatus = "home strip: selected=${branch.count { it.selected != null }} actions=${branch.count { "OnClick" in it.properties }} titles=${texts.size}"
+            if (action == null || texts.size != 1) return null
+            val node = owner.accessibilityNodeProvider?.createAccessibilityNodeInfo(action.id)
+            val rect = try { node?.let { Rect().also(it::getBoundsInScreen) } }
+                finally { @Suppress("DEPRECATION") node?.recycle() }
+            val key = item.tag to texts.single()
+            val bounds = rect?.takeIf { it.width() > 0 && it.height() >= 28 * owner.resources.displayMetrics.density }
+                ?.also { measured[key] = Rect(it) } ?: stripGeometry[key] ?: return null
+            Channel(action, texts.single(), action.selected == true, bounds)
+        }.sortedBy { it.bounds.left }
+        if (tabs.count { it.selected } != 1 || tabs[0].bounds.right > tabs[1].bounds.left + 2 ||
+            kotlin.math.abs(tabs[0].bounds.centerY() - tabs[1].bounds.centerY()) > 2) return null
+        if (measured.size == 2) stripGeometry = measured
+        channelStatus = "home strip verified selected=${tabs.indexOfFirst { it.selected }}"
+        return Channels(row.layout, tabs)
+    }
 
     private fun configField(type: Class<*>) = RedditReflection.config(type)
     private fun properties(raw: Any): Map<String, Any?> {
@@ -57,10 +98,14 @@ internal class RedditSemantics {
 
     fun read(owner: View): Binding? = runCatching {
         homeFeedLayout = null
+        notificationList = null
+        expandedSearch = null
         topControls = emptyList()
+        channels = null
+        channelStatus = "no home strip"
         val size=(owner.width.toLong() shl 32) or (owner.height.toLong() and 0xffffffffL)
         if(geometryOwner?.get() !== owner || geometrySize != size) {
-            geometry.clear();geometryOwner=java.lang.ref.WeakReference(owner);geometrySize=size
+            geometry.clear();stripGeometry=emptyMap();geometryOwner=java.lang.ref.WeakReference(owner);geometrySize=size
         }
         val root = owner.javaClass.getMethod("getRoot").invoke(owner) ?: error("no layout root")
         val semantics = owner.javaClass.getMethod("getSemanticsOwner").invoke(owner) ?: error("no semantics owner")
@@ -83,6 +128,11 @@ internal class RedditSemantics {
             children.forEach { if (it != null) visit(it, entry, depth + 1) }
         }
         visit(first, null, 0)
+        expandedSearch = entries.singleOrNull { it.tag == "expanded_search_field" }?.layout
+        entries.singleOrNull { it.tag == "inbox_screen" }?.let { inbox ->
+            notificationList = entries.singleOrNull { entry -> entry.tag == "notifications_list" &&
+                generateSequence(entry.parent) { it.parent }.any { it === inbox } }?.layout
+        }
         val surface = entries.singleOrNull { it.tag == "home_screen_surface" }
         if (surface != null) {
             val columns = entries.filter { entry ->
@@ -90,24 +140,28 @@ internal class RedditSemantics {
                     generateSequence(entry.parent) { it.parent }.any { it === surface }
             }
             if (columns.size <= 1) homeFeedLayout = surface.layout
-            val menu = entries.singleOrNull { it.tag == "main_top_app_bar_navigation" }
-            val search = entries.singleOrNull { it.tag == "main_top_app_bar_search" &&
-                it.properties["OnClick"]?.let(::callback) != null }
-            if (menu != null && search != null && entries.count { child ->
-                    child.tag == "main_top_app_bar_navigation_icon" &&
-                        generateSequence(child.parent) { it.parent }.any { it === menu }
-                } == 1) {
-                topControls = listOf(menu, search).map { control ->
-                    val node = owner.accessibilityNodeProvider?.createAccessibilityNodeInfo(control.id)
-                    val rect = try { node?.let { Rect().also(it::getBoundsInScreen) } }
-                    finally { @Suppress("DEPRECATION") node?.recycle() }
-                    val revision = entries.filter { entry ->
-                        generateSequence(entry) { it.parent }.any { it === control }
-                    }.fold(owner.resources.configuration.uiMode) { hash, entry ->
-                        hash * 31 + entry.properties.filterKeys { it != "OnClick" }.hashCode()
-                    }
-                    TopControl(control, rect?.takeUnless(Rect::isEmpty), revision)
+        }
+        // The main toolbar also lives above Home's community suggestions
+        // when no HomeFeedScreen (and no home_screen_surface) is composed.
+        val menu = entries.singleOrNull { it.tag == "main_top_app_bar_navigation" }
+        val search = entries.singleOrNull { it.tag == "main_top_app_bar_search" &&
+            it.properties["OnClick"]?.let(::callback) != null }
+        if (menu != null && search != null && entries.count { child ->
+                child.tag == "main_top_app_bar_navigation_icon" &&
+                    generateSequence(child.parent) { it.parent }.any { it === menu }
+            } == 1) {
+            channels = runCatching { readChannels(owner, entries) }
+                .onFailure { channelStatus = "home strip rejected: ${it.javaClass.simpleName}" }.getOrNull()
+            topControls = listOf(menu, search).map { control ->
+                val node = owner.accessibilityNodeProvider?.createAccessibilityNodeInfo(control.id)
+                val rect = try { node?.let { Rect().also(it::getBoundsInScreen) } }
+                finally { @Suppress("DEPRECATION") node?.recycle() }
+                val revision = entries.filter { entry ->
+                    generateSequence(entry) { it.parent }.any { it === control }
+                }.fold(owner.resources.configuration.uiMode) { hash, entry ->
+                    hash * 31 + entry.properties.filterKeys { it != "OnClick" }.hashCode()
                 }
+                TopControl(control, rect?.takeUnless(Rect::isEmpty), revision)
             }
         }
         val bar = entries.filter { it.tag == "bottom_nav" }.singleOrNull() ?: error("bottom_nav missing or ambiguous")
@@ -136,12 +190,13 @@ internal class RedditSemantics {
             val revision = descendants.fold(1) { hash, child ->
                 hash * 31 + child.properties.filterKeys { it != "OnClick" }.hashCode()
             }
-            val count = descendants.singleOrNull { child ->
-                child !== entry && (child.properties["Text"] as? List<*>)?.singleOrNull()
-                    ?.toString()?.let { it.isNotEmpty() && it.trimEnd('+').all(Char::isDigit) } == true
-            }
+            fun text(child: Entry) = (child.properties["Text"] as? List<*>)?.singleOrNull()
+                ?.toString()?.trim()?.takeIf(String::isNotEmpty)
+            fun numeric(value: String) = value.trimEnd('+').let { it.isNotEmpty() && it.all(Char::isDigit) }
+            val count = descendants.singleOrNull { child -> child !== entry && text(child)?.let(::numeric) == true }
+            val label = descendants.mapNotNull(::text).filterNot(::numeric).distinct().singleOrNull()
             val badge = count?.let { RedditLayoutBranch.resolve(it.layout, entry.layout) }
-            Tab(entry, bounds(entry), action, revision, badge)
+            Tab(entry, bounds(entry), action, revision, badge, label)
         }.sortedBy { it.bounds.left }
         check(tabs.count { it.entry.selected == true } == 1) { "selection missing or ambiguous" }
         check(tabs.all { barBounds.contains(it.bounds) }) { "tab outside bar" }

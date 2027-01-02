@@ -14,14 +14,20 @@ import kotlin.math.abs
 internal class FacebookFeedInsets {
     private var active: Binding? = null
     private var nextProbe = 0L
+    private var probePager = java.lang.ref.WeakReference<ViewGroup>(null)
+    private var probeCount = -1
     private var lastFailure: String? = null
 
     fun update(tabs: FacebookTabs) {
         val old = active
         if (old != null && !old.current(tabs.pager)) clear()
         if (active == null) {
+            val pager = tabs.pager
+            if (pager.width <= 0 || pager.height <= 0 || pager.childCount == 0) return
             val now = SystemClock.uptimeMillis()
-            if (now < nextProbe) return
+            if (now < nextProbe && probePager.get() === pager && probeCount == pager.childCount) return
+            if (probePager.get() !== pager) probePager = java.lang.ref.WeakReference(pager)
+            probeCount = pager.childCount
             nextProbe = now + 1_000L
             val binding = discover(tabs.pager) ?: return
             active = binding

@@ -5,6 +5,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,11 +73,25 @@ internal fun DemoMenu(items: List<String>, selected: Int?, select: (Int) -> Unit
     val scene = LocalDemoScene.current ?: return
     var expanded by remember { mutableStateOf(false) }
     DemoSurface {
-        GlasmioMenu(expanded, { expanded = it }, items.size, backdrop = scene, exportChildBackdrop = false,
+        val labels = items.map { managerText(it) }
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val maxWidth = (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp - 32.dp).coerceAtLeast(1.dp)
+        val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+        val style = IosTypography.body
+        val width = remember(labels, density, measurer, style, maxWidth, selected != null) {
+            val textWidth = labels.maxOfOrNull { measurer.measure(it, style, softWrap = false).size.width } ?: 0
+            (with(density) { textWidth.toDp() } + 92.dp)
+                .coerceAtLeast(196.dp).coerceAtMost(maxWidth)
+        }
+        GlasmioMenu(expanded, { expanded = it }, items.size, menuWidth = width, backdrop = scene, exportChildBackdrop = false,
             anchor = anchor) { backdrop, close ->
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                items.forEachIndexed { index, label ->
-                    GlasmioMenuItem(title = managerText(label), checked = selected?.let { it == index },
+                // Glasmio reserves the icon column even on text-only rows. Put the check
+                // there instead of opening a second column in front of it.
+                labels.forEachIndexed { index, label ->
+                    val marked = selected == index
+                    GlasmioMenuItem(title = label, systemName = if (marked) "checkmark" else null,
+                        modifier = if (selected == null) Modifier else Modifier.semantics { this.selected = marked },
                         backdrop = backdrop, onClick = { close(); select(index) })
                 }
             }

@@ -8,6 +8,7 @@ import java.util.WeakHashMap
 /** Remove only the home pager's obsolete native bottom-tab reservation. */
 internal class XhsHomeViewport {
     private var pager: View? = null
+    val pages: ViewGroup? get() = pager as? ViewGroup
     private var root: View? = null
     private var scannedAt = Long.MIN_VALUE
     private val margins = WeakHashMap<View, Int>()

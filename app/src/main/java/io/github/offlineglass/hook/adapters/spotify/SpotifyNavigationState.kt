@@ -32,6 +32,9 @@ internal class SpotifyNavigationState : AppNavigationState {
     private fun resourceId(view: View, name: String): Int = resourceIds.getOrPut(name) {
         view.resources.getIdentifier(name, "id", "com.spotify.music")
     }
+    // Only the native window's ID bindings are reusable. Visibility, geometry
+    // and the contents of a Compose layer must still be read on each draw.
+    private val windowViews = SpotifyWindowViews()
     private var chromePassDone = false
     private var chromePassDrawingTime = Long.MIN_VALUE
     private var chromePassSource = java.lang.ref.WeakReference<ViewGroup>(null)
@@ -43,16 +46,13 @@ internal class SpotifyNavigationState : AppNavigationState {
         private var paddingHookInstalled = false
         private fun protectContentPadding(content: View) {
             if (!paddingHookInstalled) {
-                io.github.offlineglass.hook.compat.XposedBridge.hookAllMethods(View::class.java, "setPadding",
-                    object : io.github.offlineglass.hook.compat.XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val view = param.thisObject as? View ?: return
-                            if (immersiveContent.containsKey(view) &&
-                                view.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
-                                param.args[3] = 0
-                            }
-                        }
-                    })
+                val int = Integer.TYPE
+                SpotifyViewHooks.setter("setPadding", int, int, int, int) { view, chain ->
+                    if (immersiveContent.containsKey(view) &&
+                        view.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT)
+                        chain.args.toTypedArray().also { it[3] = 0 }
+                    else null
+                }
                 paddingHookInstalled = true
             }
             immersiveContent[content] = true
@@ -63,8 +63,7 @@ internal class SpotifyNavigationState : AppNavigationState {
     override fun pageAllowsNavigation(root: View?): Boolean? {
         root ?: return null
         val id = resourceId(root, "sidedrawer_compose_view")
-        val drawer = if (id != 0) root.findViewById<View>(id) else null
-        // ax41 creates the native side drawer under this stable resource ID.
+        val drawer = windowViews.find(root, id)
         // Check visible geometry too: a closed drawer may remain attached offscreen.
         return drawer == null || !drawer.isShown || drawer.alpha <= 0.001f ||
             !drawer.getGlobalVisibleRect(drawerVisibleBounds) || drawerVisibleBounds.isEmpty
@@ -83,17 +82,14 @@ internal class SpotifyNavigationState : AppNavigationState {
         canvas.drawPath(path, edgeGlowPaint)
         canvas.restoreToCount(saved)
     }
-    private var sceneRef: java.lang.ref.WeakReference<View>? = null
     override fun resolveBackdropScene(host: View): View? {
-        sceneRef?.get()?.takeIf { it.isAttachedToWindow && it.rootView === host.rootView && it.isShown }
-            ?.let { return it }
         // vertical_main.xml: page content belongs to the coordinator's fragment
         // subtree. Sample it directly, excluding sibling bottom chrome/overlays.
         val id = resourceId(host, "fragment_container")
-        return if (id != 0) host.rootView.findViewById<View>(id)?.takeIf {
+        return windowViews.find(host.rootView, id)?.takeIf {
             it.isAttachedToWindow && it.isShown &&
                 it.javaClass.name == "com.spotify.mainlayout.ui.view.containers.MainLayoutFragmentContainerView"
-        }?.also { sceneRef = java.lang.ref.WeakReference(it) } else null
+        }
     }
     override fun backdropSceneBaseColor(scene: View, fallback: Int) = 0xFF121212.toInt()
     // Compose can update text/scroll display lists without replacing the parent
@@ -158,7 +154,7 @@ internal class SpotifyNavigationState : AppNavigationState {
         if (!createPending) return pageIndex.coerceIn(0, slotCount - 1)
         val root = source?.rootView ?: return pageIndex
         val id = resourceId(root, "fragment_overlay_container")
-        val overlay = if (id != 0) root.findViewById<ViewGroup>(id) else null
+        val overlay = windowViews.find(root, id) as? ViewGroup
         val visible = overlay != null && overlay.isShown && overlay.childCount > 0 &&
             (0 until overlay.childCount).any { overlay.getChildAt(it).visibility == View.VISIBLE }
         if (visible) { createSeen = true; return 4 }
@@ -222,7 +218,7 @@ internal class SpotifyNavigationState : AppNavigationState {
         }
     }
     private var chromeEnabled = true
-    private val miniPlayerGlass = SpotifyMiniPlayerGlass()
+    private val miniPlayerGlass = SpotifyMiniPlayerGlass(windowViews)
     private var playerDock: SpotifyPlayerDock? = null
 
     override val ownsFeedCollapseGeometry = true
@@ -243,23 +239,37 @@ internal class SpotifyNavigationState : AppNavigationState {
         val dock = playerDock ?: return null
         return dock.indicatorGeometry(center, width)
     }
-    private val scrollPadding = java.util.WeakHashMap<ViewGroup, Pair<Int, Boolean>>()
-    private fun updateScrollSafety(host: View, mini: View?) {
+    private var scrollRef: java.lang.ref.WeakReference<ViewGroup>? = null
+    private var originalScrollPadding = 0
+    private var originalClip = false
+    private val scrollLocation = IntArray(2)
+    private val coverLocation = IntArray(2)
+
+    private fun releaseScroll() {
+        scrollRef?.get()?.let { view ->
+            view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, originalScrollPadding)
+            view.clipToPadding = originalClip
+        }
+        scrollRef = null
+    }
+
+    private fun updateScrollSafety(host: View, scene: View?, mini: View?) {
         val root = host.rootView
         val active = pageIndex == 0 || pageIndex == 3
         val name = if (pageIndex == 3) "pdp_content_container" else "recycler_view"
-        val scene = resolveBackdropScene(host)
         val id = resourceId(root, name)
-        val scroll = if (active && id != 0) scene?.findViewById<ViewGroup>(id) else null
-        scrollPadding.keys.toList().filter { it !== scroll }.forEach { view ->
-            val old = scrollPadding.remove(view) ?: return@forEach
-            view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, old.first)
-            view.clipToPadding = old.second
+        val scroll = if (active && id != 0) scene?.findViewById<View>(id) as? ViewGroup else null
+        if (scroll !== scrollRef?.get()) {
+            releaseScroll()
+            if (scroll != null) {
+                scrollRef = java.lang.ref.WeakReference(scroll)
+                originalScrollPadding = scroll.paddingBottom
+                originalClip = scroll.clipToPadding
+            }
         }
         scroll ?: return
-        val old = scrollPadding.getOrPut(scroll) { scroll.paddingBottom to scroll.clipToPadding }
-        val scrollLocation = IntArray(2).also(scroll::getLocationInWindow)
-        val coverLocation = IntArray(2).also(host::getLocationInWindow)
+        scroll.getLocationInWindow(scrollLocation)
+        host.getLocationInWindow(coverLocation)
         if (mini != null && mini.isShown && mini.alpha > 0.001f && mini.height > 0) {
             // Reserve the expanded height throughout the motion. Reapplying
             // list padding as the player moves would remeasure a scrolling feed.
@@ -267,7 +277,7 @@ internal class SpotifyNavigationState : AppNavigationState {
             val height = miniPlayerGlass.expandedHeight.takeIf { it > 0 } ?: mini.height
             coverLocation[1] -= gap + height
         }
-        val padding = maxOf(old.first, scrollLocation[1] + scroll.height - coverLocation[1] +
+        val padding = maxOf(originalScrollPadding, scrollLocation[1] + scroll.height - coverLocation[1] +
             (8f * host.resources.displayMetrics.density).toInt())
         if (scroll.clipToPadding) scroll.clipToPadding = false
         if (scroll.paddingBottom != padding) scroll.setPadding(scroll.paddingLeft, scroll.paddingTop, scroll.paddingRight, padding)
@@ -343,11 +353,10 @@ internal class SpotifyNavigationState : AppNavigationState {
                 dock.update(miniPlayerGlass.canDock() && it.isShown, desired, dockVisibleTabs, detachedCreate)
                 if (previousPage != dock.page && dock.progress > 0f) miniPlayerGlass.refreshDockGeometry(it, dock)
             }
-            updateScrollSafety(host, mini)
+            updateScrollSafety(host, scene, mini)
         }
     }
 
-    override fun suppressNativeChromeEarly(source: ViewGroup?) = suppressNativeChrome(source)
 
     override fun suppressNativeChrome(source: ViewGroup?) {
         if (!chromeEnabled || source?.resources?.configuration?.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) return
@@ -357,15 +366,15 @@ internal class SpotifyNavigationState : AppNavigationState {
         if (chromePassDone && chromePassSource.get() === source && chromePassDrawingTime == source.drawingTime) return
         chromePassDone = true
         chromePassDrawingTime = source.drawingTime
-        chromePassSource = java.lang.ref.WeakReference(source)
+        if (chromePassSource.get() !== source) chromePassSource = java.lang.ref.WeakReference(source)
         clearSystemNavigationSurface(source)
         clearNativeBackground(source)
-        // vertical_main.xml keeps the coordinator full-height. MainLayout.onLayout
-        // -> evd0.b() shortens its fragment child using the native bar overlap as
+        // vertical_main.xml keeps the coordinator full-height. Its layout
+        // shortens the fragment child using the native bar overlap as
         // parent padding. Remove that viewport crop, not the list's scroll padding.
         if (root.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
             val id = resourceId(root, "fragment_container")
-            val content = if (id != 0) root.findViewById<View>(id) else null
+            val content = windowViews.find(root, id)
             if (content?.javaClass?.name == "com.spotify.mainlayout.ui.view.containers.MainLayoutFragmentContainerView") {
                 removeNativeNavigationInsets(content)
                 contentBottomPadding.getOrPut(content) { content.paddingBottom }
@@ -376,7 +385,7 @@ internal class SpotifyNavigationState : AppNavigationState {
         for (name in gradientIds) {
             val id = resourceId(root, name)
             if (id == 0) continue
-            val view = root.findViewById<View>(id) ?: continue
+            val view = windowViews.find(root, id) ?: continue
             originalAlpha.getOrPut(view) { view.alpha }
             originalVisibility.getOrPut(view) { view.visibility }
             // Leave constraint anchors and native animation lifecycle intact.
@@ -391,11 +400,8 @@ internal class SpotifyNavigationState : AppNavigationState {
         playerDock?.suspend()
         playerDock = null
         miniPlayerGlass.restore()
-        scrollPadding.forEach { (view, old) ->
-            view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, old.first)
-            view.clipToPadding = old.second
-        }
-        scrollPadding.clear()
+        releaseScroll()
+        windowViews.clear()
         contentBottomPadding.keys.forEach { immersiveContent.remove(it) }
         navigationWindows.forEach { (window, original) ->
             window.navigationBarColor = original.first

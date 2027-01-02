@@ -13,6 +13,10 @@ static uintptr_t rust,engine;static unsigned matches,engine_matches;static bool 
 static Model model;
 static Snapshot bindings{};
 static uint64_t binding_revision;
+#ifdef LIQUIDTAB_LSP_INPROCESS
+static InteractionSnapshot interactions{};
+static uint64_t interaction_revision,packet_count;
+#endif
 static pthread_mutex_t model_mutex=PTHREAD_MUTEX_INITIALIZER,binding_mutex=PTHREAD_MUTEX_INITIALIZER;
 static void* owner_platform;
 static bool external_requested,reported_error;
@@ -30,13 +34,31 @@ extern "C" __attribute__((visibility("hidden"))) int mi_home_keep_semantics(void
 }
 extern "C" __attribute__((visibility("hidden"))) void mi_home_observe_semantics(void*,uint64_t window,const void* bytes,uint64_t length,const StringView* strings,uint64_t count,const void*,uint64_t){
  if(!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)||window!=0)return;
- pthread_mutex_lock(&model_mutex);Snapshot next{};bool published=false;
- if(model.update(bytes,length,strings,count,next)){
-  pthread_mutex_lock(&binding_mutex);bool first=bindings.epoch==0;bindings=next;
-  __atomic_add_fetch(&binding_revision,1,__ATOMIC_RELEASE);pthread_mutex_unlock(&binding_mutex);
-  published=true;
-  if(first)__android_log_print(ANDROID_LOG_INFO,"LiquidTabHomeSemantic","verified native launcher graph: folders=%u viewport=%.0fx%.0f",next.count,next.viewport[0],next.viewport[1]);
- }else if(!reported_error){reported_error=true;__android_log_print(ANDROID_LOG_WARN,"LiquidTabHomeSemantic","native semantic contract rejected: %s",model.error());}
+ pthread_mutex_lock(&model_mutex);
+ Snapshot next;
+#ifdef LIQUIDTAB_LSP_INPROCESS
+ // Overlay-only packets omit the Hotseat. They must update the menu graph
+ // without replacing the last usable desktop geometry.
+ InteractionSnapshot graph;graph.epoch=0;
+ const bool published=model.update(bytes,length,strings,count,next,&graph);
+ __atomic_add_fetch(&packet_count,1,__ATOMIC_RELAXED);
+ if(graph.epoch){
+  pthread_mutex_lock(&binding_mutex);
+  interactions=graph;
+  __atomic_store_n(&interaction_revision,graph.epoch,__ATOMIC_RELEASE);
+#else
+ const bool published=model.update(bytes,length,strings,count,next);
+ if(published){
+  pthread_mutex_lock(&binding_mutex);
+#endif
+  if(published){
+   bindings=next;
+   __atomic_store_n(&binding_revision,next.epoch,__ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&binding_mutex);
+ }
+ if(published&&next.epoch==1)__android_log_print(ANDROID_LOG_INFO,"LiquidTabHomeSemantic","verified native launcher graph: folders=%u viewport=%.0fx%.0f",next.count,next.viewport[0],next.viewport[1]);
+ if(!published&&!reported_error){reported_error=true;__android_log_print(ANDROID_LOG_WARN,"LiquidTabHomeSemantic","native semantic contract rejected: %s",model.error());}
  pthread_mutex_unlock(&model_mutex);
  auto observer=__atomic_load_n(&binding_observer,__ATOMIC_ACQUIRE);
  if(published&&observer)observer(&next);
@@ -50,6 +72,21 @@ extern "C" __attribute__((visibility("default"))) int mi_home_copy_semantic_bind
  if(!out||!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE))return 0;
  pthread_mutex_lock(&binding_mutex);*out=bindings;pthread_mutex_unlock(&binding_mutex);return out->epoch!=0;
 }
+#ifdef LIQUIDTAB_LSP_INPROCESS
+extern "C" __attribute__((visibility("default"))) uint64_t mi_home_semantic_packets(){
+ return __atomic_load_n(&packet_count,__ATOMIC_RELAXED);
+}
+extern "C" __attribute__((visibility("default"))) int mi_home_refresh_interaction_graph(InteractionSnapshot* out,uint64_t* seen){
+ if(!out||!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE))return 0;
+ const auto revision=__atomic_load_n(&interaction_revision,__ATOMIC_ACQUIRE);
+ if(seen&&revision==*seen)return revision!=0;
+ pthread_mutex_lock(&binding_mutex);
+ *out=interactions;
+ if(seen)*seen=out->epoch;
+ pthread_mutex_unlock(&binding_mutex);
+ return out->epoch!=0;
+}
+#endif
 extern "C" __attribute__((visibility("default"))) int mi_home_refresh_semantic_snapshot(Snapshot* out,uint64_t* seen){
  if(!out||!seen||!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE))return 0;
  const auto revision=__atomic_load_n(&binding_revision,__ATOMIC_ACQUIRE);

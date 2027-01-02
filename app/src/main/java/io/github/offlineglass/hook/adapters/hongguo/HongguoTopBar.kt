@@ -67,6 +67,7 @@ internal class HongguoTopBar(private val content: FrameLayout) {
     private var drawer: Pair<ViewGroup, View>? = null
     private var drawerScanAt = 0L
     private var binding: HongguoTopBarBinding? = null
+    private var bindingOwner: View? = null
     private var channels = emptyList<HongguoTopBarBinding.Channel>()
     private var selectedNative: Int? = null
     private var projectedChannels: List<HongguoTopBarBinding.Channel>? = null
@@ -99,20 +100,51 @@ internal class HongguoTopBar(private val content: FrameLayout) {
     var drawerOpen = false
         private set
 
+    private var initialLayoutOwner: View? = null
+    private var initialLayoutHandled = false
+    private var retryInitialScan = false
+    private val initialLayoutListener = View.OnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+        if (view === initialLayoutOwner && view.windowVisibility == View.VISIBLE && view.isShown &&
+            view.width > 0 && view.height > 0 && !drawerOpen && inFeed && config.enabled) {
+            finishInitialLayoutWatch()
+            retryInitialScan = true
+        }
+    }
+
     fun ownsContent(view: FrameLayout): Boolean = content === view
 
     fun allowsBottomNavigationInput(): Boolean = !drawerOpen
 
+    private fun finishInitialLayoutWatch() {
+        initialLayoutOwner?.removeOnLayoutChangeListener(initialLayoutListener)
+        initialLayoutOwner = null
+        initialLayoutHandled = true
+        retryInitialScan = false
+    }
+
     fun update(bottom: GlassHostLayout, mayShowFeed: Boolean) {
         config = bottom.config
+        if (!config.enabled) {
+            if (initialLayoutOwner != null) finishInitialLayoutWatch()
+            restoreNative()
+            removeOverlay()
+            drawerOpen = false
+            bindingOwner = null
+            binding = null
+            drawer = null
+            drawerScanAt = 0L
+            return
+        }
         val now = SystemClock.uptimeMillis()
+        val retry = retryInitialScan && mayShowFeed && content.isShown
+        retryInitialScan = false
         var drawerBinding = drawer
         if (drawerBinding == null || drawerBinding.first.parent !== content ||
             drawerBinding.second.parent !== drawerBinding.first
         ) {
             if (drawerBinding != null) drawerScanAt = 0L
-            drawerBinding = if (now >= drawerScanAt) {
-                drawerScanAt = now + 250L
+            drawerBinding = if (now >= drawerScanAt || retry) {
+                if (now >= drawerScanAt) drawerScanAt = now + 250L
                 HongguoTopBarBinding.drawer(content)
             } else null
             drawer = drawerBinding
@@ -122,10 +154,8 @@ internal class HongguoTopBar(private val content: FrameLayout) {
             abs(main.x - owner.scrollX) > dp(2f)
         } == true
 
-        if (!config.enabled) {
-            restoreNative()
-            removeOverlay()
-            return
+        if (initialLayoutOwner != null && (!mayShowFeed || drawerOpen)) {
+            finishInitialLayoutWatch()
         }
         if (inFeed != mayShowFeed) {
             inFeed = mayShowFeed
@@ -138,8 +168,17 @@ internal class HongguoTopBar(private val content: FrameLayout) {
             return
         }
         val owner = drawerBinding?.second
-        if (owner != null && now >= scanAt && !drawerOpen) {
-            scanAt = now + 250L
+        // A drawer replacement and a detached title row both invalidate the
+        // previous window's scan deadline, even during a fast return.
+        if (bindingOwner !== owner || binding?.row?.isAttachedToWindow == false) {
+            bindingOwner = owner
+            binding = null
+            selectedNative = null
+            scanAt = 0L
+            selectionAt = 0L
+        }
+        if (owner != null && (now >= scanAt || retry) && !drawerOpen) {
+            if (now >= scanAt) scanAt = now + 250L
             val current = binding
             val stillBound = current?.row?.isShown == true && current.row.isAttachedToWindow &&
                 current.slider.parent === current.row && current.left.parent === current.row &&
@@ -147,6 +186,7 @@ internal class HongguoTopBar(private val content: FrameLayout) {
             val replacement = if (stillBound) current else HongguoTopBarBinding.find(owner, ::wasClickable)
             val items = replacement?.channels(::wasClickable)
             if (!items.isNullOrEmpty() && items.any { it.title == "推荐" }) {
+                if (binding !== replacement || channels != items) selectionAt = 0L
                 binding = replacement
                 if (channels != items) channels = items
             } else if (!stillBound) {
@@ -154,6 +194,17 @@ internal class HongguoTopBar(private val content: FrameLayout) {
             }
         }
         val native = binding
+        if (!initialLayoutHandled && !drawerOpen) {
+            // A first probe may precede either drawer inflation or header measurement.
+            // Retry once in the existing pre-draw path without delaying the normal probe.
+            val target = owner ?: content
+            if (native != null) finishInitialLayoutWatch()
+            else if (initialLayoutOwner !== target) {
+                initialLayoutOwner?.removeOnLayoutChangeListener(initialLayoutListener)
+                initialLayoutOwner = target
+                target.addOnLayoutChangeListener(initialLayoutListener)
+            }
+        }
         val hasNative = native?.row?.isShown == true && native.row.isAttachedToWindow
         if (native != null && hasNative) {
             if (now >= selectionAt) {
@@ -271,6 +322,7 @@ internal class HongguoTopBar(private val content: FrameLayout) {
     }
 
     fun dispose() {
+        finishInitialLayoutWatch()
         removeOverlay()
         restoreNative()
     }

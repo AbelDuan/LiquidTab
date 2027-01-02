@@ -4,12 +4,16 @@ import android.util.Log;
 import io.github.libxposed.api.XposedInterface;
 import java.lang.reflect.Executable;
 import java.lang.reflect.Member;
+import java.lang.reflect.Method;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
 /** One modern framework backend shared by every adapter. No legacy framework calls. */
 public final class XposedBridge {
     private static volatile XposedInterface framework;
+    private static final Object[] NO_ARGS = new Object[0];
+    private static final ThreadLocal<IdentityHashMap<Class<?>, Method[]>> discovery = new ThreadLocal<>();
     private XposedBridge() {}
     public static void initialize(XposedInterface value) { framework = value; }
     public static XposedInterface framework() {
@@ -17,9 +21,26 @@ public final class XposedBridge {
         if (value == null) throw new IllegalStateException("Modern framework not attached");
         return value;
     }
+    /** Reuse reflection snapshots only during a synchronous installation pass.
+     * Release all Method objects on exit, including an interrupted install. */
+    public static void duringInstallation(Runnable install) {
+        if (discovery.get() != null) { install.run(); return; }
+        discovery.set(new IdentityHashMap<>());
+        try { install.run(); } finally { discovery.remove(); }
+    }
+    static Method[] methods(Class<?> type) {
+        var pass = discovery.get();
+        if (pass == null) return type.getDeclaredMethods();
+        var methods = pass.get(type);
+        if (methods == null) {
+            methods = type.getDeclaredMethods();
+            if (pass.size() < 32) pass.put(type, methods);
+        }
+        return methods;
+    }
     public static Set<XC_MethodHook.Unhook> hookAllMethods(Class<?> type, String name, XC_MethodHook callback) {
         Set<XC_MethodHook.Unhook> handles = new LinkedHashSet<>();
-        for (var method : type.getDeclaredMethods()) {
+        for (var method : methods(type)) {
             if (method.getName().equals(name)) handles.add(hook(method, callback));
         }
         return handles;
@@ -45,7 +66,8 @@ public final class XposedBridge {
     static Object dispatch(XC_MethodHook callback, XposedInterface.Chain chain) throws Throwable {
         var param = new XC_MethodHook.MethodHookParam();
         param.thisObject = chain.getThisObject();
-        param.args = chain.getArgs().toArray();
+        var args = chain.getArgs();
+        param.args = args.isEmpty() ? NO_ARGS : args.toArray();
         try { callback.beforeHookedMethod(param); }
         catch (Throwable error) {
             log("before callback failed: " + error);
@@ -53,7 +75,7 @@ public final class XposedBridge {
             param.returnEarly = false;
         }
         if (!param.returnEarly) {
-            try { param.outcome(chain.proceed(param.args), null); }
+            try { param.outcome(param.args == NO_ARGS ? chain.proceed() : chain.proceed(param.args), null); }
             catch (Throwable error) { param.outcome(null, error); }
         }
         Object previous = param.getResult();

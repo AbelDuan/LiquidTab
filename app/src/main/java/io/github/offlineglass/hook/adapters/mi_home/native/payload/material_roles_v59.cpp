@@ -1,5 +1,6 @@
 #include "widget_return_contract.h"
 #include "widget_floating_sites.h"
+#include "widget_floating_policy.h"
 #include "arm64_direct_branch.h"
 #include "menu_tint_policy.h"
 #include "engine_shared_pair.h"
@@ -18,6 +19,8 @@
 #include <errno.h>
 #ifdef LIQUIDTAB_LSP_INPROCESS
 #include <string_view>
+#include "dock_layout_sites.h"
+#include "dock_refresh_sites.h"
 #include "material_role_sites.h"
 static HomeMaterialRoleSites material_roles;
 static const auto& kfolderCid=material_roles.folder_cid;
@@ -108,7 +111,7 @@ static const auto& kMenuOpacityForce=menu_panel.opacity_force;
 #include "menu_continuous_policy.h"
 #include "menu_opacity_policy.h"
 #include "role_cache_policy.h"
-#include "dock_unlock.generated.h"
+#include "dock_backdrop.h"
 #include "surface_role_policy.h"
 #ifndef LIQUIDTAB_LSP_INPROCESS
 #include "widget_owners.generated.h"
@@ -116,21 +119,40 @@ static const auto& kMenuOpacityForce=menu_panel.opacity_force;
 #include "widget_timing.generated.h"
 #include "widget_timing_policy.h"
 #include "widget_discovery_policy.h"
+#include "widget_clip_policy.h"
 #include "widget_capture_plan.generated.h"
 static bool widget_plan_ready;
 static bool widget_owner_ready,widget_timing_ready;static unsigned widget_animation_enabled;
 static uint64_t (*native_widget_clip_id)(uintptr_t);
-static uint64_t widget_clip_ids[256]{};
+static home_widget_clip::Registry widget_clip_ids;
+static home_widget_clip::SceneLinks widget_scenes;
+static home_widget_clip::BackdropRoles widget_backdrops_active;
+static thread_local home_widget_clip::Published widget_backdrop_owners[8];
+static uint64_t widget_retained_filters;
+static pthread_mutex_t widget_scenes_mutex=PTHREAD_MUTEX_INITIALIZER;
+static thread_local home_widget_clip::Published widget_clip_owners[8];
 static uint64_t widget_clip_claims;
 static thread_local bool widget_clip_mount_pending;
 extern "C" {
 __attribute__((visibility("hidden"))) unsigned mi_home_widget_clip_types[2]{};
-__attribute__((visibility("hidden"))) unsigned mi_home_widget_clip_engine_field;
 }
 extern "C" __attribute__((visibility("default"))) unsigned mi_home_widget_clip_role(uint64_t id){
- if(!id||id>>62)return 0;
- const auto entry=__atomic_load_n(&widget_clip_ids[id%256],__ATOMIC_ACQUIRE);
- return (entry>>2)==id?entry&3:0;
+ return widget_clip_ids.lookup(id);
+}
+extern "C" __attribute__((visibility("default"))) uint64_t mi_home_widget_scene_clip(uint64_t backdrop){
+ pthread_mutex_lock(&widget_scenes_mutex);
+ const auto id=widget_scenes.lookup(backdrop);
+ pthread_mutex_unlock(&widget_scenes_mutex);
+ return widget_clip_ids.lookup(id)?id:0;
+}
+extern "C" __attribute__((visibility("default"))) unsigned mi_home_widget_scene_role(uint64_t backdrop){
+ pthread_mutex_lock(&widget_scenes_mutex);
+ const auto role=widget_backdrops_active.lookup(backdrop);
+ pthread_mutex_unlock(&widget_scenes_mutex);
+ return role;
+}
+extern "C" __attribute__((visibility("default"))) uint64_t mi_home_widget_retained_filters(){
+ return __atomic_load_n(&widget_retained_filters,__ATOMIC_RELAXED);
 }
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_widget_clip_bindings(){
  return __atomic_load_n(&widget_clip_claims,__ATOMIC_RELAXED);
@@ -139,14 +161,15 @@ static unsigned widget_timing_reset;static uint64_t widget_ui_frame;static home_
 struct WidgetTimingTrace{uint64_t flight,opening,closing,remapped,source,hidden,held,emitted;double before,after;};static WidgetTimingTrace widget_timing_trace;
 struct WidgetSourceHistory{uint64_t count;struct Row{uint64_t frame,flags;double snapshot,live,output;}rows[64];};static WidgetSourceHistory widget_source_history;
 struct WidgetOwnerTrace{uint64_t matched_state,matched_container,captured;};static WidgetOwnerTrace widget_owner_trace;
-static bool dock_owner_ready;
+static home_dock::BackdropOwners dock_owners;
+static bool dock_filter_seen;
 #include "owned_relay_pool.h"
 #include <initializer_list>
 #include "kyant_engine.generated.h"
 #include "interaction_engine_v43.generated.h"
 using home_engine_shared::Pair;
 static uintptr_t dart,engine;static unsigned dart_matches,engine_matches;
-static bool ready,enabled,menu_binding_ready,transition_ready,opacity_ready;static unsigned animation_glass,opacity_glass;
+static bool ready,enabled,menu_binding_ready,transition_ready,opacity_ready;static unsigned animation_glass,opacity_glass,foreground_glass;
 static thread_local home_widget_discovery::Owner bootstrap_owners[8];
 static thread_local home_widget_discovery::Owner* draw_owner;
 static unsigned bootstrap_generation;
@@ -182,7 +205,7 @@ static void bind_folder_scene(uint64_t id,unsigned role){
  __atomic_add_fetch(&folder_filter_epoch,1,__ATOMIC_RELEASE);
 }
 static bool exact_desktop_filter(unsigned role){
- return home_surface_role::widget(role)||role==home_surface_role::kLargeFolder;
+ return role==8||home_surface_role::widget(role)||role==home_surface_role::kLargeFolder;
 }
 static unsigned widget_clone_matches;
 static bool widget_clone_shape_ready;
@@ -198,6 +221,8 @@ static Signature signatures[128];static unsigned signature_count;
 static thread_local home_widget_discovery::PendingFilters<Signature> pending_desktop_filters;
 static Handoff widget_clones[64];static unsigned widget_clone_cursor;
 static Handoff folder_clones[64];static unsigned folder_clone_cursor;
+static Handoff dock_clones[8];static unsigned dock_clone_cursor;
+static home_role_cache::PointerIndex<8,16> dock_index;
 static home_role_cache::PointerIndex<home_role_cache::capacity,512> retained_index;
 static home_role_cache::ObjectIndex<home_role_cache::capacity,512,uint64_t> retained_equivalence;
 static home_role_cache::PointerIndex<64,128> widget_index,folder_index;
@@ -307,6 +332,7 @@ static bool maml_clock(uintptr_t widget,const Heap& h){
 static unsigned widget_owner(uintptr_t element,const Heap&h){
  if(!widget_owner_ready)return 0;
  auto widget=h.ref(element,23);unsigned cid=h.cid(widget);
+ if(!cid)return 0;
 #ifdef LIQUIDTAB_LSP_INPROCESS
  const auto& binding=material_roles.widget_owners;
  const auto maml_widget=binding.maml_widget,maml_state=binding.maml_state;
@@ -356,12 +382,29 @@ static unsigned widget_owner(uintptr_t element,const Heap&h){
  return 0;
 }
 #ifdef LIQUIDTAB_LSP_INPROCESS
-extern "C" __attribute__((visibility("hidden"))) void mi_home_observe_widget_clip_mount(uintptr_t,uintptr_t,uintptr_t){
- if(!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)||widget_clip_mount_pending)return;
- widget_clip_mount_pending=true;
- if(request_widget_frame)widget_repaint_pending=!request_widget_frame();
-}
 static unsigned maml_radius_percent=100;
+static unsigned widget_contour_active;
+static uint64_t widget_anim_last;
+extern "C" __attribute__((visibility("default"))) uint64_t mi_home_widget_anim_radius_status(){
+ return __atomic_load_n(&widget_anim_last,__ATOMIC_ACQUIRE);
+}
+extern "C" __attribute__((visibility("hidden"))) double mi_home_widget_anim_radius(
+ uintptr_t frame,uintptr_t,uintptr_t,uintptr_t link,uintptr_t,double radius){
+ if(!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)||!__atomic_load_n(&widget_contour_active,__ATOMIC_ACQUIRE)||
+    !(radius>0&&radius<=2048)||!frame||link<=dart)return radius;
+ // The validated Dart frame saved the helper's caller next to its old FP.
+ // Only animate the widget branches, never a different use of this helper.
+ const auto caller=read<uintptr_t>(frame,8);
+ const auto& site=material_roles.widget_animation_radius;
+ const auto kind=caller>dart?site.route(link-dart,caller-dart):0u;
+ if(!kind)return radius;
+ const auto percent=__atomic_load_n(&maml_radius_percent,__ATOMIC_ACQUIRE);
+ const double value=site.apply(radius,percent,true);
+ const auto stamp=(uint64_t(lround(value*100))<<24)|(uint64_t(lround(radius*100))<<2)|kind;
+ if(__atomic_exchange_n(&widget_anim_last,stamp,__ATOMIC_ACQ_REL)!=stamp&&report_widget_handoff)
+  report_widget_handoff();
+ return value;
+}
 static uint64_t maml_radius_receipt;
 static uint64_t maml_radius_calls;
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_set_maml_radius(uint64_t percent){
@@ -391,7 +434,6 @@ extern "C" __attribute__((visibility("hidden"))) double mi_home_maml_radius(
   report_widget_handoff();
  return applied;
 }
-struct WidgetClipCandidate {uintptr_t owner=0;uint64_t layer=0;unsigned role=0;};
 static uintptr_t widget_clip_layer(uintptr_t element,const Heap& h){
  const auto& clip=material_roles.widget_clip;
  if(h.cid(element)!=clip.element_type)return 0;
@@ -407,10 +449,9 @@ static uintptr_t widget_clip_layer(uintptr_t element,const Heap& h){
  }
  return 0;
 }
-static uint64_t native_layer_id(uintptr_t layer,const Heap& h){
+static uint64_t engine_layer_id(uintptr_t engine_layer,const Heap& h){
  if(!native_widget_clip_id||!material_roles.widget_clip.mount)return 0;
  const auto& clip=material_roles.widget_clip;
- const auto engine_layer=h.ref(layer,clip.engine_field);
  if(!h.object(engine_layer))return 0;
  const auto native=h.ref(engine_layer,clip.native_ref_field);
  if(!h.object(native))return 0;
@@ -420,51 +461,71 @@ static uint64_t native_layer_id(uintptr_t layer,const Heap& h){
  if(table<4096||(table&7))return 0;
  return native_widget_clip_id(read<uintptr_t>(table));
 }
-static void collect_widget_clip(uintptr_t element,const Heap& h,WidgetClipCandidate (&clips)[64]){
- if(!native_widget_clip_id||!material_roles.widget_clip.mount)return;
- const auto layer=widget_clip_layer(element,h);
- if(!layer)return;
+static uint64_t native_layer_id(uintptr_t layer,const Heap& h){
+ if(!material_roles.widget_clip.mount)return 0;
+ return engine_layer_id(h.ref(layer,material_roles.widget_clip.engine_field),h);
+}
+// The setter still owns both handles here, before it releases the old peer.
+// A retained rebuild usually preserves its identity and needs no tree scan.
+extern "C" __attribute__((visibility("hidden"))) void mi_home_observe_widget_clip_mount(
+ uintptr_t layer,uintptr_t heap,uintptr_t nil,uintptr_t incoming){
+ if(!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE))return;
+ const Heap h{heap<<32,nil,0};
+ if(!h.object(layer))return;
+ const auto old=h.ref(layer,material_roles.widget_clip.engine_field);
+ if(h.object(old)){
+  const auto id=engine_layer_id(old,h);
+  if(!widget_clip_ids.lookup(id)||engine_layer_id(incoming,h)==id)return;
+  widget_clip_ids.forget(id);
+ }else if(!h.object(incoming))return;
+ if(widget_clip_mount_pending)return;
+ widget_clip_mount_pending=true;
+ if(request_widget_frame)widget_repaint_pending=!request_widget_frame();
+}
+static uintptr_t widget_card_owner(uintptr_t element,const Heap& h,unsigned& role,bool outer){
  const auto maml_container=material_roles.widget_clip.maml_container;
  uintptr_t owner=h.ref(element,7);
- unsigned role=0;
  for(unsigned depth=0;depth<48&&h.object(owner);++depth){
-  if(widget_clip_layer(owner,h))return; // An internal clip inside the card.
-  if((role=widget_owner(owner,h)))break;
+  if(outer&&widget_clip_layer(owner,h))return 0;
+  if((role=widget_owner(owner,h)))return owner;
   if(maml_container&&h.cid(h.ref(owner,23))==maml_container){
    role=16;
-   break;
+   return owner;
   }
   owner=h.ref(owner,7);
  }
- if(!role)return;
+ return 0;
+}
+static void collect_widget_clip(uintptr_t element,const Heap& h,home_widget_clip::Scan& clips){
+ if(!native_widget_clip_id||!material_roles.widget_clip.mount)return;
+ const auto layer=widget_clip_layer(element,h);
+ if(!layer)return;
+ unsigned role=0;
+ const auto owner=widget_card_owner(element,h,role,true);
+ if(!owner)return;
  const auto id=native_layer_id(layer,h);
- if(!id||id>>62)return;
- for(auto& entry:clips){
-  if(entry.owner==owner){
-   if(entry.layer!=id){
-    // Two sibling clips cannot both be the card, including a previously
-    // registered candidate left behind by an earlier tree.
-    for(auto key:{entry.layer,id}){
-     auto* slot=&widget_clip_ids[key%256];
-     auto old=__atomic_load_n(slot,__ATOMIC_ACQUIRE);
-     if((old>>2)==key)__atomic_compare_exchange_n(slot,&old,0,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
-    }
-    entry.role=0;
-   }
-   return;
-  }
-  if(!entry.owner){
-   entry={owner,id,(role&home_surface_role::kSquareWidget)?2u:1u};
-   return;
-  }
- }
+ clips.add(owner,id,(role&home_surface_role::kSquareWidget)?2u:1u);
+}
+static void collect_widget_backdrop(uintptr_t element,const Heap& h,unsigned surface,home_widget_clip::Backdrops& scenes){
+ const auto& sites=material_roles.folder_layer;
+ if(!sites.scene_identity||!sites.layer_cid||h.cid(element)!=kMenuRenderElementCid)return;
+ const auto render=h.ref(element,kMenuElementRenderField);
+ if(h.cid(render)!=kMenuRenderCid)return;
+ const auto handle=h.ref(render,sites.handle_field);
+ if(!h.object(handle))return;
+ const auto layer=h.ref(handle,sites.layer_field);
+ if(h.cid(layer)!=sites.layer_cid||h.cid(h.ref(layer,sites.filter_field))!=kglassCid)return;
+ unsigned role=0;
+ const auto owner=widget_card_owner(element,h,role,false);
+ if(owner)scenes.add(owner,native_layer_id(layer,h),surface);
 }
 #endif
 static void expect_desktop_native(){
  if(draw_owner)draw_owner->expect_native();else widget_waiting_for_draw=true;
 }
 static unsigned ancestor_role(uintptr_t element,const Heap&h,unsigned* live_folder=nullptr){
- unsigned found=0,inner_folder=0,folder_kinds=0;bool menu_scope=false,hotseat_owner=false,dock_producer=false;
+ unsigned found=0,inner_folder=0,folder_kinds=0;bool menu_scope=false;
+ home_dock::BackdropPath dock;
  for(unsigned n=0;n<64&&h.object(element);++n){
   found|=widget_owner(element,h);
   unsigned folder_kind=0;
@@ -472,10 +533,14 @@ static unsigned ancestor_role(uintptr_t element,const Heap&h,unsigned* live_fold
   folder_kinds|=folder_kind;
   found|=own;
   if(!menu_scope&&home_surface_role::folder(own))inner_folder|=own;
-  if(h.cid(element)==kstatefulCid){unsigned sc=h.cid(h.ref(element,63));menu_scope|=menu_binding_ready&&sc==kMenuScopeCid;hotseat_owner|=sc==kDockOwnerStateCid;dock_producer|=h.cid(h.ref(element,23))==kDockProducerWidgetCid||sc==kDockGlassStateCid;}
+  if(h.cid(element)==kstatefulCid){
+   unsigned sc=h.cid(h.ref(element,63));
+   menu_scope|=menu_binding_ready&&sc==kMenuScopeCid;
+   dock.visit(dock_owners,h.cid(h.ref(element,23)),sc);
+  }
   element=h.ref(element,7);
  }
- if(dock_owner_ready&&hotseat_owner&&dock_producer)found|=8;
+ if(dock.owned)found|=8;
  // The shortcut overlay can host a folder's own glass producer. Its inner
  // typed owner precedes the menu backdrop scope in the element chain.
  const auto role=home_surface_role::ancestor(found,menu_scope,inner_folder);
@@ -608,6 +673,8 @@ extern "C" __attribute__((visibility("hidden"))) double mi_home_calendar_tint_lu
  const auto rule=__atomic_load_n(&calendar_tint_rule,__ATOMIC_ACQUIRE);
  if(!rule||!(luminance>=0.&&luminance<=1.)||!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE))return luminance;
  const auto& site=material_roles.calendar_tint;
+ const auto list_frame=site.list_frame(frame,dart,read<uintptr_t>);
+ if(!list_frame)return luminance;
  const auto& identity=material_roles.remote_view_identity;
  const Heap h{heap<<32,nil,0};
  auto stage=[](unsigned bit){
@@ -617,8 +684,8 @@ extern "C" __attribute__((visibility("hidden"))) double mi_home_calendar_tint_lu
  };
  stage(1);
 
- const auto list=read<uintptr_t>(frame,site.list_spill);
- const auto index=read<int64_t>(frame,site.index_spill);
+ const auto list=read<uintptr_t>(list_frame,site.list_spill);
+ const auto index=read<int64_t>(list_frame,site.index_spill);
  auto list_item=[&](uintptr_t items,int64_t offset){
   if(!h.object(items)||offset<0||offset>64)return uintptr_t(0);
   const auto length=read<uint32_t>(items,site.list_length);
@@ -689,6 +756,19 @@ static bool enqueue(Pair p,unsigned role){
  if(!role||!p.object||!p.control||(read<uintptr_t>(reinterpret_cast<uintptr_t>(p.object))!=engine+kVtGlassFilter&&read<uintptr_t>(reinterpret_cast<uintptr_t>(p.object))!=engine+kVtComposeFilter&&read<uintptr_t>(reinterpret_cast<uintptr_t>(p.object))!=engine+kVtClassicBlurRect))return false;
  uint64_t a=__atomic_load_n(&head,__ATOMIC_RELAXED),b=__atomic_load_n(&tail,__ATOMIC_ACQUIRE);
  if(a-b>=256){++stats.overflow;return false;}
+ // A rebuilt backdrop can submit its already-retained filter again after
+ // the raster thread drained the handoff queue. Enqueuing it again bumps
+ // the global epoch, revalidates unrelated materials and can ask for an
+ // extra frame. Never wait on raster, or skip a pending eviction/rebind.
+ if(a==b&&exact_desktop_filter(role)&&pthread_mutex_trylock(&mutex)==0){
+  const bool current=__atomic_load_n(&head,__ATOMIC_ACQUIRE)==a&&
+   retained_index.find(p.object,[&](unsigned i,const void* object){
+    const auto& old=retained[i];
+    return old.pair.object==object&&old.pair.control==p.control&&old.role==role;
+   })<retained_count;
+  pthread_mutex_unlock(&mutex);
+  if(current)return true;
+ }
  // The factory and backdrop update can expose the same native object.
  if(exact_desktop_filter(role))for(uint64_t i=b;i<a;++i){
   const auto& item=queue[i&255];
@@ -698,6 +778,7 @@ static bool enqueue(Pair p,unsigned role){
  queue[a&255]={p,role};__atomic_store_n(&head,a+1,__ATOMIC_RELEASE);++stats.queued;
  if(home_surface_role::widget(role))__atomic_add_fetch(&widget_filter_epoch,1,__ATOMIC_RELEASE);
  if(role==home_surface_role::kLargeFolder)__atomic_add_fetch(&folder_filter_epoch,1,__ATOMIC_RELEASE);
+ if(role==8)__atomic_store_n(&dock_filter_seen,true,__ATOMIC_RELEASE);
  return true;
 }
 extern "C" __attribute__((visibility("default"))) unsigned mi_home_widget_filter_epoch(){
@@ -750,7 +831,8 @@ static void capture_filter(uintptr_t f,unsigned role,const Heap&h){
 }
 static void capture_backdrop_layer_filter(uintptr_t render,uintptr_t current,unsigned role,const Heap&h,unsigned live_folder){
 #ifdef LIQUIDTAB_LSP_INPROCESS
- if(!live_folder&&role!=home_surface_role::kLargeFolder)return;
+ const bool widget=home_surface_role::widget(role);
+ if(!widget&&!live_folder&&role!=home_surface_role::kLargeFolder&&role!=8)return;
  const auto& sites=material_roles.folder_layer;
  if(!sites.layer_cid)return;
  const auto handle=h.ref(render,sites.handle_field);
@@ -759,13 +841,20 @@ static void capture_backdrop_layer_filter(uintptr_t render,uintptr_t current,uns
  if(h.cid(layer)!=sites.layer_cid)return;
  const auto filter=h.ref(layer,sites.filter_field);
  if(h.cid(filter)!=kglassCid)return;
+ if(widget){
+  // RenderBackdropFilter can skip a value-equal assignment. Capture the
+  // filter actually passed to pushBackdropFilter, even if it isn't current.
+  if(filter!=current&&capture_wrapper(h.ref(filter,kglassWrapperField),role,h))
+   __atomic_add_fetch(&widget_retained_filters,1,__ATOMIC_RELAXED);
+  return;
+ }
  if(live_folder&&sites.scene_identity){
   // The same filter value can be retained by more than one folder. Only
   // the submitted BackdropFilterLayer identifies its actual owner.
   bind_folder_scene(native_layer_id(layer,h),live_folder);
  }
- if(role!=home_surface_role::kLargeFolder)return;
- if(capture_wrapper(h.ref(filter,kglassWrapperField),role,h)){
+ if(role!=home_surface_role::kLargeFolder&&role!=8)return;
+ if(capture_wrapper(h.ref(filter,kglassWrapperField),role,h)&&role==home_surface_role::kLargeFolder){
   __atomic_add_fetch(&folder_layer_captures,1,__ATOMIC_RELAXED);
   if(filter!=current)__atomic_add_fetch(&folder_layer_retained,1,__ATOMIC_RELAXED);
  }
@@ -842,6 +931,9 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_menu_classic_nativ
 extern "C" __attribute__((visibility("default"))) void mi_home_set_animation_glass(int value){
  __atomic_store_n(&animation_glass,value!=0&&transition_ready,__ATOMIC_RELEASE);
  __atomic_store_n(&opacity_glass,value!=0&&opacity_ready,__ATOMIC_RELEASE);
+#ifdef LIQUIDTAB_LSP_INPROCESS
+ __atomic_store_n(&foreground_glass,value!=0&&menu_binding_ready&&menu_panel.foreground_enabled_store,__ATOMIC_RELEASE);
+#endif
 }
 extern "C" __attribute__((visibility("hidden"))) bool mi_home_menu_animation_begin(double radius){
  bool active=__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)&&__atomic_load_n(&animation_glass,__ATOMIC_ACQUIRE);++animation_stats.gate_enter;
@@ -850,9 +942,17 @@ extern "C" __attribute__((visibility("hidden"))) bool mi_home_menu_animation_beg
 extern "C" __attribute__((visibility("hidden"))) bool mi_home_menu_animation_end(){auto*gate=zero_reveals.find(static_cast<unsigned>(syscall(__NR_gettid)),false);bool zero=gate&&gate->end();if(zero)++animation_stats.gate_restored;return zero;}
 static void unknown(uintptr_t pc,unsigned cid){for(unsigned i=0;i<stats.unknown_count;i++)if(stats.unknown[i].pc==pc)return;if(stats.unknown_count<32)stats.unknown[stats.unknown_count++]={pc,cid};}
 struct Visit {uintptr_t element;unsigned depth;};static thread_local Visit pending[16384];static thread_local uintptr_t map_pending[4096];
+static uint64_t discovery_now_ns(){
+ timespec now{};
+ return clock_gettime(CLOCK_MONOTONIC,&now)==0?uint64_t(now.tv_sec)*1000000000ull+now.tv_nsec:0;
+}
 static bool widget_timing_active(){return widget_timing_ready&&__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)&&__atomic_load_n(&animation_glass,__ATOMIC_ACQUIRE)&&__atomic_load_n(&widget_animation_enabled,__ATOMIC_ACQUIRE);}
 static bool widget_key(uintptr_t tag,const Heap&h,home_widget_timing::Key&key){if(h.cid(tag)!=kWidgetTiming_tag_cid)return false;key={h.base,read<int64_t>(tag,kWidgetTiming_tag_first),read<int64_t>(tag,kWidgetTiming_tag_second)};return true;}
 extern "C" __attribute__((visibility("default"))) void mi_home_set_widget_animation(uint64_t value){
+#ifdef LIQUIDTAB_LSP_INPROCESS
+ // Mode 2 applies the same contour to native material without liquid optics.
+ __atomic_store_n(&widget_contour_active,unsigned(value==1||value==2),__ATOMIC_RELEASE);
+#endif
  const unsigned next=value==1;
  if(__atomic_exchange_n(&widget_animation_enabled,next,__ATOMIC_ACQ_REL)!=next)
   __atomic_add_fetch(&bootstrap_generation,1,__ATOMIC_RELEASE);
@@ -881,13 +981,23 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_widget_source_alph
 extern "C" __attribute__((visibility("hidden"))) void mi_home_role_bootstrap(uintptr_t binding,uintptr_t heap,uintptr_t nil,uintptr_t dispatch,uintptr_t isolate,uintptr_t pool){
  if(!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE))return;
  ++widget_ui_frame;
+ pending_desktop_filters.advance(widget_ui_frame);
  // A lazily materialized filter can become owned after the frame's layer
  // tree was prepared. Coalesce these events into one follow-up frame.
- if(widget_repaint_pending&&request_widget_frame&&request_widget_frame())widget_repaint_pending=false;
+ bool requested=false;
+ auto redraw=[&](){
+  if(!requested&&request_widget_frame)requested=request_widget_frame()!=0;
+  widget_repaint_pending=!requested;
+ };
+ if(widget_repaint_pending)redraw();
  if(__atomic_exchange_n(&widget_timing_reset,0,__ATOMIC_ACQ_REL))widget_handoffs.clear();
  const unsigned generation=__atomic_load_n(&bootstrap_generation,__ATOMIC_ACQUIRE);
  if(bootstrap_generation_seen!=generation){
   for(auto& owner:bootstrap_owners)owner={};
+  pthread_mutex_lock(&widget_scenes_mutex);
+  for(auto& clips:widget_clip_owners){widget_scenes.retire(clips);widget_clip_ids.retire(clips);}
+  for(auto& layers:widget_backdrop_owners)widget_backdrops_active.retire(layers);
+  pthread_mutex_unlock(&widget_scenes_mutex);
   draw_owner=nullptr;bootstrap_generation_seen=generation;
  }
  home_widget_discovery::Owner* owner=nullptr;
@@ -900,8 +1010,9 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_role_bootstrap(uin
  if(widget_clip_mount_pending)owner->ready=true;
  widget_waiting_for_draw=widget_native_before_draw=false;
  folder_layer_mounted=false;
- if(!owner->due(widget_ui_frame)){
-  if(widget_clip_mount_pending&&request_widget_frame)widget_repaint_pending=!request_widget_frame();
+ if(!owner->due(widget_ui_frame)&&
+    (!widget_clip_mount_pending||!owner->due(widget_ui_frame,discovery_now_ns()))){
+  if(widget_clip_mount_pending)redraw();
   return;
  }
  widget_clip_mount_pending=false;
@@ -910,13 +1021,22 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_role_bootstrap(uin
  const bool followup=!owner->initial;
  const unsigned widget_epoch=mi_home_widget_filter_epoch();
  const unsigned folder_epoch=mi_home_folder_filter_epoch();
- owner->scanned(widget_ui_frame);
+ owner->scanned(widget_ui_frame,discovery_now_ns());
+ const home_widget_discovery::ChildVisitors visitors(kChildContracts);
  ++stats.bootstrap;unsigned count=0,top=0;pending[top++]={root,0};
+ unsigned visited_slots=top,map_slots=0;
  unsigned collection_budget=32768;
 #ifdef LIQUIDTAB_LSP_INPROCESS
- WidgetClipCandidate widget_clips[64]{};
+  home_widget_clip::Scan widget_clips;
+  home_widget_clip::Backdrops widget_backdrops;
+ const auto overflow_before=stats.overflow;
 #endif
- auto push=[&](uintptr_t child,uintptr_t parent,unsigned depth){if(h.object(child)&&h.ref(child,7)==parent&&depth<1024&&top<16384)pending[top++]={child,depth};};
+ auto push=[&](uintptr_t child,uintptr_t parent,unsigned depth){
+  if(!h.object(child)||h.ref(child,7)!=parent)return;
+  if(depth>=1024||top>=16384){++stats.overflow;return;}
+  pending[top++]={child,depth};
+  if(top>visited_slots)visited_slots=top;
+ };
  while(top&&count++<32768){Visit v=pending[--top];auto e=v.element;++stats.nodes;
   unsigned sr=state_role(e,h);if(home_surface_role::folder(sr))++stats.folders;if(sr==2)++stats.searches;
   uintptr_t widget=h.ref(e,23);
@@ -925,7 +1045,10 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_role_bootstrap(uin
 #endif
   if(h.cid(widget)==kbackdropCid){
    unsigned live_folder=0;
-   unsigned role=ancestor_role(e,h,&live_folder);
+    unsigned role=ancestor_role(e,h,&live_folder);
+#ifdef LIQUIDTAB_LSP_INPROCESS
+    if(home_surface_role::widget(role))collect_widget_backdrop(e,h,role,widget_backdrops);
+#endif
    if(!followup||live_folder||exact_desktop_filter(role)){
     if(!followup&&menu_binding_ready&&h.cid(h.ref(widget,15))==kMenuClassicCid)register_menu_animation(h.ref(widget,15),h,role==4);
     if(!followup&&menu_binding_ready&&h.cid(h.ref(widget,15))==kComposeDartCid)register_menu_graph(h.ref(widget,15),h,role==4);
@@ -933,14 +1056,16 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_role_bootstrap(uin
    }
   }
   if(!followup&&sr==2){uintptr_t a=e;for(unsigned n=0;n<64&&h.object(a);++n){auto w=h.ref(a,23);if(h.cid(w)==kbackdropCid){capture_filter(h.ref(w,15),2,h);capture_render_filter(a,2,h);++stats.filters;}a=h.ref(a,7);}}
-  unsigned cid=h.cid(e);if(cid>=20000)continue;uintptr_t visitor=read<uintptr_t>(dispatch,(cid+kchildVisitSlot)*8);const ChildContract* c=nullptr;
-  for(const auto&row:kChildContracts)if(row.pc&&visitor==dart+row.pc){c=&row;break;}
+  unsigned cid=h.cid(e);if(cid>=20000)continue;uintptr_t visitor=read<uintptr_t>(dispatch,(cid+kchildVisitSlot)*8);
+  const ChildContract* c=visitors.find(visitor-dart);
   // Shared empty visitor is verified directly (no child reads or Dart call).
   if(!c){if(visitor>=dart&&visitor<dart+0x2000000&&read<uint32_t>(visitor)==0xaa1603e0&&read<uint32_t>(visitor,4)==0xd65f03c0)continue;unknown(visitor-dart,cid);continue;}
   if(c->kind==3){uintptr_t map=h.ref(e,c->offset);if(h.cid(map)!=kmapCid){unknown(visitor-dart,h.cid(map));continue;}
    uintptr_t node=h.ref(map,35);unsigned mc=0,mn=0,node_cid=h.cid(node);if(h.object(node))map_pending[mc++]=node;
+   if(mc>map_slots)map_slots=mc;
    while(mc&&mn++<4096&&collection_budget){--collection_budget;node=map_pending[--mc];if(h.cid(node)!=node_cid)continue;push(h.ref(node,23),e,v.depth+1);
-    for(int off=15;off<=19;off+=4){uintptr_t child=h.ref(node,off);if(h.object(child)&&h.cid(child)==node_cid&&mc<4096)map_pending[mc++]=child;}}
+    for(int off=15;off<=19;off+=4){uintptr_t child=h.ref(node,off);if(h.object(child)&&h.cid(child)==node_cid&&mc<4096)map_pending[mc++]=child;}
+    if(mc>map_slots)map_slots=mc;}
    if(mc)++stats.overflow;
   }
   if(c->kind==1){push(h.ref(e,c->offset),e,v.depth+1);if(c->extra)push(h.ref(e,c->extra),e,v.depth+1);}
@@ -952,22 +1077,27 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_role_bootstrap(uin
   }
  }
 #ifdef LIQUIDTAB_LSP_INPROCESS
- bool new_widget_clip=false;
- if(!top)for(const auto& clip:widget_clips){
-  if(!clip.layer)break;
-  if(!clip.role)continue;
-  const uint64_t entry=(clip.layer<<2)|clip.role;
-  if(__atomic_exchange_n(&widget_clip_ids[clip.layer%256],entry,__ATOMIC_ACQ_REL)!=entry){
-   new_widget_clip=true;
-   __atomic_add_fetch(&widget_clip_claims,1,__ATOMIC_RELAXED);
-  }
+ widget_clips.overflow|=top||stats.overflow!=overflow_before;
+ auto& published=widget_clip_owners[owner-bootstrap_owners];
+ pthread_mutex_lock(&widget_scenes_mutex);
+ widget_scenes.retire(published);
+ const auto changes=widget_clip_ids.publish(published,widget_clips);
+ widget_scenes.publish(widget_clips,widget_backdrops,published);
+ widget_backdrops.overflow|=widget_clips.overflow;
+ const bool rebound=widget_backdrops_active.publish(widget_backdrop_owners[owner-bootstrap_owners],widget_backdrops);
+ pthread_mutex_unlock(&widget_scenes_mutex);
+ if(rebound)__atomic_add_fetch(&widget_filter_epoch,1,__ATOMIC_RELEASE);
+ if(changes){
+  __atomic_add_fetch(&widget_clip_claims,changes,__ATOMIC_RELAXED);
+  redraw();
  }
- if(new_widget_clip)widget_repaint_pending=true;
 #endif
  if(top)++stats.overflow;
- __builtin_memset(pending,0,sizeof(pending));__builtin_memset(map_pending,0,sizeof(map_pending));
- if((widget_epoch!=mi_home_widget_filter_epoch()||folder_epoch!=mi_home_folder_filter_epoch())&&request_widget_frame)
-  widget_repaint_pending=!request_widget_frame();
+ // Clear every visited Dart address, including abandoned work on overflow.
+ // The untouched portion of both thread-local stacks remains zero.
+ __builtin_memset(pending,0,visited_slots*sizeof(*pending));
+ __builtin_memset(map_pending,0,map_slots*sizeof(*map_pending));
+ if(widget_epoch!=mi_home_widget_filter_epoch()||folder_epoch!=mi_home_folder_filter_epoch())redraw();
 }
 static void release(Pair&p){home_engine_shared::release(p,reinterpret_cast<home_engine_shared::ReleaseOwner>(engine+kEngineReleaseTexture));}
 static uint64_t equivalence_key(const void* filter){
@@ -993,19 +1123,29 @@ static unsigned exact_filter_roles(void*key){
    return entries[slot].pair.object==object?entries[slot].role:0u;
   });
  };
- return roles(retained_index,retained)|roles(widget_index,widget_clones)|roles(folder_index,folder_clones);
+ return roles(retained_index,retained)|roles(widget_index,widget_clones)|roles(folder_index,folder_clones)|
+        roles(dock_index,dock_clones);
 }
 extern "C" __attribute__((visibility("default"))) void mi_home_copy_filter_role(void*source,const Pair*result,bool widgetEnabled){
  if(!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)||!widget_clone_shape_ready||!result->object||
     !result->control||!source||result->object==source||
-    !(mi_home_folder_filter_epoch()||(widgetEnabled&&mi_home_widget_filter_epoch())))return;
+    !(mi_home_folder_filter_epoch()||(widgetEnabled&&mi_home_widget_filter_epoch())||
+      __atomic_load_n(&dock_filter_seen,__ATOMIC_ACQUIRE)))return;
  const auto type=engine+kVtGlassFilter;
  if(read<uintptr_t>(reinterpret_cast<uintptr_t>(source))!=type||
     read<uintptr_t>(reinterpret_cast<uintptr_t>(result->object))!=type)return;
  pthread_mutex_lock(&mutex);consume();
  const unsigned exact=home_surface_role::unique(exact_filter_roles(source));
  const bool widget=home_surface_role::widget(exact);
- if(exact==home_surface_role::kLargeFolder||(widget&&widgetEnabled)){
+ if(exact==8){
+  // The shortcut compositor can copy a filter without retaining its layer
+  // ID. Carry provenance through that copy only, never through value equality.
+  const unsigned number=dock_clone_cursor++&7;
+  auto& slot=dock_clones[number];
+  dock_index.replace(number,slot.pair.object,result->object);
+  home_engine_shared::retain(*result);
+  release(slot.pair);slot={*result,exact};
+ }else if(exact==home_surface_role::kLargeFolder||(widget&&widgetEnabled)){
   const unsigned slot_number=(widget?widget_clone_cursor++:folder_clone_cursor++)&63;
   auto& slot=widget?widget_clones[slot_number]:folder_clones[slot_number];
   auto& index=widget?widget_index:folder_index;
@@ -1028,7 +1168,8 @@ extern "C" __attribute__((visibility("default"))) unsigned mi_home_exact_filter_
  pthread_mutex_unlock(&mutex);
  return roles;
 }
-extern "C" __attribute__((visibility("default"))) int mi_home_filter_role(void*filter){
+static int lookup_filter_role(void*filter,unsigned* exact_out){
+ if(exact_out)*exact_out=0;
  if(!filter||!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE))return 0;
  const auto address=reinterpret_cast<uintptr_t>(filter);
  const auto vt=read<uintptr_t>(address);
@@ -1036,10 +1177,14 @@ extern "C" __attribute__((visibility("default"))) int mi_home_filter_role(void*f
     (vt!=engine+kVtClassicBlurRect&&vt!=engine+kVtComposeFilter)))return 0;
  pthread_mutex_lock(&mutex);consume();
  const unsigned exact=exact_filter_roles(filter);
+ if(exact_out)*exact_out=exact;
  if(exact){pthread_mutex_unlock(&mutex);return home_surface_role::resolved(exact,0);}
  const auto key=equivalence_key(filter);
- const unsigned role=retained_equivalence.roles(key,[&](unsigned slot,uint64_t){
+ const unsigned role=retained_equivalence.distinct_roles(key,[&](unsigned slot,uint64_t,unsigned matched){
   const auto& entry=retained[slot];
+  // Native equality is needed once per matched role. Continue checking
+  // every unseen bit, including ambiguous ownership and mixed roles.
+  if((entry.role&8u)||!(entry.role&~matched))return 0u;
   auto* object=entry.pair.object;
   const auto native=reinterpret_cast<uintptr_t>(object);
   if(read<uintptr_t>(native)!=vt)return 0u;
@@ -1057,6 +1202,14 @@ extern "C" __attribute__((visibility("default"))) int mi_home_filter_role(void*f
  if(home_surface_role::widget(role))__atomic_add_fetch(&widget_clone_matches,1,__ATOMIC_RELAXED);
  pthread_mutex_unlock(&mutex);return home_surface_role::resolved(0,role);
 }
+extern "C" __attribute__((visibility("default"))) int mi_home_filter_role(void*filter){
+ return lookup_filter_role(filter,nullptr);
+}
+// Publish the exact mask and resolved role from one registry snapshot.
+// An equivalent filter alone cannot establish typed ownership.
+extern "C" __attribute__((visibility("default"))) int mi_home_filter_role_with_exact(void*filter,unsigned* exact_out){
+ return lookup_filter_role(filter,exact_out);
+}
 extern "C" __attribute__((visibility("hidden"))) void mi_home_menu_widget(uintptr_t widget,uintptr_t context,uintptr_t heap,uintptr_t nil,unsigned arm,uintptr_t pool){
  if(!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE))return;Heap h{heap<<32,nil,0,pool};
  if(h.cid(widget)!=kbackdropCid)return;
@@ -1073,6 +1226,7 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_menu_widget(uintpt
  if(!home_surface_role::unique(menu_role))return;
  capture_filter(h.ref(widget,15),menu_role,h);capture_render_filter(context,menu_role,h,live_folder);
  if(arm&&menu_role==home_surface_role::kLargeFolder)folder_layer_mounted=true;
+ if(arm&&home_surface_role::widget(menu_role))widget_clip_mount_pending=true;
 
  // Both menu filter kinds now have lazy-native getter observers. Local widget
  // updates already register the new primitives; do not rescan the desktop
@@ -1085,7 +1239,7 @@ extern "C" __attribute__((visibility("hidden"))) void mi_home_backdrop_updated(u
  unsigned live_folder=0;
  unsigned role=ancestor_role(context,h,&live_folder);auto filter=h.ref(render,kMenuRenderFilterField);
  auto &row=updated_trace.rows[updated_trace.count++&63];row.role=role;row.widget_filter=h.cid(h.ref(widget,15));row.render_filter=h.cid(filter);row.wrapper_ready=h.cid(filter)==kglassCid&&h.cid(h.ref(filter,kglassWrapperField))==kwrapperCid;
- if(home_surface_role::folder(role)||role==2||role==4||home_surface_role::widget(role))capture_filter(filter,role,h);
+ if(home_surface_role::folder(role)||role==2||role==4||role==8||home_surface_role::widget(role))capture_filter(filter,role,h);
  capture_backdrop_layer_filter(render,filter,role,h,live_folder);
 }
 static home_native_menu::Slots transition_slots;
@@ -1103,14 +1257,45 @@ extern "C" __attribute__((visibility("default"))) int mi_home_menu_curve_matches
  pthread_mutex_lock(&curve_mutex);bool found=curve_frames.contains(*clip);pthread_mutex_unlock(&curve_mutex);return found;
 }
 
-struct OpacityRouteTrace{uint64_t calls,forced,native_mode,invalid;};static volatile OpacityRouteTrace opacity_route_trace;
+#ifdef LIQUIDTAB_LSP_INPROCESS
+extern "C" {void mi_home_menu_backing_hook();__attribute__((visibility("hidden"))) void* mi_home_menu_backing_original;}
+static uint64_t menu_backing_skips;
+extern "C" __attribute__((visibility("hidden"))) uintptr_t mi_home_menu_backing_route(uintptr_t height,uintptr_t nil,uintptr_t pool){
+ if(!__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)||!__atomic_load_n(&opacity_glass,__ATOMIC_ACQUIRE)||
+    !pool||!menu_panel.backing_zero_pool)return height;
+ // Suppress just the redundant rectangular paint under the clipped lens.
+ // A zero-height Positioned does not change layout of its Stack sibling.
+ const auto zero=read<uintptr_t>(pool,menu_panel.backing_zero_pool);
+ const Heap heap{nil&~uintptr_t(0xffffffffu),nil,0,pool};
+ if(!heap.object(height)||!heap.object(zero)||heap.cid(zero)!=heap.cid(height)||read<double>(zero,7)!=0.0)
+  return height;
+ __atomic_add_fetch(&menu_backing_skips,1,__ATOMIC_RELAXED);
+ return zero;
+}
+extern "C" __attribute__((visibility("default"))) uint64_t mi_home_menu_backing_skips(){
+ return __atomic_load_n(&menu_backing_skips,__ATOMIC_RELAXED);
+}
+#endif
+struct OpacityRouteTrace{uint64_t calls,forced,invalid;};static OpacityRouteTrace opacity_route_trace;
+extern "C" __attribute__((visibility("default"))) void mi_home_menu_opacity_counts(uint64_t*out){
+ out[0]=opacity_ready;
+ out[1]=__atomic_load_n(&opacity_route_trace.calls,__ATOMIC_RELAXED);
+ out[2]=__atomic_load_n(&opacity_route_trace.forced,__ATOMIC_RELAXED);
+ out[3]=__atomic_load_n(&opacity_route_trace.invalid,__ATOMIC_RELAXED);
+}
 extern "C" __attribute__((visibility("hidden"))) uintptr_t mi_home_menu_opacity_route(uintptr_t native,uintptr_t nil){
- ++opacity_route_trace.calls;bool liquid=__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)&&__atomic_load_n(&opacity_glass,__ATOMIC_ACQUIRE);uintptr_t out=native;
- if(!home_menu_opacity::route(liquid,nil,native,out)){++opacity_route_trace.invalid;return native;}
- if(liquid)++opacity_route_trace.forced;else ++opacity_route_trace.native_mode;return out;
+ __atomic_add_fetch(&opacity_route_trace.calls,1,__ATOMIC_RELAXED);
+ const bool liquid=__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)&&__atomic_load_n(&opacity_glass,__ATOMIC_ACQUIRE);uintptr_t out=native;
+ if(!home_menu_opacity::route(liquid,nil,native,out)){
+  __atomic_add_fetch(&opacity_route_trace.invalid,1,__ATOMIC_RELAXED);
+  return native;
+ }
+ if(out!=native&&__atomic_add_fetch(&opacity_route_trace.forced,1,__ATOMIC_RELAXED)==1&&report_widget_handoff)
+  report_widget_handoff();
+ return out;
 }
 extern "C" __attribute__((visibility("hidden"))) uintptr_t mi_home_menu_foreground_route(uintptr_t native,uintptr_t nil){
- const bool liquid=__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)&&__atomic_load_n(&opacity_glass,__ATOMIC_ACQUIRE);
+ const bool liquid=__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)&&__atomic_load_n(&foreground_glass,__ATOMIC_ACQUIRE);
  uintptr_t out=native;
  if(!liquid)return out;
  __atomic_add_fetch(&menu_foreground_frames,1,__ATOMIC_RELAXED);
@@ -1198,12 +1383,14 @@ extern "C" __attribute__((visibility("default"))) unsigned mi_home_menu_dividers
  return result;
 }
 #endif
-extern "C" {void mi_home_calendar_tint_hook();__attribute__((visibility("hidden"))) void* mi_home_calendar_tint_original;}
+extern "C" {void mi_home_calendar_tint_hook();void mi_home_calendar_mask_hook();__attribute__((visibility("hidden"))) void* mi_home_calendar_tint_original;}
 extern "C" {void mi_home_widget_decoration_hook();__attribute__((visibility("hidden"))) void* mi_home_widget_decoration_original;}
 extern "C" {void mi_home_platform_night_hook();__attribute__((visibility("hidden"))) void* mi_home_platform_night_original;}
 #ifdef LIQUIDTAB_LSP_INPROCESS
 extern "C" {void mi_home_widget_clip_mount_hook();__attribute__((visibility("hidden"))) void* mi_home_widget_clip_mount_original;}
 extern "C" {void mi_home_maml_radius_hook();__attribute__((visibility("hidden"))) void* mi_home_maml_radius_original;}
+extern "C" {void mi_home_anim_maml_hook();__attribute__((visibility("hidden"))) void* mi_home_anim_maml_original;}
+extern "C" {void mi_home_anim_widget_hook();__attribute__((visibility("hidden"))) void* mi_home_anim_widget_original;}
 extern "C" {void mi_home_step_background_hook();__attribute__((visibility("hidden"))) void* mi_home_step_background_original;}
 extern "C" {
 void mi_home_widget_stack_background_hook();
@@ -1261,13 +1448,14 @@ extern "C" __attribute__((visibility("default"))) void mi_home_widget_return_dir
 extern "C" {
 void mi_home_widget_floating_fill_hook();
 void mi_home_widget_floating_seen_hook();
+void mi_home_widget_floating_maml_hook();
 __attribute__((visibility("hidden"))) void* mi_home_widget_floating_fill_original;
 __attribute__((visibility("hidden"))) void* mi_home_widget_floating_seen_original;
+__attribute__((visibility("hidden"))) void* mi_home_widget_floating_maml_original;
 }
 static HomeWidgetFloatingSites widget_floating;
-struct FloatingImage {uint64_t identity=0;int64_t width=0,height=0;uint64_t frame=0;};
-static thread_local FloatingImage floating_images[8]{};
-static thread_local unsigned floating_image_cursor;
+using FloatingImage=home_widget_floating::Snapshot;
+static thread_local home_widget_floating::Pending floating_images;
 static uint64_t floating_preserved[2];
 static bool floating_enabled(){
  return widget_floating.fill&&__atomic_load_n(&enabled,__ATOMIC_ACQUIRE)&&
@@ -1278,15 +1466,13 @@ static FloatingImage floating_image(uintptr_t image,uintptr_t heap,uintptr_t nil
  if(h.cid(image)!=widget_floating.image_class)return {};
  const auto width=read<int64_t>(image,widget_floating.image_width);
  const auto height=read<int64_t>(image,widget_floating.image_height);
- if(height<1||height>2048||width<1||width>4096||4*width<9*height||4*width>15*height)return {};
  const uintptr_t owner=h.ref(image,widget_floating.image_peer);
  if(!h.object(owner))return {};
- return {owner,width,height,widget_ui_frame};
+ return {owner,width,height,widget_ui_frame,__atomic_load_n(&bootstrap_generation,__ATOMIC_ACQUIRE)};
 }
 extern "C" __attribute__((visibility("hidden"))) void mi_home_observe_floating_widget(uintptr_t image,uintptr_t heap,uintptr_t nil){
  if(!floating_enabled())return;
- const auto snapshot=floating_image(image,heap,nil);
- if(snapshot.identity)floating_images[floating_image_cursor++&7]=snapshot;
+ floating_images.remember(floating_image(image,heap,nil));
 }
 struct FloatingCall {uintptr_t target,args;};
 extern "C" __attribute__((visibility("hidden"))) FloatingCall mi_home_choose_floating_fill(
@@ -1297,16 +1483,9 @@ extern "C" __attribute__((visibility("hidden"))) FloatingCall mi_home_choose_flo
  const unsigned route=site==widget_floating.caller[0]?0:site==widget_floating.caller[1]?1:2;
  if(route==2)return original;
  const auto snapshot=floating_image(image,heap,nil);
- if(!snapshot.identity)return original;
- if(route==1){
-  // The mixed app-icon builder can only reuse a real widget cache result.
-  FloatingImage* match=nullptr;
-  for(auto& row:floating_images)
-   if(row.identity==snapshot.identity&&row.width==snapshot.width&&row.height==snapshot.height&&
-      snapshot.frame-row.frame<=180){match=&row;break;}
-  if(!match)return original;
-  *match={};
- }
+ // Route 0 is the dedicated widget builder. Route 1 needs a positive
+ // snapshot match. Aspect ratio cannot identify either owner.
+ if(!snapshot.valid()||(route==1&&!floating_images.take(snapshot)))return original;
  const auto plain_args=read<uintptr_t>(pool,widget_floating.plain_args[route]);
  if(!plain_args)return original;
  if(__atomic_add_fetch(&floating_preserved[route],1,__ATOMIC_RELAXED)==1&&report_widget_handoff)report_widget_handoff();
@@ -1335,10 +1514,13 @@ extern "C" {void mi_home_widget_plan_generic_hook();void*mi_home_widget_plan_gen
 static Patch hooks[]={
  {0,reinterpret_cast<void*>(mi_home_widget_floating_fill_hook),&mi_home_widget_floating_fill_original,{},nullptr},
  {0,reinterpret_cast<void*>(mi_home_widget_floating_seen_hook),&mi_home_widget_floating_seen_original,{},nullptr},
+ {0,reinterpret_cast<void*>(mi_home_widget_floating_maml_hook),&mi_home_widget_floating_maml_original,{},nullptr},
  {0,reinterpret_cast<void*>(mi_home_platform_night_hook),&mi_home_platform_night_original,{},nullptr},
 #ifdef LIQUIDTAB_LSP_INPROCESS
  {0,reinterpret_cast<void*>(mi_home_widget_clip_mount_hook),&mi_home_widget_clip_mount_original,{},nullptr},
  {0,reinterpret_cast<void*>(mi_home_maml_radius_hook),&mi_home_maml_radius_original,{},nullptr},
+ {0,reinterpret_cast<void*>(mi_home_anim_maml_hook),&mi_home_anim_maml_original,{},nullptr},
+ {0,reinterpret_cast<void*>(mi_home_anim_widget_hook),&mi_home_anim_widget_original,{},nullptr},
  {0,reinterpret_cast<void*>(mi_home_step_background_hook),&mi_home_step_background_original,{},nullptr},
  {0,reinterpret_cast<void*>(mi_home_widget_stack_background_hook),&mi_home_widget_stack_background_original,{},nullptr},
 #endif
@@ -1353,6 +1535,7 @@ static Patch hooks[]={
 
  {kMenuOpacityForce,reinterpret_cast<void*>(mi_home_opacity_route_hook),&mi_home_opacity_route_original,{},nullptr},
 #ifdef LIQUIDTAB_LSP_INPROCESS
+ {0,reinterpret_cast<void*>(mi_home_menu_backing_hook),&mi_home_menu_backing_original,{},nullptr},
  {0,reinterpret_cast<void*>(mi_home_menu_mirror_divider_hook),&mi_home_menu_mirror_divider_original,{},nullptr},
  {0,reinterpret_cast<void*>(mi_home_menu_stacked_divider_hook),&mi_home_menu_stacked_divider_original,{},nullptr},
 #endif
@@ -1437,7 +1620,6 @@ __attribute__((constructor)) static void prepare(){
 #ifndef LIQUIDTAB_LSP_INPROCESS
  widget_owner_ready=true;for(const auto&c:kWidgetOwnerChecks)if(memcmp(reinterpret_cast<void*>(dart+c.pc),c.bytes,24))widget_owner_ready=false;
 #endif
- dock_owner_ready=true;for(const auto&c:kDockUnlockChecks)if(memcmp(reinterpret_cast<void*>(dart+c.pc),c.bytes,24))dock_owner_ready=false;
 #ifdef LIQUIDTAB_LSP_INPROCESS
  auto runtime=dlopen(home_runtime_path("libliquidtab_home_runtime.so"),RTLD_NOW|RTLD_NOLOAD);
  if(auto shell=dlopen(home_runtime_path("libliquidtab_home_shell_bootstrap_v3.so"),RTLD_NOW|RTLD_NOLOAD)){
@@ -1448,6 +1630,14 @@ __attribute__((constructor)) static void prepare(){
  auto panel=runtime?reinterpret_cast<bool(*)(HomeMenuPanelSites*,size_t)>(dlsym(runtime,"mi_home_resolve_menu_panel")):nullptr;
  if(runtime)report_widget_handoff=reinterpret_cast<decltype(report_widget_handoff)>(dlsym(runtime,"mi_home_report_desktop_glass"));
  if(runtime){
+  // Reuse the loaded image's cached layout and refresh contracts. Unlock
+  // animation availability is unrelated to the Dock backdrop hierarchy.
+  const auto layout=reinterpret_cast<bool(*)(HomeDockLayoutSites*,size_t)>(dlsym(runtime,"mi_home_resolve_dock_layout"));
+  const auto refresh=reinterpret_cast<bool(*)(HomeDockRefreshSites*,size_t)>(dlsym(runtime,"mi_home_resolve_dock_refresh"));
+  HomeDockLayoutSites shape{};HomeDockRefreshSites owner{};
+  if(layout&&refresh&&layout(&shape,sizeof(shape))&&refresh(&owner,sizeof(owner)))
+   dock_owners={owner.hotseat_cid,unsigned(shape.glass_cid)};
+  if(!dock_owners.ready())__android_log_print(ANDROID_LOG_WARN,"LiquidTabHome","Dock ownership unavailable, using measured slot");
   const auto capable=reinterpret_cast<bool(*)()>(dlsym(runtime,"mi_home_native_widget_clip_capable"));
   if(capable&&capable())native_widget_clip_id=reinterpret_cast<decltype(native_widget_clip_id)>(dlsym(runtime,"mi_home_native_widget_clip_id"));
  }
@@ -1466,11 +1656,11 @@ __attribute__((constructor)) static void prepare(){
   mi_home_widget_stack_live_callers[i]=caller?dart+caller:0;
  }
  mi_home_widget_clip_types[1]=clip.layer_types[1];
- mi_home_widget_clip_engine_field=clip.engine_field;
  menu_panel_context_spill=menu_panel.context_spill;
  for(auto& hook:hooks){
   if(hook.original==&mi_home_widget_floating_fill_original)hook.offset=widget_floating.fill;
   else if(hook.original==&mi_home_widget_floating_seen_original)hook.offset=widget_floating.widget_return;
+  else if(hook.original==&mi_home_widget_floating_maml_original)hook.offset=widget_floating.maml_return;
   else if(hook.original==&mi_home_widget_return_direction_original)hook.offset=0;
   else if(hook.original==&mi_home_widget_return_prepare_original)hook.offset=0;
   else if(hook.original==&mi_home_role_glass_original)hook.offset=kRoleGlassFactory;
@@ -1481,13 +1671,20 @@ __attribute__((constructor)) static void prepare(){
   else if(hook.original==&mi_home_opacity_route_original)hook.offset=menu_panel.opacity_force;
   else if(hook.original==&mi_home_menu_mirror_divider_original)hook.offset=menu_panel.dividers[0].alpha_store;
   else if(hook.original==&mi_home_menu_stacked_divider_original)hook.offset=menu_panel.dividers[1].alpha_store;
-  else if(hook.original==&mi_home_calendar_tint_original)hook.offset=material_roles.calendar_tint.route;
+  else if(hook.original==&mi_home_calendar_tint_original){
+   const auto& tint=material_roles.calendar_tint;
+   hook.offset=tint.route;
+   hook.target=reinterpret_cast<void*>(tint.caller_return?mi_home_calendar_mask_hook:mi_home_calendar_tint_hook);
+  }
   else if(hook.original==&mi_home_widget_decoration_original)hook.offset=material_roles.widget_decoration.route;
   else if(hook.original==&mi_home_platform_night_original)hook.offset=material_roles.platform_night;
   else if(hook.original==&mi_home_widget_clip_mount_original)hook.offset=native_widget_clip_id?clip.mount:0;
  else if(hook.original==&mi_home_maml_radius_original)hook.offset=material_roles.maml_radius.setter;
+ else if(hook.original==&mi_home_anim_maml_original)hook.offset=material_roles.widget_animation_radius.producer[0];
+ else if(hook.original==&mi_home_anim_widget_original)hook.offset=material_roles.widget_animation_radius.producer[2];
  else if(hook.original==&mi_home_step_background_original)hook.offset=material_roles.step_background_setter;
   else if(hook.original==&mi_home_widget_stack_background_original)hook.offset=material_roles.widget_stack_background.entry;
+  else if(hook.original==&mi_home_menu_backing_original)hook.offset=menu_panel.backing_height_store;
   else if(hook.original==&mi_home_foreground_route_original)hook.offset=menu_panel.foreground_enabled_store;
   else if(hook.original==&mi_home_transition_begin_original)hook.offset=menu_panel.begin;
   else if(hook.original==&mi_home_transition_capture_original)hook.offset=menu_panel.capture;
@@ -1532,7 +1729,11 @@ __attribute__((constructor)) static void prepare(){
 #endif
  uintptr_t old_offsets[sizeof(hooks)/sizeof(Patch)]{};unsigned old_count=0;for(const auto&hook:hooks)old_offsets[old_count++]=hook.offset;
  for(auto&hook:hooks){
-  const bool menu_hook=hook.original==&mi_home_foreground_route_original||
+  const bool menu_hook=
+#ifdef LIQUIDTAB_LSP_INPROCESS
+   hook.original==&mi_home_menu_backing_original||
+#endif
+   hook.original==&mi_home_foreground_route_original||
    hook.original==&mi_home_menu_compose_original||hook.original==&mi_home_menu_classic_original||
    hook.original==&mi_home_menu_create_original||hook.original==&mi_home_menu_update_original||hook.original==&mi_home_backdrop_updated_original;
   if(!hook.offset||(menu_hook&&!menu_binding_ready)){hook.offset=0;continue;}
@@ -1549,6 +1750,11 @@ extern "C" __attribute__((visibility("default"))) uint64_t mi_home_bridge_set_en
  if(!ready)return 0;
  if(!value){
   __atomic_store_n(&enabled,false,__ATOMIC_RELEASE);
+  pthread_mutex_lock(&widget_scenes_mutex);
+  widget_clip_ids.clear();
+  widget_scenes={};
+  widget_backdrops_active.clear();
+  pthread_mutex_unlock(&widget_scenes_mutex);
 #ifdef LIQUIDTAB_LSP_INPROCESS
   __atomic_store_n(&mi_home_widget_stack_background_enabled,0u,__ATOMIC_RELEASE);
 #endif
@@ -1562,6 +1768,7 @@ extern "C" __attribute__((visibility("default"))) uint64_t mi_home_bridge_set_en
    patch(hook,false);hook.offset=0;continue;
   }
   if((hook.original==&mi_home_widget_clip_mount_original||hook.original==&mi_home_maml_radius_original||
+      hook.original==&mi_home_anim_maml_original||hook.original==&mi_home_anim_widget_original||
       hook.original==&mi_home_step_background_original||hook.original==&mi_home_widget_stack_background_original)&&value){
    __android_log_print(ANDROID_LOG_WARN,"LiquidTabHomeRoles","Optional widget entry unavailable: %s",transition_error);
    if(hook.original==&mi_home_step_background_original)material_roles.step_background_setter=0;
@@ -1571,6 +1778,7 @@ extern "C" __attribute__((visibility("default"))) uint64_t mi_home_bridge_set_en
 #endif
   if((hook.original==&mi_home_widget_return_direction_original||hook.original==&mi_home_widget_return_prepare_original||
       hook.original==&mi_home_widget_floating_fill_original||hook.original==&mi_home_widget_floating_seen_original||
+      hook.original==&mi_home_widget_floating_maml_original||
       hook.original==&mi_home_platform_night_original||hook.original==&mi_home_calendar_tint_original)&&value){patch(hook,false);hook.offset=0;continue;}
   char rejected[sizeof(transition_error)];memcpy(rejected,transition_error,sizeof(rejected));for(auto&undo:hooks)patch(undo,false);memcpy(transition_error,rejected,sizeof(rejected));return 0;}
  if(value){__atomic_store_n(&widget_timing_reset,1,__ATOMIC_RELEASE);__atomic_add_fetch(&bootstrap_generation,1,__ATOMIC_RELEASE);__atomic_store_n(&enabled,true,__ATOMIC_RELEASE);}return mi_home_bridge_status();

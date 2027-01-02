@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.amap
 
+/* Archived: AMap only customizes the bottom navigation. See WORKSPACE.md.
+
 import android.app.Activity
 import android.view.View
 import android.view.ViewGroup
@@ -201,3 +203,5 @@ internal object AmapFloatingActionController {
 
 
 }
+
+*/

@@ -28,6 +28,7 @@ internal class AppleMusicEdgeGradients(private val root: ViewGroup) :
     private val gradients = id("top_and_bottom_gradients")
     private val toolbar = id("main_toolbar")
     private val player = id("player_coordinator")
+    private val sheet = id("player_sheet_container")
     private val fallback = root.resources.getIdentifier("status_bar_height", "dimen", "android")
         .takeIf { it != 0 }?.let(root.resources::getDimensionPixelSize) ?: 0
     private var observer: ViewTreeObserver? = null
@@ -124,7 +125,10 @@ internal class AppleMusicEdgeGradients(private val root: ViewGroup) :
         // During a route transition both containers can coexist. Suppress
         // selected native edges in both, but filter the outer scene only once.
         val outer = activityLayer?.update(top, bottom, status, true) == true
-        tabLayer?.update(top, bottom, status, !outer)
+        tabLayer?.let { layer ->
+            val covered = (layer.host.parent as? ViewGroup)?.playerCoversToolbar(player, sheet) == true
+            layer.update(top, bottom, status, !outer && !covered)
+        }
         return true
     }
 

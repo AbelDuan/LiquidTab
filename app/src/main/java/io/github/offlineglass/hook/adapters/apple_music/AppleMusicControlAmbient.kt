@@ -170,7 +170,10 @@ internal class AppleMusicPanelAmbient(private val overlayOwner: View? = null) {
     }
 
     fun refresh(dark: Boolean, alpha: Float) {
-        val view = panel?.takeIf { it.isAttachedToWindow && it.isShown } ?: return
+        val view = panel?.takeIf { it.isAttachedToWindow && it.isShown } ?: run {
+            drawable?.setVisible(false, false)
+            return
+        }
         val effect = drawable ?: AppleMusicControlAmbient(overlayOwner ?: view.rootView, view).also {
             it.attach()
             drawable = it

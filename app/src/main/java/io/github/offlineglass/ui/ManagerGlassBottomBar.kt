@@ -402,7 +402,7 @@ fun ManagerGlassBottomBar(
     val panelEdge = remember { ManagerGlassEdge() }
     val hiddenEdge = remember { ManagerGlassEdge() }
     val sliderEdge = remember { ManagerGlassEdge() }
-    val baseHighlight = { if (liquidOptics) currentManagerHighlight(-45f, postureEffectsEnabled) else iosIndicatorSpecular }
+    val baseHighlight = { if (liquidOptics) currentManagerHighlight(0f, postureEffectsEnabled) else iosIndicatorSpecular }
     val pillHighlight = { if (liquidOptics) currentManagerHighlight(90f, postureEffectsEnabled) else iosIndicatorSpecular }
 
     Box(
@@ -496,7 +496,8 @@ fun ManagerGlassBottomBar(
                                 val light = (baseHighlight().style as BloomStroke).primaryLight.position
                                 panelEdge.draw(this, barShape, isDark,
                                     io.github.offlineglass.rendering.GlassEdgeHighlight.panelLightAlpha(isDark, darkBarHighlightStrength),
-                                    light.x, light.y)
+                                    if (liquidOptics) light.x - LIGHT_REF_X else light.x,
+                                    if (liquidOptics) light.y - LIGHT_REF_Y else light.y)
                             }
                         },
                     )
@@ -558,7 +559,7 @@ fun ManagerGlassBottomBar(
                                 val light = (baseHighlight().style as BloomStroke).primaryLight.position
                                 hiddenEdge.draw(this, hiddenShape, isDark,
                                     io.github.offlineglass.rendering.GlassEdgeHighlight.panelLightAlpha(isDark, darkBarHighlightStrength),
-                                    light.x, light.y, hiddenProgress = hiddenProgress)
+                                    light.x - LIGHT_REF_X, light.y - LIGHT_REF_Y, hiddenProgress = hiddenProgress)
                             }
                         },
                     )
@@ -861,9 +862,12 @@ private class ManagerCombinedBackdrop(
 }
 
 @Composable
-internal fun managerDockGap(config: io.github.offlineglass.config.GlassConfig) = with(LocalDensity.current) {
+internal fun managerDockGap(
+    config: io.github.offlineglass.config.GlassConfig,
+    percent: Float = config.bottomBarMarginPercent,
+) = with(LocalDensity.current) {
     val base = io.github.offlineglass.hook.globalGlassBottomGapPx(LocalView.current)
     io.github.offlineglass.hook.scaleBottomBarMarginPx(
-        base * (if (config.classicNavigation) 2 else 1), config.bottomBarMarginPercent
+        base * (if (config.classicNavigation) 2 else 1), percent
     ).toDp()
 }

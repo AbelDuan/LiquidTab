@@ -85,6 +85,7 @@ internal class AppleMusicPlaylistControls(private val bottom: GlassHostLayout, p
     }
 
     val canSampleBackdrop get() = backdrop != null
+    val liveScene get() = (backdrop as? ViewGroup)?.takeIf { it.isShown && it.parent === page }
 
     fun backdropSources(): List<AppleMusicArtistCompose.Source> {
         val scene = backdrop?.takeIf { it.isAttachedToWindow } ?: return emptyList()
@@ -203,6 +204,14 @@ internal class AppleMusicPlaylistControls(private val bottom: GlassHostLayout, p
             private val release = Runnable { if (spring.isInitialized()) spring.value.animateTo(0f) }
 
             private val glass = io.github.offlineglass.hook.glasmio.GlasmioControls()
+            private var lens: AppleMusicArtistLens? = null
+            private var lensRejected = false
+            private fun releaseMaterial() {
+                lens?.release()
+                lens = null
+                lensRejected = false
+                glass.release()
+            }
             private val sample = RenderNode("Playlist button backdrop")
             private val position = IntArray(2)
             private var wrapped: LayerDrawable? = null
@@ -236,6 +245,27 @@ internal class AppleMusicPlaylistControls(private val bottom: GlassHostLayout, p
                         }
                     } finally { sample.endRecording() }
                     val radius = if (play) AppleMusicArtistCorners.albumPlayRadius(h.toFloat()) else h / 2f
+                    // Keep the live sibling nodes, but use one local filtered lens instead
+                    // of mounting an offscreen Compose hierarchy for each playback action.
+                    if (!lensRejected) {
+                        try {
+                            var local = lens
+                            if (local == null || local.width != w || local.height != h ||
+                                local.radius != radius || local.density != density) {
+                                local?.release()
+                                local = AppleMusicArtistLens(w, h, radius, density)
+                                lens = local
+                            }
+                            local.update(sample, dark, pageTint(), changed = true)
+                            local.draw(canvas)
+                            return
+                        } catch (failure: Exception) {
+                            lens?.release()
+                            lens = null
+                            lensRejected = true
+                            ArtistDiagnostics.log("playlist local lens unavailable: $failure")
+                        }
+                    }
                     glass.draw(target, canvas, bottom.config, dark, sample, 0f, 0f, w, h,
                         signature = (x.toLong() shl 32) xor y.toLong(),
                         pageTint = pageTint(),
@@ -257,7 +287,7 @@ internal class AppleMusicPlaylistControls(private val bottom: GlassHostLayout, p
                     wrapped = null
                     observedBackground = null
                     glassMode = enabled
-                    if (!enabled) glass.release()
+                    if (!enabled) releaseMaterial()
                 }
                 val background = target.background
                 if (background !== shapedBackground && background !== observedBackground) {
@@ -279,7 +309,7 @@ internal class AppleMusicPlaylistControls(private val bottom: GlassHostLayout, p
                     }
                 }
                 if (shapedBackground == null || target.width <= 0 || target.height <= 0) return false
-                if (glassMode && lastTint != pageTint()) {
+                if (glassMode && (lastTint != pageTint() || lens?.needsMaterial(dark, pageTint()) == true)) {
                     lastTint = pageTint()
                     // KnockoutButton cuts its glyphs out of the action color.
                     // Only the glass backing follows the page fade.
@@ -324,8 +354,8 @@ internal class AppleMusicPlaylistControls(private val bottom: GlassHostLayout, p
             }
 
             fun draw(canvas: Canvas) {
-                if (glassMode || shapedBackground == null || !target.isShown || target.alpha <= 0f || contour.isEmpty) return
-                if (highlight > 0f && (rimDirty || !rim.hasDisplayList())) {
+                if (shapedBackground == null || !target.isShown || target.alpha <= 0f || contour.isEmpty) return
+                if (!glassMode && highlight > 0f && (rimDirty || !rim.hasDisplayList())) {
                     rim.setPosition(0, 0, target.width, target.height)
                     val recording = rim.beginRecording()
                     try {
@@ -338,8 +368,8 @@ internal class AppleMusicPlaylistControls(private val bottom: GlassHostLayout, p
                 try {
                     canvas.translate(target.x - view.scrollX, target.y - view.scrollY)
                     canvas.scale(target.scaleX, target.scaleY, target.pivotX, target.pivotY)
-                    ambient.draw(canvas, contour, dark, .8f * target.alpha)
-                    if (highlight > 0f) canvas.drawRenderNode(rim)
+                    if (!glassMode || lens != null) ambient.draw(canvas, contour, dark, .8f * target.alpha)
+                    if (!glassMode && highlight > 0f) canvas.drawRenderNode(rim)
                     if (pressure > 0f && highlight > 0f) {
                         pressPaint.alpha = (255 * (pressure * highlight).coerceIn(0f, 1f)).toInt()
                         canvas.drawPath(contour, pressPaint)
@@ -371,7 +401,7 @@ internal class AppleMusicPlaylistControls(private val bottom: GlassHostLayout, p
             }
 
             fun close() {
-                glass.release()
+                releaseMaterial()
                 sample.discardDisplayList()
                 touchTargets.remove(target)
                 target.removeCallbacks(release)

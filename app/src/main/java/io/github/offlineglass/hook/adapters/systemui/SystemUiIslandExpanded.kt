@@ -47,7 +47,7 @@ internal object SystemUiIslandExpanded : View.OnAttachStateChangeListener {
     fun active(view: View) = surfaces.isNotEmpty() && surfaces[view]?.material != null
 
     private fun sync(view: View, surface: Surface, enabled: Boolean = view.isAttachedToWindow &&
-        SystemUiGlass.enabled(SystemUiScope.Mode.SHADE) && SystemUiMaterial.livePopup) {
+        SystemUiConfig.islandEnabled && SystemUiGlass.config?.usesShadeLiquidGlass == true && SystemUiMaterial.livePopup) {
         if (enabled && surface.material == null) {
             surface.resumeSkip = view.willNotDraw()
             surface.material = SystemUiMaterial(view)

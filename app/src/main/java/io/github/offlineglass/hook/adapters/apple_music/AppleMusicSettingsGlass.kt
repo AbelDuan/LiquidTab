@@ -26,6 +26,7 @@ internal class AppleMusicSettingsGlass(private val host: GlassHostLayout) {
     private var back: AppleMusicArtistOptics.Surface? = null
     private val navHostId = host.resources.getIdentifier("nav_host_fragment_activity_main", "id", pkg)
     private var navHost: View? = null
+    private val pendingViews = ArrayDeque<View>()
     private var composeOwner: View? = null
     private var composeRoot: Any? = null
     private val activeNodes = java.util.IdentityHashMap<Any, Int>()
@@ -49,11 +50,11 @@ internal class AppleMusicSettingsGlass(private val host: GlassHostLayout) {
     }
 
     private fun bind(root: View) {
-        if (fragmentTag == 0) return
-        val scope = navHost?.takeIf { it.isAttachedToWindow && it.rootView === root }
+        if (fragmentTag == 0 || navHostId == 0) return
+        val scope = navHost?.takeIf { it.id == navHostId && it.isAttachedToWindow && it.rootView === root }
             ?: root.findViewById<View>(navHostId)?.also { navHost = it } ?: return
         val current = page?.takeIf { it.isAttachedToWindow && it.isShown && it.rootView === root.rootView }
-            ?: views(scope, 22).singleOrNull {
+            ?: singleVisible(scope, 22) {
                 it.getTag(fragmentTag)?.javaClass?.name ==
                     "com.apple.android.music.settings2.fragment.SettingsFragment"
             }
@@ -61,7 +62,7 @@ internal class AppleMusicSettingsGlass(private val host: GlassHostLayout) {
             clear()
             page = current
         }
-        val owner = current?.let { views(it, 20).singleOrNull { candidate ->
+        val owner = current?.let { singleVisible(it, 20) { candidate ->
             candidate.accessibilityNodeProvider != null && candidate.javaClass.methods.any {
                 it.name == "getLayoutNodes" && it.parameterCount == 0
             }
@@ -232,6 +233,7 @@ internal class AppleMusicSettingsGlass(private val host: GlassHostLayout) {
     }
 
     fun clear() {
+        navHost = null
         composeRoot?.let(settingsRoots::remove)
         composeRoot = null
         composeOwner = null
@@ -245,6 +247,33 @@ internal class AppleMusicSettingsGlass(private val host: GlassHostLayout) {
         controls.values.forEach(::detachToggle)
         controls.clear()
         page = null
+    }
+
+    // The settings destination is absent on most frames. Walk exactly the
+    // same visible prefix, without a result list or an ancestor walk for
+    // every descendant. Children are queued only from a visible parent.
+    private inline fun singleVisible(root: View, limit: Int, matches: (View) -> Boolean): View? {
+        if (!root.isShown) return null
+        var found: View? = null
+        var visited = 0
+        pendingViews.addLast(root)
+        try {
+            while (pendingViews.isNotEmpty() && visited < limit) {
+                val view = pendingViews.removeFirst()
+                if (view.visibility != View.VISIBLE) continue
+                visited++
+                if (matches(view)) {
+                    if (found != null) return null
+                    found = view
+                }
+                if (view is ViewGroup && visited < limit) {
+                    repeat(minOf(view.childCount, 28)) { pendingViews.addLast(view.getChildAt(it)) }
+                }
+            }
+            return found
+        } finally {
+            pendingViews.clear()
+        }
     }
 
     private class Toggle(val owner: View, val native: AppleMusicArtistCompose.Material,
@@ -398,16 +427,5 @@ internal class AppleMusicSettingsGlass(private val host: GlassHostLayout) {
             runCatching { material.invalidate(); toggle.owner.invalidate() }
         }
 
-        fun views(root: View, limit: Int): List<View> {
-            val pending = ArrayDeque<View>().apply { add(root) }
-            val result = ArrayList<View>()
-            while (pending.isNotEmpty() && result.size < limit) {
-                val view = pending.removeFirst()
-                if (!view.isShown) continue
-                result.add(view)
-                if (view is ViewGroup) repeat(minOf(view.childCount, 28)) { pending.add(view.getChildAt(it)) }
-            }
-            return result
-        }
     }
 }

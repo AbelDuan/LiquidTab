@@ -194,6 +194,14 @@ static void layout_apply_requested_geometry(){
 }
 extern "C" {__attribute__((visibility("hidden"))) void* layout_refresh_choose_resume;__attribute__((visibility("hidden"))) void* layout_refresh_invoke_resume;}
 static std::vector<Patch> patches={{kDockShouldRelayout,(void*)layout_should_relayout_hook,&layout_should_relayout_resume},{kDockRefreshChoose,(void*)layout_refresh_choose_hook,&layout_refresh_choose_resume},{kDockRefreshInvoke,(void*)layout_refresh_invoke_hook,&layout_refresh_invoke_resume},{kDockOuterMargin,(void*)layout_outer_hook,&layout_outer_resume},{kDockBuild,(void*)layout_build_hook,&layout_build_resume},{kDockMargin,(void*)layout_margin_hook,&layout_margin_resume},{kDockDelegate,(void*)layout_delegate_hook,&layout_delegate_resume},{kDockCenter,(void*)layout_center_hook,&layout_center_resume},{kDockXFull,(void*)layout_x_full_hook,&layout_x_full_resume},{kDockXPacked,(void*)layout_x_packed_hook,&layout_x_packed_resume}};
+#ifdef LIQUIDTAB_LSP_INPROCESS
+extern "C" {
+void layout_x_product0_hook(),layout_x_product1_hook(),layout_x_product2_hook();
+__attribute__((visibility("hidden"))) void *layout_x_product0_resume,*layout_x_product1_resume,*layout_x_product2_resume;
+// Q-register byte offsets in the saved frame, one pair per verified product.
+__attribute__((visibility("hidden"))) uint32_t layout_x_registers[3][2]{};
+}
+#endif
 static Patch unlock_patch{};
 static unsigned protected_dock_sites;
 extern "C" {
@@ -224,6 +232,20 @@ __attribute__((constructor))static void prepare(){char n[128]{};FILE*f=fopen("/p
   current.margin,current.delegate,current.center,current.x_full,current.x_packed};
  if(patches.size()!=sizeof(layout_sites)/sizeof(*layout_sites))return;
  for(unsigned index=0;index<patches.size();index++)patches[index].off=layout_sites[index];
+ if(!current.x_full||!current.x_packed){
+  // Keep the parent and delegate when a horizontal path is unverified.
+  patches.resize(patches.size()-2);
+  Patch products[]={{0,(void*)layout_x_product0_hook,&layout_x_product0_resume},
+                    {0,(void*)layout_x_product1_hook,&layout_x_product1_resume},
+                    {0,(void*)layout_x_product2_hook,&layout_x_product2_resume}};
+  for(unsigned j=0;j<current.product_count;++j){
+   const auto& site=current.products[j];
+   products[j].off=site.site;
+   layout_x_registers[j][0]=site.step*16;
+   layout_x_registers[j][1]=site.product*16;
+   patches.push_back(products[j]);
+  }
+ }
  build_clip_resume=current.clip_resume;drag_return=current.drag_return;
  unlock_location=current.unlock.location;
  if(current.margin_sample)patches.push_back({current.margin_sample,(void*)layout_sample_hook,&layout_sample_resume});
@@ -671,6 +693,12 @@ extern "C" __attribute__((visibility("default"))) const char*mi_home_layout_diag
   height_contract.layer_position_builder!=0,(unsigned long long)dock_refresh_trace.positioned,
   (unsigned long long)dock_refresh_trace.position,__atomic_load_n(&dock_position_matches,__ATOMIC_RELAXED),
   __atomic_load_n(&dock_position_workers,__ATOMIC_RELAXED),__atomic_load_n(&dock_position_misses,__ATOMIC_RELAXED));
+#ifdef LIQUIDTAB_LSP_INPROCESS
+ const auto offset=strlen(text);
+ snprintf(text+offset,sizeof(text)-offset," dock_x=%s/%u",
+          layout_native_contract.product_count?"product":layout_native_contract.x_full?"split":"native",
+          layout_native_contract.product_count?layout_native_contract.product_count:layout_native_contract.x_full?2u:0u);
+#endif
  const auto used=strlen(text);
  const auto requested=requested_dock_geometry.latest();
  snprintf(text+used,sizeof(text)-used," position_recreated=%u position_fallback_stage=%u position_pool_entry=%lx requested_height=%u requested_margin=%u dock_menu=%u dock_deferrals=%u position_writes=%u dock_sites_protected=%u dock_sites_intact=%u drag_placeholder_bound=%u drag_placeholder_writes=%llu drag_placeholder_shift=%.3f",

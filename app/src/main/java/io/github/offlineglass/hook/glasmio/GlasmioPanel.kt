@@ -41,8 +41,8 @@ internal interface GlasmioCustomItem {
 
 /** Stable tab identity. Both layers replay the adapter's original graphics, including unmasked artwork. */
 internal class GlasmioSlot(val index: Int, val action: Boolean, private val panel: GlasmioPanel) {
-    val normal get() = panel.normalTint
-    val accent get() = panel.accentColor
+    val normal get() = panel.normalTint?.let { panel.labelColor(it) }
+    val accent get() = panel.labelColor(panel.accentColor)
     val supportsLabel get() = !action || panel.labelInlineActions
     val restingTint get() = panel.restingTint
     @Composable fun Artwork(selected: Boolean, modifier: Modifier, reportCenter: Boolean) {
@@ -64,7 +64,7 @@ internal val LocalNavigationPalette = compositionLocalOf<io.github.offlineglass.
 private data class Row(
     val indices: List<Int>, val actions: Set<Int>, val selected: Int, val labels: List<String>, val accent: Int,
     val bounds: RectF, val artworkBounds: RectF, val compact: Float, val action: RectF?, val color: Int?,
-    val surfaceOnly: Boolean, val opacity: Float, val iconOnly: Boolean,
+    val surfaceOnly: Boolean, val opacity: Float, val iconOnly: Boolean, val feedCollapse: Boolean,
     val palette: io.github.offlineglass.hook.adapters.NavigationColors?,
 )
 
@@ -80,8 +80,14 @@ internal class GlasmioPanel(
     val labelInlineActions: Boolean = false,
     initialContour: Shape? = null,
 ) {
-    private val base = RenderNode("LiquidTab tab content")
-    private val accent = RenderNode("LiquidTab tab optics")
+    // Standalone buttons, menus and channels have no tab artwork to record.
+    private class TabArtwork {
+        val base = RenderNode("LiquidTab tab content")
+        val accent = RenderNode("LiquidTab tab optics")
+    }
+    private var artwork: TabArtwork? = null
+    private val base get() = checkNotNull(artwork).base
+    private val accent get() = checkNotNull(artwork).accent
     private var row by mutableStateOf<Row?>(null)
     var sceneGeneration by mutableIntStateOf(0)
         private set
@@ -111,18 +117,24 @@ internal class GlasmioPanel(
     private var channel by mutableStateOf(false)
     private val lens = mutableStateOf(ChannelLens(0f, 1f, 0f))
     var buttons by mutableStateOf<GlasmioButtons?>(null)
+    internal var controlContent: (@Composable (Backdrop) -> Unit)? = null
     private val dockBounds = mutableStateOf<RectF?>(null)
     private var buttonBounds by dockBounds
+    private var cornerSpec: Shape? = null
+    private var cornerPx = Float.NaN
+    private var cornerSmoothing = Float.NaN
     private val hasDockBounds = derivedStateOf(structuralEqualityPolicy()) { buttonBounds != null }
     private var buttonShape by mutableStateOf<Shape?>(
         initialContour ?: (owner as? io.github.offlineglass.hook.GlassHostLayout)?.glasmioSurfaceShape
     )
 
 
-    fun sceneReady(live: Boolean, signature: Long, changed: Boolean, retained: Boolean = false) {
+    fun sceneReady(live: Boolean, signature: Long, changed: Boolean, retained: Boolean = false,
+                   inputOnly: Boolean = false) {
         if (renderer.isInitialized() || (owner.width > 0 && owner.height > 0 && owner.isShown))
-            layer.sceneReady(live, signature, changed, retained)
+            layer.sceneReady(live, signature, changed, retained, inputOnly)
     }
+    val presentingSnapshot: Boolean get() = renderer.isInitialized() && layer.presentingSnapshot
     fun refreshTexture() {
         if (renderer.isInitialized()) layer.refreshTexture()
     }
@@ -139,13 +151,24 @@ internal class GlasmioPanel(
     ) {
         row = null
         channel = false
-        buttonBounds = bounds
-        buttonShape = contour ?: cornerRadiusPx?.let { BottomBarSquircleShape(CornerSize(it), smoothing) }
+        if (buttonBounds != bounds) buttonBounds = bounds?.let { RectF(it) }
+        buttonShape = contour ?: cornerRadiusPx?.let {
+            if (it != cornerPx || smoothing != cornerSmoothing || cornerSpec == null) {
+                cornerPx = it
+                cornerSmoothing = smoothing
+                cornerSpec = BottomBarSquircleShape(CornerSize(it), smoothing)
+            }
+            cornerSpec
+        }
     }
-    fun channel(center: Float, width: Float, press: Float) {
+    fun channel(target: ChannelLens) {
         row = null
-        channel = true
-        lens.value = ChannelLens(center, width, press, restingTint)
+        if (!channel) {
+            channel = true
+            // A button may be promoted to a channel after initial attachment.
+            if (renderer.isInitialized()) layer.enableLensOverscan()
+        }
+        lens.value = target
     }
     fun navigation(
         layout: AdapterBarLayout?, sourceLayout: AdapterBarLayout?, indices: List<Int>, actions: Set<Int>, selected: Int, labels: List<String>, accent: Int,
@@ -153,6 +176,7 @@ internal class GlasmioPanel(
         palette: io.github.offlineglass.hook.adapters.NavigationColors?,
         artworkInHostCoordinates: Boolean,
     ) {
+        if (artwork == null) artwork = TabArtwork()
         channel = false
         val h = owner.height.toFloat()
         val w = owner.width.toFloat()
@@ -162,10 +186,13 @@ internal class GlasmioPanel(
         val left = expanded?.mainLeft ?: 0f
         val bottom = expanded?.mainBottomY(h) ?: h
         val height = expanded?.mainHeight ?: h
-        val mainWidth = if (folding) layout.expandedMainWidth else layout?.mainWidth ?: w
+        // The slot artwork and Compose viewport stay fixed while only the two
+        // contact silhouettes and the icon transform follow the animator.
+        val resizing = !folding && layout?.actionTransitionSource != null
+        val mainWidth = if (resizing) w else if (folding) layout.expandedMainWidth else layout?.mainWidth ?: w
         val expandedCenterY = bottom - height * .5f
         verticalShift.floatValue = if (folding) layout.mainCenterY(h) - expandedCenterY else 0f
-        foldedSurface.value = if (folding) {
+        foldedSurface.value = if (layout != null && (folding || resizing)) {
             val currentHeight = layout.mainHeight ?: h
             val currentBottom = layout.mainBottomY(h)
             androidx.compose.ui.geometry.Rect(
@@ -201,19 +228,26 @@ internal class GlasmioPanel(
             else -> actionBounds(sourceLayout, old?.action) ?: target
         }
         fold.floatValue = if (folding) layout.collapseProgress else 0f
-        val compact = if (folding) layout.compactMainWidth else height
+        val navigationHost = owner as? io.github.offlineglass.hook.GlassHostLayout
+        val feedCollapse = resizing || navigationHost?.config?.feedScrollCollapse == true
+        val compact = if (resizing) height else if (folding) layout.compactMainWidth
+            else navigationHost?.feedCompactWidthForGlass(expanded) ?: height
         val surfaceOnly = layout?.actionFillUsesOnlySurfaceOpacity == true
         val bounds = old?.bounds?.takeIf { it.matches(left, bottom - height, left + mainWidth, bottom) }
             ?: RectF(left, bottom - height, left + mainWidth, bottom)
-        val artworkBounds = if (artworkInHostCoordinates)
+        val artworkBounds = if (resizing && sourceLayout != null) {
+            val right = sourceLayout.mainRight
+            old?.artworkBounds?.takeIf { it.matches(0f, 0f, right, h) } ?: RectF(0f, 0f, right, h)
+        } else if (artworkInHostCoordinates)
             old?.artworkBounds?.takeIf { it.matches(0f, 0f, w, h) } ?: RectF(0f, 0f, w, h) else bounds
         if (old != null && old.bounds === bounds && old.artworkBounds == artworkBounds &&
             old.action == action && old.compact == compact && old.selected == selected &&
             old.accent == accent && old.iconOnly == iconOnly && old.color == actionColor &&
             old.opacity == opacity && old.surfaceOnly == surfaceOnly && old.palette == palette &&
+            old.feedCollapse == feedCollapse &&
             old.indices == indices && old.actions == actions && old.labels == labels) return
         row = Row(indices, actions, selected, labels, accent, bounds, artworkBounds,
-            compact, action, actionColor, surfaceOnly, opacity, iconOnly, palette)
+            compact, action, actionColor, surfaceOnly, opacity, iconOnly, feedCollapse, palette)
     }
 
     // The accent pass receives the finished base of this pair, never an older frame.
@@ -240,6 +274,18 @@ internal class GlasmioPanel(
     }
 
     var normalTint by mutableStateOf<Color?>(null)
+    private var labelOpacity by mutableFloatStateOf(1f)
+    fun setInkOpacity(opacity: Float, separateAccent: Boolean) {
+        val nodes = artwork ?: return
+        if (opacity == labelOpacity) return
+        labelOpacity = opacity
+        nodes.base.setAlpha(opacity)
+        // A tinted replay of base already carries its alpha. Independently drawn
+        // selection artwork needs the same opacity on its own display list.
+        if (separateAccent) nodes.accent.setAlpha(opacity)
+    }
+    fun labelColor(color: Color) =
+        if (labelOpacity == 1f) color else color.copy(alpha = color.alpha * labelOpacity)
     var restingTint by mutableStateOf(Color.Transparent)
     val accentColor get() = Color(row?.accent ?: 0)
     val tracksIconCenters get() = onIconCenter != null
@@ -280,6 +326,7 @@ internal class GlasmioPanel(
 
     @Composable private fun PanelContent(scene: Backdrop) {
         buttons?.let { it.Content(); return }
+        controlContent?.let { it(scene); return }
         if (channel) {
             XhsChannelGlass(scene, lens)
             return
@@ -337,11 +384,11 @@ internal class GlasmioPanel(
         }
         val current = items.firstOrNull { it.key.index == model.selected } ?: items.firstOrNull() ?: return
         val gap = model.action?.let {
-            trailingContactGap(it.left - model.bounds.right, it.centerY() - model.bounds.centerY(),
+            trailingContactGap(it.left - minOf(model.bounds.right, model.artworkBounds.right), it.centerY() - model.bounds.centerY(),
                 minOf(it.height(), model.bounds.height()))
         }
         val edge = if (gap != null) remember { mutableStateOf<State<Float>?>(null) } else null
-        val fixedContact = (owner as? io.github.offlineglass.hook.GlassHostLayout)?.config?.feedScrollCollapse == true &&
+        val fixedContact = model.feedCollapse &&
             (edge != null || model.action == null)
         val controls: @Composable () -> Unit = {
             CompositionLocalProvider(
@@ -457,18 +504,24 @@ internal class GlasmioPanel(
     // Mount synchronously measures the overlay. Wait for the actual row, channel
     // or button model instead of first composing a temporary full-width button.
     private val renderer = lazy(LazyThreadSafetyMode.NONE) {
-        XhsGlasmio(owner, drawScene, {}, shared = this)
+        XhsGlasmio(owner, drawScene, {}, shared = this, channel = channel)
     }
     private val layer by renderer
 
+    // Only the host submits models here. Standalone controls supply their own
+    // content and can initialize the same renderer independently.
+    var hostModelReady = false
+        private set
+
     fun prepareMaterial() {
-        if (!renderer.isInitialized() && owner.isShown && owner.width > 0 && owner.height > 0)
-            renderer.value
+        if (hostModelReady || !owner.isShown || owner.width <= 0 || owner.height <= 0) return
+        hostModelReady = true
+        if (!renderer.isInitialized()) renderer.value
     }
 
     fun dispose() {
         if (renderer.isInitialized()) layer.dispose()
-        base.discardDisplayList()
-        accent.discardDisplayList()
+        artwork?.base?.discardDisplayList()
+        artwork?.accent?.discardDisplayList()
     }
 }

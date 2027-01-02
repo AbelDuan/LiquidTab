@@ -64,6 +64,9 @@ internal object BilibiliPlaylistGlassHooks {
         private var navigationBackgroundAlpha = 1f
         private var navigationBackgroundDirty = true
         private var statusTop = -1
+        private val location = IntArray(2)
+        private val hasImmersionStub = activity.packageName == "tv.danmaku.bili" &&
+            runCatching { XposedHelpers.hasMethod(root, "getDecorViewImmersiveStub") }.getOrDefault(false)
         private val backgrounds = WeakHashMap<View, Drawable?>()
         private val textColors = WeakHashMap<android.widget.TextView, android.content.res.ColorStateList>()
         private val iconFilters = WeakHashMap<android.widget.ImageView, ColorFilter?>()
@@ -146,7 +149,7 @@ internal object BilibiliPlaylistGlassHooks {
                 skin = Skin(host, source, activity.packageName) { overlay.invalidateSelf() }
             }
             val content = activity.findViewById<View>(android.R.id.content) ?: return true
-            val location = IntArray(2); content.getLocationInWindow(location)
+            content.getLocationInWindow(location)
             val topInset = root.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())?.top ?: 0
             if (statusTop < 0) statusTop = maxOf(location[1] + content.paddingTop, topInset)
             else statusTop = maxOf(statusTop, topInset)
@@ -157,7 +160,7 @@ internal object BilibiliPlaylistGlassHooks {
             if (activity.window.navigationBarColor != Color.TRANSPARENT) activity.window.navigationBarColor = Color.TRANSPARENT
             if (activity.window.navigationBarDividerColor != Color.TRANSPARENT) activity.window.navigationBarDividerColor = Color.TRANSPARENT
             if (activity.window.isNavigationBarContrastEnforced) activity.window.isNavigationBarContrastEnforced = false
-            if (activity.packageName == "tv.danmaku.bili") runCatching {
+            if (hasImmersionStub) runCatching {
                 val stub = XposedHelpers.callMethod(root, "getDecorViewImmersiveStub")
                 if (stub != null && XposedHelpers.callMethod(stub, "isForceImmersive") != true) {
                     XposedHelpers.callMethod(stub, "setForceImmersiveNavBar", true)
@@ -208,11 +211,10 @@ internal object BilibiliPlaylistGlassHooks {
             if (lp != null && lp.bottomMargin != bottomMargin) { lp.bottomMargin = bottomMargin; host.layoutParams = lp }
             if (backing == null) { backing = bound.backing; backingAlpha = bound.backing.alpha }
             backing?.let { if (it.alpha != 0f) it.alpha = 0f }
-            for (view in listOf(host, bound.title)) {
-                if (!backgrounds.containsKey(view)) backgrounds[view] = view.background
-                val target = if (view === host) skin else null
-                if (view.background !== target) view.background = target
-            }
+            if (!backgrounds.containsKey(host)) backgrounds[host] = host.background
+            if (host.background !== skin) host.background = skin
+            if (!backgrounds.containsKey(bound.title)) backgrounds[bound.title] = bound.title.background
+            if (bound.title.background != null) bound.title.background = null
             bound.total.let {
                 textColors.getOrPut(it) { it.textColors }
                 if (it.currentTextColor != Color.WHITE) it.setTextColor(Color.WHITE)
@@ -264,7 +266,7 @@ internal object BilibiliPlaylistGlassHooks {
         private val node = RenderNode("Bili-playlist-glass")
         private val ambient = RenderNode("Bili-playlist-shadow")
         private val glasmio = io.github.offlineglass.hook.glasmio.GlasmioControls()
-        private val lens = PostureGlass.shader(GlassHostLayout.ROUNDED_RECT_REFRACTION_SHADER)
+        private val lens by lazy(LazyThreadSafetyMode.NONE) { PostureGlass.shader(GlassHostLayout.ROUNDED_RECT_REFRACTION_SHADER) }
         private val path = Path(); private val rect = RectF(); private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val glassEdge = io.github.offlineglass.rendering.NativeGlassEdge()
         private val matrix = Matrix(); private val inverse = Matrix()
@@ -273,6 +275,7 @@ internal object BilibiliPlaylistGlassHooks {
         private var readAt = 0L
         private var animation: ValueAnimator? = null
         private var pressed = false
+        private val touchPosition = IntArray(2)
         private var flash = 0f
         fun update() {
             val now = android.os.SystemClock.uptimeMillis()
@@ -310,7 +313,8 @@ internal object BilibiliPlaylistGlassHooks {
                         source.draw(frame)
                     }
                 } finally { node.endRecording() }
-                if (glasmio.draw(host, canvas, config, dark, node, 0f, 0f, w, h)) return
+                glasmio.draw(host, canvas, config, dark, node, 0f, 0f, w, h)
+                return
             } else glasmio.release()
             val radius = h / 2f; val pad = NativeBackdropBlur.padding(minOf(config.blurRadius, 8f) * dp, 28f * dp * config.refractionPaddingScale).toInt()
             val width = w + 2 * pad; val height = h + 2 * pad
@@ -327,18 +331,20 @@ internal object BilibiliPlaylistGlassHooks {
                     if (dark) Color.rgb(32, 32, 35) else Color.WHITE, dark, dp, config.outlineEnabled)
                 return
             }
-            PostureGlass.sync(lens, host, config.postureEffectsEnabled && config.liquidGlassEnabled && !config.solidBarEnabled,
+            if (config.liquidGlassEnabled) PostureGlass.sync(lens, host, config.postureEffectsEnabled,
                 config.liquidViscosity, config.flowHorizontalStrength, config.flowVerticalStrength)
             val geometry = "$width:$height:$dark:${config.hashCode()}"
-            if (key != geometry || PostureGlass.effectChanged(lens)) {
+            if (key != geometry || (config.liquidGlassEnabled && PostureGlass.effectChanged(lens))) {
                 key = geometry
-                lens.setFloatUniform("size", w.toFloat(), h.toFloat()); lens.setFloatUniform("offset", -pad.toFloat(), -pad.toFloat())
-                lens.setFloatUniform("cornerRadii", radius, radius, radius, radius)
-                lens.setFloatUniform("safeSampleBounds", .5f, .5f, width - .5f, height - .5f)
-                lens.setFloatUniform("refractionHeight", 12f * dp); lens.setFloatUniform("refractionAmount", -24f * dp * config.refractionScale)
-                lens.setFloatUniform("depthEffect", 0f); lens.setFloatUniform("detachedGeometry", 0f, 0f, 0f)
-                for (name in listOf("unifiedDropletPilot", "directionalRimPilot", "monotoneFlowPilot", "continuousShape")) lens.setFloatUniform(name, 0f)
-                lens.setFloatUniformExact("flowingLiquidEnabled", 1f); lens.setFloatUniformExact("flowMotionEnabled", 1f)
+                if (config.liquidGlassEnabled) {
+                    lens.setFloatUniform("size", w.toFloat(), h.toFloat()); lens.setFloatUniform("offset", -pad.toFloat(), -pad.toFloat())
+                    lens.setFloatUniform("cornerRadii", radius, radius, radius, radius)
+                    lens.setFloatUniform("safeSampleBounds", .5f, .5f, width - .5f, height - .5f)
+                    lens.setFloatUniform("refractionHeight", 12f * dp); lens.setFloatUniform("refractionAmount", -24f * dp * config.refractionScale)
+                    lens.setFloatUniform("depthEffect", 0f); lens.setFloatUniform("detachedGeometry", 0f, 0f, 0f)
+                    for (name in listOf("unifiedDropletPilot", "directionalRimPilot", "monotoneFlowPilot", "continuousShape")) lens.setFloatUniform(name, 0f)
+                    lens.setFloatUniformExact("flowingLiquidEnabled", 1f); lens.setFloatUniformExact("flowMotionEnabled", 1f)
+                }
                 val blur = NativeBackdropBlur.effect(minOf(config.blurRadius, 8f) * dp)
                 node.setRenderEffect(if (config.liquidGlassEnabled && !config.solidBarEnabled)
                     RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "content"), blur) else blur)
@@ -375,7 +381,7 @@ internal object BilibiliPlaylistGlassHooks {
             val saved = canvas.save(); canvas.concat(matrix); canvas.clipOutPath(path); canvas.drawRenderNode(ambient); canvas.restoreToCount(saved)
         }
         fun touch(event: MotionEvent) {
-            val pos = IntArray(2); host.getLocationOnScreen(pos)
+            val pos = touchPosition.also(host::getLocationOnScreen)
             val inside = host.isShown && event.rawX >= pos[0] && event.rawX < pos[0] + host.width && event.rawY >= pos[1] && event.rawY < pos[1] + host.height
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> if (inside) { pressed = true; animate(true) }

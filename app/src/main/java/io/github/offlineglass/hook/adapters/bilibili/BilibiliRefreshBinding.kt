@@ -13,6 +13,10 @@ internal object BilibiliRefreshBinding {
             runCatching {
                 val found = BilibiliRefreshContract.resolve(context.applicationInfo.sourceDir,
                     java.io.File(context.codeCacheDir, "liquidtab-bilibili-refresh-v1.properties").path)
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    runCatching { BilibiliHomeComposeInsets.install(loader, found.getProperty("homeVerticalGrid")) }
+                        .onFailure { XposedBridge.log("LiquidTab home Compose binding unavailable: $it") }
+                }
                 fun field(role: String, valueType: Class<*>, static: Boolean = false): Field {
                     val ref = found.getProperty(role).split('|')
                     return loader.loadClass(ref[0].removePrefix("L").removeSuffix(";").replace('/', '.'))

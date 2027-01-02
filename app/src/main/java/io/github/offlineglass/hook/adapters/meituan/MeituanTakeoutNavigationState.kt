@@ -16,6 +16,16 @@ import io.github.offlineglass.hook.adapters.meituan.MeituanTakeoutContract.Role
 internal class MeituanTakeoutNavigationState(
     private val pageHost: GlassHostLayout? = null,
 ) : AppNavigationState {
+    // Capture callbacks run serially on the owning host. Keep one bounded
+    // readback buffer for the icon and slot passes, never any Bitmap/View.
+    private var readback = IntArray(0)
+    private fun pixelsFor(size: Int): IntArray {
+        if (size <= readback.size) return readback
+        val pixels = IntArray(size)
+        if (size <= 128 * 1024) readback = pixels
+        return pixels
+    }
+
     private val orderViewport = MeituanTakeoutOrderViewport()
     private val profileSafety = MeituanTakeoutProfileSafety()
     private var wasOnProfile = false
@@ -56,7 +66,7 @@ internal class MeituanTakeoutNavigationState(
         }
         val button = cell.button()?.takeIf { it.isAttachedToWindow && it.isEnabled } ?: return false
         val dispatched = button.performClick()
-        if (cell.role == Role.PROMOTION) runCatching {
+        if (cell.role == Role.PROMOTION && android.util.Log.isLoggable("TakeoutBinding", android.util.Log.DEBUG)) runCatching {
             java.io.File(host.context.getExternalFilesDir(null), "liquidtab-takeout-promotion-tap.txt")
                 .writeText("pid=${android.os.Process.myPid()} dispatched=$dispatched nativeSelected=${graph.selected()}\n")
         }
@@ -109,7 +119,8 @@ internal class MeituanTakeoutNavigationState(
         val clipping = linkedMapOf<ViewGroup, Pair<Boolean, Boolean>>()
         val sourceAlpha = source.alpha
         try {
-            for (cell in graph.slots.filter { it.role != Role.PROMOTION }) {
+            for (cell in graph.slots) {
+                if (cell.role == Role.PROMOTION) continue
                 val icon = cell.icon ?: continue
                 if (icon.visibility != View.VISIBLE || icon.drawable == null ||
                     icon.width <= 0 || icon.height <= 0) continue
@@ -184,7 +195,7 @@ internal class MeituanTakeoutNavigationState(
             // Include the enlarged icon above ll_normal, but exclude the native
             // row's selection underline below the text group.
             val bottom = area.bottom.coerceIn(1, snapshot.height)
-            val pixels = IntArray((right - left) * bottom)
+            val pixels = pixelsFor((right - left) * bottom)
             snapshot.getPixels(pixels, 0, right - left, left, 0, right - left, bottom)
             var topInk = bottom
             var bottomInk = -1
@@ -198,7 +209,7 @@ internal class MeituanTakeoutNavigationState(
     }
 
     private fun visibleBounds(image: Bitmap): Rect? {
-        val pixels = IntArray(image.width * image.height)
+        val pixels = pixelsFor(image.width * image.height)
         image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
         var left = image.width
         var top = image.height
@@ -230,8 +241,9 @@ internal class MeituanTakeoutNavigationState(
         }
         if (graph == null) { chrome.maintain(); return }
         chrome.update(graph)
-        val page = if (graph.slots.getOrNull(index)?.role in setOf(Role.ORDERS, Role.PROFILE)) graph.page(index) else null
-        orderViewport.update(graph, page, graph.slots.getOrNull(index)?.role == Role.ORDERS)
+        val onOrders = graph.slots.getOrNull(index)?.role == Role.ORDERS
+        val page = if (onOrders || onProfile) graph.page(index) else null
+        orderViewport.update(graph, page, onOrders)
         profileSafety.update(host, page?.profileScroll, onProfile)
     }
 
@@ -244,6 +256,7 @@ internal class MeituanTakeoutNavigationState(
         if (!host.config.enabled) false else null
 
     override fun dispose() {
+        readback = IntArray(0)
         val disabled = pageHost?.config?.enabled == false
         if (disabled) MeituanTakeoutOwnership.restoreWhenDisabled()
         chrome.release(); nativeBinding?.release(); nativeBinding = null; snapshotBinding = null

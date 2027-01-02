@@ -7,8 +7,9 @@ public final class WeiboHomeTopPolicy {
     private WeiboHomeTopPolicy() {}
     public record Layout(float left, float tabs, float tabWidth, float reward, float publish, float size, float top) {}
     public static boolean channels(List<String> labels) {
-        return labels.size() == 2 && labels.stream().filter("推荐"::equals).count() == 1 &&
-            labels.stream().filter("关注"::equals).count() == 1;
+        return labels.size() == 2 &&
+            (("推荐".equals(labels.get(0)) && "关注".equals(labels.get(1))) ||
+             ("关注".equals(labels.get(0)) && "推荐".equals(labels.get(1))));
     }
     public static boolean ownsBelow(int anchor, int nativeHeader) {
         return anchor != 0 && anchor == nativeHeader;

@@ -14,15 +14,14 @@ import io.github.offlineglass.hook.adapters.TargetAdapter
 /** Domestic Bilibili's app-owned bottom navigation policy and artwork. */
 internal object BilibiliAdapter : TargetAdapter {
     override val key = "bilibili"
+    override val handlesNavigationBack = true
     override val glasmioTabLabels get() = targetSpec.entryLabels
     override val staticGlasmioArtwork = true
-    override val homeOnlyNavigation: Boolean get() = io.github.offlineglass.BuildConfig.BETA_BUILD
     override fun installHooks(
         lpparam: io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage.LoadPackageParam,
         spec: io.github.offlineglass.targets.TargetSpec,
     ) {
         // Optional comment/splash compatibility must never prevent home lifecycle hooks.
-        if (io.github.offlineglass.BuildConfig.BETA_BUILD) return
         if (lpparam.processName == "tv.danmaku.bili:web") {
             BilibiliWebInsetsHooks.install()
             return
@@ -45,7 +44,7 @@ internal object BilibiliAdapter : TargetAdapter {
             "story comments" to { BilibiliStoryCommentHooks.install(lpparam.classLoader) },
             "story video viewport" to { BilibiliStoryVideoViewport.install(lpparam.classLoader) },
             "playlist glass" to { BilibiliPlaylistGlassHooks.install() },
-            "search page" to { BilibiliSearchPage.install() },
+            "search page" to { BilibiliSearchPage.install(spec.packageName) },
             "home layout" to { BilibiliHomeLayoutHooks.install(lpparam.classLoader) },
             "home feed edges" to { BilibiliHomeFeedEdges.install(lpparam.classLoader, spec.packageName) },
         ).forEach { (name, install) ->
@@ -54,12 +53,12 @@ internal object BilibiliAdapter : TargetAdapter {
     }
     override fun acceptPushedConfig(config: GlassConfig): Boolean {
         BilibiliHomeFeedEdges.configChanged("tv.danmaku.bili", config)
-        BilibiliSearchPage.configChanged(config)
+        BilibiliSearchPage.configChanged(targetSpec.packageName, config)
         return false
     }
     override val ownsNavigationFinding = true
     override fun configureNavigationInsets(decor: View, enabled: Boolean) {
-        if (!io.github.offlineglass.BuildConfig.BETA_BUILD) BilibiliMainInsets.configure(decor, enabled)
+        BilibiliMainInsets.configure(decor, enabled)
     }
     override val recheckNavigationBindingOnLayout = true
     override val keepNavigationOverlayOnTop = true
@@ -100,19 +99,26 @@ internal object BilibiliAdapter : TargetAdapter {
     private fun navigationMask(config: GlassConfig, action: Int): Int =
         31 and config.hiddenMask.inv() and (1 shl action).inv()
 
+    private class Geometry(val mask: Int, val layout: AdapterBarLayout)
+    private var geometry: Geometry? = null
+
     override fun barLayout(config: GlassConfig, width: Int, height: Int, density: Float,
         slots: Int): AdapterBarLayout? {
         if (slots != 5 || height <= 0 || width <= height + 12f * density) return null
         val action = detachedActionIndex(config) ?: return null
         val mask = navigationMask(config, action)
-        val navigation = (0 until slots).filter { mask and (1 shl it) != 0 }
-        if (navigation.isEmpty()) return null
+        if (mask == 0) return null
         val actionLeft = width - height.toFloat()
+        val cached = geometry
+        if (cached != null && cached.mask == mask && cached.layout.actionIndex == action &&
+            cached.layout.actionLeft == actionLeft && cached.layout.actionSize == height.toFloat() &&
+            cached.layout.mainWidth == actionLeft - 12f * density) return cached.layout
+        val navigation = (0 until slots).filter { mask and (1 shl it) != 0 }
         return AdapterBarLayout(
             mainWidth = actionLeft - 12f * density, actionLeft = actionLeft,
             actionSize = height.toFloat(), actionIndex = action, navigationIndices = navigation,
             actionFillColor = if (action == PUBLISH_INDEX) accentColor else null,
-        )
+        ).also { geometry = Geometry(mask, it) }
     }
     override val ownsNavigationDrawing = true
     override val usesContentDarkMode = true

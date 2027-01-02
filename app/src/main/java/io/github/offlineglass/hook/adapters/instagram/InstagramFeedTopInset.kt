@@ -11,6 +11,7 @@ internal class InstagramFeedTopInset {
     private var source: ViewGroup? = null
     private var binding: Binding? = null
     private var nextDiscoveryAt = 0L
+    private var probeCount = -1
     private var lastFailure: String? = null
 
     fun prepare(navigation: ViewGroup?) {
@@ -32,7 +33,9 @@ internal class InstagramFeedTopInset {
             current = null
             nextDiscoveryAt = 0L
         }
-        if (current == null && SystemClock.uptimeMillis() >= nextDiscoveryAt) {
+        if (current == null && (navigation.width <= 0 || navigation.height <= 0 || navigation.childCount == 0)) return
+        if (current == null && (navigation.childCount != probeCount || SystemClock.uptimeMillis() >= nextDiscoveryAt)) {
+            probeCount = navigation.childCount
             nextDiscoveryAt = SystemClock.uptimeMillis() + 5_000L
             current = discover(navigation)
             binding = current

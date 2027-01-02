@@ -60,6 +60,7 @@ internal object AppleMusicAdapter : TargetAdapter {
 
     override fun installBootstrapHooks(param: XC_LoadPackage.LoadPackageParam) {
         if (param.processName != targetSpec.packageName) return
+        io.github.offlineglass.hook.glasmio.ExternalGlassScene.insetHairline = true
         XposedBridge.hookAllMethods(Application::class.java, "attach", object : XC_MethodHook() {
             override fun afterHookedMethod(hook: MethodHookParam) {
                 val application = hook.thisObject as? Application ?: return
@@ -109,7 +110,7 @@ internal object AppleMusicAdapter : TargetAdapter {
     }
 
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {
-        val ids = NavigationIds(root)
+        val ids = NavigationIds.forView(root)
         if (ids.navigation == 0 || ids.content == 0) return null
         val pending = ArrayDeque<Pair<View, Int>>()
         pending.add(root to 0)
@@ -156,6 +157,16 @@ private class NavigationIds(view: View) {
     val content = id(view, "content_container")
     val icon = id(view, "navigation_bar_item_icon_view")
     val smallLabel = id(view, "navigation_bar_item_small_label_view")
+
+    companion object {
+        // The first layout can ask for discovery, acceptance and a drawing
+        // binding in succession. Share only IDs, never a row or menu owner.
+        private val known = WeakHashMap<android.content.res.Resources, NavigationIds>()
+        fun forView(view: View): NavigationIds = known[view.resources] ?: NavigationIds(view).also {
+            if (it.navigation != 0 && it.blur != 0 && it.player != 0 && it.backdrop != 0 &&
+                it.content != 0 && it.icon != 0 && it.smallLabel != 0) known[view.resources] = it
+        }
+    }
 }
 
 internal fun ViewGroup.uniqueChild(id: Int): View? {
@@ -236,12 +247,13 @@ private class NavigationBinding(
         source.height > 0 && source.translationY < source.height / 2f
 
     companion object {
-        fun resolve(source: ViewGroup, ids: NavigationIds = NavigationIds(source)): NavigationBinding? {
+        fun resolve(source: ViewGroup, ids: NavigationIds = NavigationIds.forView(source)): NavigationBinding? {
             val content = source.parent as? ViewGroup ?: return null
             if (ids.navigation == 0 || source.id != ids.navigation || content.id != ids.content ||
-                content.uniqueChild(ids.player) !is ViewGroup || content.uniqueChild(ids.backdrop) !is ViewGroup ||
+                content.uniqueChild(ids.player) !is ViewGroup ||
                 content.uniqueChild(ids.navigation) !== source
             ) return null
+            val scene = content.uniqueChild(ids.backdrop) as? ViewGroup ?: return null
             val blur = content.uniqueChild(ids.blur) ?: return null
 
             // The Material widget's public Menu contract survives private class renames.
@@ -263,7 +275,6 @@ private class NavigationBinding(
                 Tab(cell, item, icon, smallLabel)
             }
             if (tabs.count { it.item.isChecked } != 1) return null
-            val scene = content.uniqueChild(ids.backdrop) as? ViewGroup ?: return null
             return NavigationBinding(source, blur, content, scene, row, menu, tabs)
         }
     }
@@ -278,6 +289,9 @@ private class AppleMusicNavigationState(
     private val overflow: AppleMusicOverflowGlass,
 ) : AppNavigationState {
     private val miniPlayer = AppleMusicMiniPlayerGlass(host) { artist.pageTintFraction }
+    private val libraryTabId = host.resources.getIdentifier("top_level_library_page", "id", targetSpec.packageName)
+    private val libraryScene = AppleMusicLibraryScene()
+    override val reserveContactHairline = true
     private val searchTabId = host.resources.getIdentifier("top_level_search_page", "id", targetSpec.packageName)
     private val compactBar = AppleMusicCompactBar(host, ::drawCompactIcon, ::clickCompact) { artist.pageTintFraction }
     private class IconOrigin(var x: Float, var y: Float, var size: Float, var color: Int)
@@ -298,6 +312,7 @@ private class AppleMusicNavigationState(
         val followsNativeColors: Boolean,
         val classicAccent: Boolean,
     )
+    private var lastArtwork: GlasmioArtworkKey? = null
     private val artist = AppleMusicArtistGlass(host)
     private val settings = AppleMusicSettingsGlass(host)
     private val labelPaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
@@ -354,6 +369,7 @@ private class AppleMusicNavigationState(
         overflow.attachHost(this.host)
         if (binding?.let { it.source === source && it.isCurrent() } != true) {
             restoreChrome()
+            lastArtwork = null
             binding = null
             if (source != null && source.isAttachedToWindow && enabled) {
                 val now = android.os.SystemClock.uptimeMillis()
@@ -389,6 +405,12 @@ private class AppleMusicNavigationState(
             compactHeight > 0 && this.host.width > compactHeight * 4 + compactBar.gap * 2)
         compactBar.layout(compactHeight, currentTab?.item?.title, searchTab?.item?.title)
         artist.update(current?.content, enabled)
+        // Only one raster. The inner BlurTarget, when present, is also replayed
+        // by the outer scene and by all three detail-toolbar panels.
+        val cfg = this.host.config
+        libraryScene.update(if (navigationPresented && libraryTabId != 0 && selectedId == libraryTabId &&
+            cfg.glassmioEnabled && cfg.liquidGlassEnabled && cfg.backdropCapture && !cfg.solidBarEnabled)
+            artist.playlistScene ?: overflow.libraryDetailsScene ?: current.scene else null)
         settings.update(host.rootView.takeIf { enabled })
         if (current == null || !enabled || !current.isPresented()) {
             restoreChrome()
@@ -551,7 +573,10 @@ private class AppleMusicNavigationState(
         if (compactBar.shapeTransitionActive) return
         val tab = binding?.tabs?.getOrNull(index) ?: return
         val size = host.height * (28f / 58f)
-        glasmioOrigins[tab.item.itemId] = IconOrigin(x, y, size, 0)
+        val origin = glasmioOrigins.getOrPut(tab.item.itemId) { IconOrigin(x, y, size, 0) }
+        origin.x = x
+        origin.y = y
+        origin.size = size
     }
 
     override fun glasmioArtworkKey(): Any? {
@@ -560,10 +585,23 @@ private class AppleMusicNavigationState(
         // Such a drawable can animate in place and must remain live.
         if (tabs.any { it.icon.drawable?.constantState == null ||
                 it.icon.drawable is android.graphics.drawable.Animatable }) return null
+        // The scene recorder can query the same key repeatedly in one frame.
+        // Never mutate an issued key or reuse one for an animating drawable.
+        val previous = lastArtwork
+        if (previous != null && previous.lifted == compactBar.ownsMovingIcons &&
+            previous.followsNativeColors == (artist.pageTintFraction < 1f) &&
+            previous.classicAccent == host.config.appleMusicClassicAccent &&
+            previous.glyphs.size == tabs.size && tabs.indices.all { i ->
+                val tab = tabs[i]
+                val key = previous.glyphs[i]
+                key.tab === tab && key.drawable === tab.icon.drawable &&
+                    key.tint == tab.icon.imageTintList && key.labels == tab.smallLabel.textColors &&
+                    key.width == tab.icon.width && key.height == tab.icon.height && key.checked == tab.item.isChecked
+            }) return previous
         return GlasmioArtworkKey(tabs.map { tab ->
             GlyphState(tab, tab.icon.drawable, tab.icon.imageTintList, tab.smallLabel.textColors,
                 tab.icon.width, tab.icon.height, tab.item.isChecked)
-        }, compactBar.ownsMovingIcons, artist.pageTintFraction < 1f, host.config.appleMusicClassicAccent)
+        }, compactBar.ownsMovingIcons, artist.pageTintFraction < 1f, host.config.appleMusicClassicAccent).also { lastArtwork = it }
     }
     override fun drawsPanelAmbientShadow() = !compactBar.ownsMovingIcons
 
@@ -637,9 +675,11 @@ private class AppleMusicNavigationState(
     }
 
     override fun onHostDetached() {
+        libraryScene.update(null)
         compactBar.clear()
         compactOrigins.clear()
         glasmioOrigins.clear()
+        lastArtwork = null
         restoreChrome()
         overflow.detachHost(host)
         miniPlayer.clear()

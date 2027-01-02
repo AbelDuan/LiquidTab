@@ -84,7 +84,7 @@ internal class SystemUiFusionDetailMaterial(loader: ClassLoader, private val miH
         private var contourRadius = 0f
 
         fun draw(view: View, canvas: Canvas): Boolean {
-            val settings = config?.takeIf { it.enabled && it.usesShadeLiquidGlass } ?: return false
+            val settings = config?.takeIf { it.rendersShadeGlass } ?: return false
             if (!adopted || renderFailed || !canvas.isHardwareAccelerated) return false
             val save = canvas.save()
             try {
@@ -134,7 +134,7 @@ internal class SystemUiFusionDetailMaterial(loader: ClassLoader, private val miH
             val settings = config
             val width = view.width
             val height = view.height
-            if (settings?.enabled != true || width <= 0 || height <= 0 || renderFailed) {
+            if (settings?.controlsShade != true || width <= 0 || height <= 0 || renderFailed) {
                 restore(view)
                 return
             }
@@ -173,7 +173,7 @@ internal class SystemUiFusionDetailMaterial(loader: ClassLoader, private val miH
                 if (settings.systemUiShadeContinuousCorners) {
                     SystemUiNativeCorners.update(view)
                     if (nativeContour == null || contourWidth != width || contourHeight != height || contourRadius != radius) {
-                        nativeContour = SystemUiGlassCurve.contour(width.toFloat(), height.toFloat(), radius, slider = true)
+                        nativeContour = SystemUiGlasmioCurve.contour(width.toFloat(), height.toFloat(), radius)
                         contourWidth = width; contourHeight = height; contourRadius = radius
                         view.invalidate()
                     }

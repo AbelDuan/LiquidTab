@@ -7,6 +7,21 @@ import java.util.function.Supplier;
 final class CommittedConfigStore<T> {
     private final ConcurrentHashMap<String, T> values = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> revisions = new ConcurrentHashMap<>();
+    private final java.util.HashMap<String, Long> applied = new java.util.HashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong sequence = new java.util.concurrent.atomic.AtomicLong();
+
+    long beginRead() { return sequence.incrementAndGet(); }
+
+    /** Order equal revisions by request time, not by completion of IPC.
+     * A short confirmation and a transient preview are also newer observations.
+     * Neither may change the persisted value on their own. */
+    synchronized boolean markRead(String key, long request, long revision, boolean preview) {
+        long previous = revisions.getOrDefault(key, -1L);
+        long last = applied.getOrDefault(key, 0L);
+        if (preview ? request < last : revision < previous || (revision == previous && request < last)) return false;
+        applied.put(key, Math.max(last, request));
+        return true;
+    }
 
     T get(String key) { return values.get(key); }
     boolean hasVerifiedRevision(String key) { return revisions.getOrDefault(key, -1L) >= 0L; }

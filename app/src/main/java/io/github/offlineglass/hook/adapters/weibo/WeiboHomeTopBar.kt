@@ -179,10 +179,10 @@ internal object WeiboHomeTopBar {
                     WeiboHomeTopProbe.record(activity, "pending: home header complete; native feed branch unavailable")
                     overlay.visibility = View.GONE; return
                 }
+            if (bound.tabs.size != lastLabels.size || bound.tabs.indices.any { !lastLabels[it].contentEquals(bound.tabs[it].text) })
                 lastLabels = bound.tabs.map { it.text.toString() }
+            if (bound.tabs.size != lastColors.size || bound.tabs.indices.any { lastColors[it] != bound.tabs[it].currentTextColor })
                 lastColors = bound.tabs.map { it.currentTextColor }
-                suppress(bound.row)
-                suppressDivider(bound.row)
                 owned = true
             }
             ensureHosts()
@@ -215,10 +215,11 @@ internal object WeiboHomeTopBar {
             hosts[1].updateAdapterSlotCount(2, selected)
             // Reserve the reconstructed row even while native channels are absent or rebinding.
             viewport.topReservation = top + size
-            updateChannels(top + size)
-            viewport.contentDark = dark()
-            viewport.update()
-            WeiboHomeTopProbe.record(activity, "ready: native channels=2 actions=3 selected=$selected feed=${feed != null} top=$top height=$size ${viewport.report()}")
+            val offset = viewport.scrollOffset(feed?.list)
+            updateChannels(top + size, offset)
+            viewport.contentDark = night
+            viewport.update(offset)
+            if (WeiboHomeTopProbe.due()) WeiboHomeTopProbe.record(activity, "ready: native channels=2 actions=3 selected=$selected feed=${feed != null} top=$top height=$size ${viewport.report()}")
             hosts.forEach { if (it.visibility != View.VISIBLE) it.visibility = View.VISIBLE }
         }
         private var channelRow: ViewGroup? = null
@@ -231,7 +232,7 @@ internal object WeiboHomeTopBar {
         private var channelProbeAt = 0L
         private var offsetSource: View? = null
         private var offsetReader: java.lang.reflect.Method? = null
-        private fun updateChannels(targetTop: Int) {
+        private fun updateChannels(targetTop: Int, sample: Int?) {
             val page = feed?.branch as? ViewGroup ?: return
             if (channelRow?.isAttachedToWindow != true && SystemClock.uptimeMillis() >= channelProbeAt) {
                 channelProbeAt = SystemClock.uptimeMillis() + 1000L
@@ -289,32 +290,19 @@ internal object WeiboHomeTopBar {
             }
             }
             channelContainers.forEach { view -> view.background?.let { channelBackgrounds[view] = it; view.background = null } }
-            // Follow the native channel branch's displacement, including its scrolling ancestors.
-            // The viewport owns the page translation, so stop before that coordinate root.
-            var displacement = 0f
-            var node: View? = row
-            repeat(24) {
-                val current = node
-                if (current != null && current !== page) {
-                    displacement += current.translationY
-                    val parent = current.parent as? View
-                    if (parent != null) displacement -= parent.scrollY
-                    node = parent
-                }
-            }
             row.getLocationInWindow(channelPosition)
             val nativeTop = channelPosition[1] - contentPosition[1] - row.translationY
             val desiredY = targetTop - nativeTop.toFloat()
             if (row.translationY != desiredY) row.translationY = desiredY
             viewport.topReservation = targetTop + row.height
             val nativeList = feed?.list
-            if (offsetSource !== nativeList) {
+            if (sample == null && offsetSource !== nativeList) {
                 offsetSource = nativeList
                 offsetReader = nativeList?.javaClass?.getMethod("computeVerticalScrollOffset")
                     ?.takeIf { it.returnType == Int::class.javaPrimitiveType && it.parameterCount == 0 }
             }
-            val scrollOffset = (offsetReader?.invoke(nativeList) as? Int)?.coerceAtLeast(0) ?: 0
-            val distance = if (nativeList?.canScrollVertically(-1) != true) 0f else scrollOffset.toFloat()
+            val scrollOffset = sample ?: (offsetReader?.invoke(nativeList) as? Int)?.coerceAtLeast(0) ?: 0
+            val distance = if (scrollOffset == 0 || nativeList?.canScrollVertically(-1) != true) 0f else scrollOffset.toFloat()
             val progress = (distance / row.height.coerceAtLeast(1)).coerceIn(0f, 1f)
             val alpha = channelAlpha * (1f - progress)
             row.animate().cancel()
@@ -460,9 +448,17 @@ internal object WeiboHomeTopBar {
             override val allowsSoftwareBackdropCapture = false
             override val backdropSceneViewsAreDescendants = true
             override fun resolveBackdropScene(host: View): View = session.content
-            override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> =
-                (0 until session.content.childCount).map { session.content.getChildAt(it) }
-                    .filter { it !is GlassHostLayout && it !is AdapterOwnedOverlay && it.visibility == View.VISIBLE && it.alpha > .001f }
+            private val sceneChildren = ArrayList<View>()
+            override fun onHostDetached() = sceneChildren.clear()
+            override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> {
+                sceneChildren.clear()
+                for (i in 0 until session.content.childCount) {
+                    val child = session.content.getChildAt(i)
+                    if (child !is GlassHostLayout && child !is AdapterOwnedOverlay &&
+                        child.visibility == View.VISIBLE && child.alpha > .001f) sceneChildren += child
+                }
+                return sceneChildren
+            }
             override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?) =
                 session.overlay.visibility == View.VISIBLE && session.config.enabled && session.config.weiboHomeTopBar
             override fun pauseBackdropWork(host: View) = !session.active || !session.activity.hasWindowFocus() || !host.isShown

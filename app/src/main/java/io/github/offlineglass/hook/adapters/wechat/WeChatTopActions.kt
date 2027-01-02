@@ -161,6 +161,16 @@ internal class WeChatTopActions(container: FrameLayout, toolbar: ViewGroup, page
         lines.forEach { android.util.Log.i(TAG, "$label $it") }
     }
 
+    // Resolve at tap time: page switches can replace the native listener or the whole action row.
+    fun currentButton(shortcut: Int): View? {
+        val owner = toolbar.get()?.takeIf { it.isAttachedToWindow && it.isShown } ?: return null
+        val row = binding?.takeIf { it.valid(owner) } ?: findActions(owner)?.also { binding = it } ?: return null
+        return row.items.mapNotNull { it.target.get() }.singleOrNull {
+            it.isShown && it.alpha > 0f && it.isEnabled && it.hasOnClickListeners() &&
+                WeChatLauncherActions.kind(it.contentDescription) == shortcut
+        }
+    }
+
     private fun actionOpacity(icon: View, header: View): Float {
         var node: View? = icon
         var alpha = 1f

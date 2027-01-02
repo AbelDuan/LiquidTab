@@ -13,6 +13,7 @@ internal class FanqieBinding private constructor(
         private val count = owner.childCount
         private val wrapperCount = cell.childCount
         fun valid() = title.parent === owner && (owner === cell || owner.parent === cell) &&
+            (badge == null || badge.parent === owner) && (dot == null || dot.parent === owner) &&
             count == owner.childCount && wrapperCount == cell.childCount &&
             title.visibility == View.VISIBLE && cell.visibility == View.VISIBLE &&
             cell.isClickable && cell.hasOnClickListeners() && title.text.isNotBlank()
@@ -28,7 +29,8 @@ internal class FanqieBinding private constructor(
         }
 
     fun selected() = tabs.indices.singleOrNull { tabs[it].title.isSelected }
-    fun active() = valid() && frame.isShown && pages.isShown && row.visibility == View.VISIBLE &&
+    fun active() = valid() && visible()
+    fun visible() = frame.isShown && pages.isShown && row.visibility == View.VISIBLE &&
         holder.visibility == View.VISIBLE && shell.translationY < frame.height && shell.alpha > 0f
 
     companion object {

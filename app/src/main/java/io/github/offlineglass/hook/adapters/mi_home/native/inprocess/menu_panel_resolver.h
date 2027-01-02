@@ -10,15 +10,17 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
  using home_dock_app::word;
  out={};HomeMenuPanelSites next{};
  enum Role {ClassicEq,Classic,ComposeEq,Compose,Gaussian,ColorEq,UiColor,Radius,Build,End,Start,Blur,
-   Scope,Create,Update,Enabled,RenderPaint,CreateElement,ReadRender,Filter,Foreground,Rect,ClassicCtor,ClassicFfi,Count};
+   Scope,Create,Update,Enabled,RenderPaint,CreateElement,ReadRender,BackdropPaint,Foreground,Rect,ClassicCtor,ClassicFfi,
+   ImageUpdate,ImageSetEnabled,ImageSetFilter,Count};
  const char* names[Count]={"_ClassicBlurRectImageFilter.==","_ClassicBlurRectImageFilter.nativeFilter",
   "_ComposeImageFilter.==","_ComposeImageFilter.nativeFilter","_GaussianBlurImageFilter.==","ColorFilter.==",
   "Color.withValues","BlurUtilities.getShortcutMenuBlurRadiusPx","ShortcutMenuAnimationFolmeState.build",
   "HyperDispersionShadow.Shadow_Regular","ShortcutMenuAnimationFolmeState.startAnim","_ShortCutBlurChild.createState",
   "ShortcutMenuAnimationFolme.createState","BackdropFilter.createRenderObject","BackdropFilter.updateRenderObject",
   "RenderBackdropFilter.enabled=","RenderObject.markNeedsPaint","SingleChildRenderObjectWidget.createElement",
-  "RenderObjectElement.renderObject","RenderBackdropFilter.filter=","ImageFiltered.createRenderObject","Rect.==",
-  "_ImageFilter._initClassicBlurRect","_ImageFilter.__initClassicBlurRectV2$Method$FfiNative"};
+  "RenderObjectElement.renderObject","RenderBackdropFilter.paint","ImageFiltered.createRenderObject","Rect.==",
+  "_ImageFilter._initClassicBlurRect","_ImageFilter.__initClassicBlurRectV2$Method$FfiNative",
+  "ImageFiltered.updateRenderObject","_ImageFilterRenderObject.enabled=","_ImageFilterRenderObject.imageFilter="};
  std::vector<Definition> defs[Count];
  std::unordered_map<std::string_view,unsigned> index;
  for(unsigned i=0;i<Count;i++)index.emplace(names[i],i);
@@ -27,6 +29,12 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
   if(found!=index.end()&&def.kind==2&&defs[found->second].size()<16)defs[found->second].push_back(def);
  });
  for(unsigned i=0;i<Count;i++){
+  // Optional consumers validate only the independently animated foreground.
+  if(i>=ImageUpdate){
+   if(defs[i].size()!=1||!defs[i][0].size||defs[i][0].size>16384||defs[i][0].size%4||
+      !elf.code(defs[i][0].address,defs[i][0].size))defs[i].clear();
+   continue;
+  }
   if(i==Rect||i==RenderPaint){if(defs[i].empty()||defs[i].size()==16)return false;}
   else if(i==ClassicCtor||i==ClassicFfi){if(defs[i].size()>1)return false;}
   else if(defs[i].size()!=1)return false;
@@ -128,16 +136,42 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
  }
  if(classic_fields!=15||!checked(classic_ctor,classic_size))return false;
  const auto render=read(address(ReadRender));
- const auto filter=find(address(Filter),end(Filter)-16,[&](auto pc){
+ // Dart can fold identical setters and retain only an unrelated name. Trace
+ // the filter from creation through the update call to the field used in paint.
+ const auto updates=flow(Update),creates=flow(Create);
+ const auto source=find(address(Create),end(Create)-8,[&](auto pc){
+  return (read(pc)&0xffe00fff)==0xb8400025&&off(read(pc))>0&&
+         read(pc+4)==0x8b1c80a5&&read(pc+8)==0xf81f03a5;
+ });
+ if(!checked(source,12))return false;
+ uintptr_t setter=0;
+ for(const auto& call:updates){
+  const auto pc=call.pc;
+  if(pc<address(Update)+16||read(pc-16)!=0xf85f83a0||(read(pc-12)&0xffe00fff)!=0xb8400002||
+     off(read(pc-12))!=off(read(source))||read(pc-8)!=0x8b1c8042||read(pc-4)!=0xf85e83a1)continue;
+  if(setter||!checked(pc-16,20))return false;
+  setter=call.target;
+ }
+ if(!setter||!elf.code(setter,160))return false;
+ const auto filter=find(setter,setter+128,[&](auto pc){
   return read(pc)==0xf85f83a1&&read(pc+4)==0xf85f03a0&&
    (read(pc+8)&0xffe00fff)==0xb8000020&&read(pc+12)==0x385ff030&&read(pc+16)==0x385ff011;
  });
- if((render&0xffe00fff)!=0xb8400020||!checked(address(ReadRender),4)||!checked(filter,20))return false;
+ if((render&0xffe00fff)!=0xb8400020||!checked(address(ReadRender),4)||!filter||!checked(setter,filter-setter+40))return false;
  next.render_field=off(render);next.filter_field=off(read(filter+8));
+ bool repaints=false;
+ for(const auto& item:defs[RenderPaint])repaints|=home_dock_app::call_to(read(filter+36),filter+36,item.address);
+ if(!repaints||next.filter_field<=0||!find(setter,filter,[&](auto pc){
+   return (read(pc)&0xffe00fff)==0xb8400040&&off(read(pc))==next.filter_field&&read(pc+4)==0x8b1c8000;
+ }))return false;
+ const auto consume=find(address(BackdropPaint),end(BackdropPaint)-8,[&](auto pc){
+  return (read(pc)&0xffe00fff)==0xb8400002&&off(read(pc))==next.filter_field&&
+         read(pc+4)==0x8b1c8042&&read(pc+8)>>26==0x25;
+ });
+ if(!checked(consume,12))return false;
  next.create=address(Create);next.update=address(Update);
  const uint32_t update_end[]={0xaa1603e0,0xaa1d03ef,0xa8c179fd,0xd65f03c0};
  next.updated=home_launcher_sites::unique_window(elf,get(Update),update_end,compare);
- const auto updates=flow(Update),creates=flow(Create);
  if(updates.empty()||creates.empty()||updates.back().pc+4!=next.updated||
     read(updates.back().pc-8)!=0xf85e83a1||!checked(updates.back().pc-8,12))return false;
  int spills[4]{};
@@ -273,9 +307,18 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
   const char* scene="OpacityLayer.addToScene";
   const char* push="_NativeSceneBuilder.pushOpacity";
   const char* ffi="_NativeSceneBuilder.__pushOpacity$Method$FfiNative";
+  const char* transform_update="HyperTransform.updateRenderObject";
+  const char* transform_create="HyperTransform.createRenderObject";
+  const char* transform_force="RenderHyperTransform.forceDistributeFromLayer=";
+  const char* transform_opacity="RenderHyperTransform.opacity=";
+  const char* transform_scale="RenderHyperTransform.scale=";
+  const char* paint="RenderHyperTransform.paint";
+  const char* alpha="OpacityLayer.alpha=";
+  const char* push_layer="PaintingContext.pushLayer";
   std::unordered_map<std::string,Definition> opacity;
-  metadata.definitions({render_set,layer_set,update,create,compose,scene,push,ffi},opacity);
-  if(opacity.size()!=8)return uintptr_t(0);
+  metadata.definitions({render_set,layer_set,update,create,compose,scene,push,ffi,transform_update,
+    transform_create,transform_force,transform_opacity,transform_scale,paint,alpha,push_layer},opacity);
+  for(const auto name:{layer_set,scene,push,ffi})if(!opacity.count(name))return uintptr_t(0);
   for(const auto& item:opacity){
    const auto& def=item.second;
    if(def.kind!=2||def.size>16384||def.size%4||!elf.code(def.address,def.size))return uintptr_t(0);
@@ -294,57 +337,201 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
    }
    return pc;
   };
-  const int render_field=setter(render_set),layer_field=setter(layer_set);
-  const auto update_site=edge(update,render_set),compose_site=edge(compose,layer_set);
-  if(!render_field||!layer_field||!update_site||!compose_site||!checked(update_site-12,16)||
-     !checked(compose_site-12,16)||(read(update_site-12)&0xffe00fff)!=0xb8400002||
-     (read(compose_site-12)&0xffe00fff)!=0xb8400002||off(read(compose_site-12))!=render_field)return uintptr_t(0);
-  const int widget_field=off(read(update_site-12));const auto creator=opacity.at(create);
-  const auto create_site=find(creator.address,creator.address+creator.size,[&](auto pc){
-   return (read(pc)&0xffe00fff)==0xb8400022&&off(read(pc))==widget_field;
-  });
+  const int layer_field=setter(layer_set);
+  const auto first=end(Radius),last=address(End);
+  if(!layer_field||last<=first+80||last-first>=0x2000)return uintptr_t(0);
   const auto push_site=edge(scene,push);
-  if(!checked(create_site,4)||!push_site||!edge(push,ffi))return uintptr_t(0);
+  if(!push_site||!edge(push,ffi))return uintptr_t(0);
   const auto flag=find(push_site-32,push_site,[&](auto pc){
    return (read(pc)&0xffe00fff)==0xb8400003&&off(read(pc))==layer_field;
   });
   const auto limit=find(opacity.at(scene).address,push_site,[&](auto pc){return (read(pc)&0xffc003ff)==0xf100009f&&(read(pc)>>10&4095)==255;});
   if(!checked(flag,4)||!checked(limit,4))return uintptr_t(0);
-  // The menu's Opacity widget is initialized after the boxed alpha is read.
-  // Validate its allocator, double field, and consecutive native bool stores.
-  // The unrelated transition geometry can change without invalidating this route.
-  const auto first=end(Radius),last=address(End);
-  if(last<=first||last-first>=0x2000)return uintptr_t(0);
-  const auto target=find(first+32,last-12,[&](auto pc){
-   if((read(pc)&0xffe00fff)!=0xb8000001||off(read(pc))!=widget_field||
-      read(pc-8)!=0x9100c2c1||(read(pc-4)&0xffe00fff)!=0xb8000001||
-      off(read(pc-4))==widget_field||(read(pc-12)&0xffe00fff)!=0xfc000000||
-      (read(pc-16)&0xffe00fff)!=0xf80003a0||(read(pc-20)&0xffe00fff)!=0xfc4003a0||
-      (read(pc-24)>>26)!=0x25||!checked(pc-24,28))return false;
-   const auto allocator=uintptr_t(home_engine::destination(read(pc-24),pc-24));
-   return tag(allocator)&&checked(allocator,12);
-  });
-  return target;
- }();
- // The animated panel wraps its child in ImageFiltered, then puts that
- // exact widget under the verified Opacity allocation. Identify its bool
- // store from these two consumers, independently of the spring geometry.
- if(out.opacity_force&&image_filter>0&&image_enabled>0){
-  const auto opacity=out.opacity_force;
-  const auto child=read(opacity+8),reload=read(opacity+4);
-  if((child&0xffe00fff)==0xb8000001&&(reload&0xffe00fff)==0xf84003a1&&checked(opacity+4,8)){
-   const auto first=std::max(end(Radius),opacity-0x100);
-   out.foreground_enabled_store=find(first+24,opacity-8,[&](auto pc){
-    const auto save=read(pc-12);
-    if((read(pc)&0xffe00fff)!=0xb8000020||off(read(pc))!=image_enabled||
-       (read(pc-8)&0xffe00fff)!=0xb8000020||off(read(pc-8))!=image_filter||
-       (read(pc-4)&0xffe00fff)!=0xf84003a0||(read(pc+4)&0xffe00fff)!=0xf84003a0||
-       read(pc+8)!=((child&~31u)|0x20)||
-       (save&0xffe00fff)!=0xf80003a1||off(save)!=off(reload)||
-       (read(pc-16)&0xffe00fff)!=0xf84003a0||read(pc-20)!=0xaa0003e1||
-       read(pc-24)>>26!=0x25||!checked(pc-24,36))return false;
-    return tag(home_engine::destination(read(pc-24),pc-24))!=0;
+  // HyperTransform inlines the opacity layer assignment during paint.
+  // Find its variable-alpha, unit-scale menu body. The shadow already
+  // distributes opacity and the nested scale transform has fixed alpha.
+  const auto transform=[&]() -> uintptr_t {
+   for(const auto name:{transform_update,transform_create,transform_force,transform_opacity,
+                        transform_scale,paint,alpha,push_layer})if(!opacity.count(name))return 0;
+   const auto field=[&](const char* consumer,bool scalar){
+    const auto site=edge(transform_update,consumer);
+    if(!site)return 0;
+    const auto load=site-(scalar?8:12);
+    if(!checked(load,site-load+4)||(read(load)&0xffe00fff)!=(scalar?0xfc400000u:0xb8400002u))return 0;
+    const int offset=off(read(load));
+    const auto creator=opacity.at(transform_create);
+    const auto match=find(creator.address,creator.address+creator.size,[&](auto pc){
+     return (read(pc)&0xffe00fe0)==(scalar?0xfc400020u:0xb8400020u)&&off(read(pc))==offset;
+    });
+    return checked(match,4)?offset:0;
+   };
+   const int force=field(transform_force,false),opacity_field=field(transform_opacity,true);
+   const int scale=field(transform_scale,true),render=setter(transform_force);
+   if(force<=0||opacity_field<=0||scale<=0||!render||opacity_field==scale)return 0;
+   const auto set_alpha=edge(paint,alpha),submit=edge(paint,push_layer);
+   if(!set_alpha||submit<=set_alpha+28)return 0;
+   const auto assign=find(set_alpha,submit-28,[&](auto pc){
+    return (read(pc)&0xffe00fff)==0xb8400001&&off(read(pc))==render&&
+     (read(pc+12)&0xffe00fff)==0xb8400043&&off(read(pc+12))==layer_field&&
+     read(pc+20)==0x6b03003f&&(read(pc+28)&0xffe00fff)==0xb8000041&&off(read(pc+28))==layer_field;
    });
+   if(!checked(assign,32))return 0;
+   return find(first+60,last-8,[&](auto pc){
+    if((read(pc)&0xffe00fff)!=0xb8000001||off(read(pc))!=force||read(pc-4)!=0x9100c2c1||
+       (read(pc+4)&0xffe00fff)!=0xf84003a1||(read(pc+8)&0xffe00fff)!=0xb8000001||
+       off(read(pc+8))<=0||off(read(pc+8))>=opacity_field)return false;
+    const auto alloc=find(pc-60,pc-16,[&](auto at){
+     return read(at)>>26==0x25&&(read(at+4)&0xffe00fff)==0xfc4003a0&&
+      (read(at-4)&0xffe00fff)==0xfc0003a0&&off(read(at-4))==off(read(at+4))&&
+      (read(at+8)&0xffe00fff)==0xf80003a0&&(read(at+12)&0xffe00fff)==0xfc000000&&
+      off(read(at+12))==opacity_field;
+    });
+    if(!alloc||!checked(alloc-4,pc-alloc+16)||!tag(home_engine::destination(read(alloc),alloc)))return false;
+    return find(alloc+16,pc-4,[&](auto at){
+     return read(at)==0x1e6e1000&&(read(at+4)&0xffe00fff)==0xfc000000&&off(read(at+4))==scale;
+    })!=0;
+   });
+  }();
+  for(const auto name:{render_set,update,create,compose})if(!opacity.count(name))return transform;
+  const auto plain=[&](){
+   const int render_field=setter(render_set);
+   const auto update_site=edge(update,render_set),compose_site=edge(compose,layer_set);
+   if(!render_field||!layer_field||!update_site||!compose_site||!checked(update_site-12,16)||
+      !checked(compose_site-12,16)||(read(update_site-12)&0xffe00fff)!=0xb8400002||
+      (read(compose_site-12)&0xffe00fff)!=0xb8400002||off(read(compose_site-12))!=render_field)return uintptr_t(0);
+   const int widget_field=off(read(update_site-12));const auto creator=opacity.at(create);
+   const auto create_site=find(creator.address,creator.address+creator.size,[&](auto pc){
+    return (read(pc)&0xffe00fff)==0xb8400022&&off(read(pc))==widget_field;
+   });
+   if(!checked(create_site,4))return uintptr_t(0);
+   // The menu's Opacity widget is initialized after the boxed alpha is read.
+   // Validate its allocator, double field, and consecutive native bool stores.
+   // The unrelated transition geometry can change without invalidating this route.
+   const auto target=find(first+32,last-12,[&](auto pc){
+    if((read(pc)&0xffe00fff)!=0xb8000001||off(read(pc))!=widget_field||
+       read(pc-8)!=0x9100c2c1||(read(pc-4)&0xffe00fff)!=0xb8000001||
+       off(read(pc-4))==widget_field||(read(pc-12)&0xffe00fff)!=0xfc000000||
+       (read(pc-16)&0xffe00fff)!=0xf80003a0||(read(pc-20)&0xffe00fff)!=0xfc4003a0||
+       (read(pc-24)>>26)!=0x25||!checked(pc-24,28))return false;
+    const auto allocator=uintptr_t(home_engine::destination(read(pc-24),pc-24));
+    return tag(allocator)&&checked(allocator,12);
+   });
+   return target;
+  }();
+  return plain&&transform?uintptr_t(0):plain?plain:transform;
+ }();
+ // The menu may return an animated wrapper instead of an Opacity widget.
+ // Only change the outer ImageFiltered.enabled. Its child owns the real
+ // backdrop and must sample the desktop throughout opening and closing.
+ const auto first=end(Radius),last=address(End);
+ if(image_filter>0&&image_enabled>0&&image_filter!=image_enabled&&last>first+64&&last-first<0x2000){
+  const auto consumes=[&](Role setter,int field){
+   if(defs[ImageUpdate].empty()||defs[setter].empty())return false;
+   const auto pc=find(address(ImageUpdate)+12,end(ImageUpdate),[&](auto at){
+    return home_dock_app::call_to(read(at),at,address(setter));
+   });
+   return pc&&checked(pc-12,16)&&(read(pc-12)&0xffe00fff)==0xb8400002&&off(read(pc-12))==field;
+  };
+  const bool fields=consumes(ImageSetEnabled,image_enabled)&&consumes(ImageSetFilter,image_filter);
+  out.foreground_enabled_store=find(first+24,last-8,[&](auto pc){
+   const auto save=read(pc-12),child=read(pc+8);
+   if((read(pc)&0xffe00fff)!=0xb8000020||off(read(pc))!=image_enabled||
+      (read(pc-8)&0xffe00fff)!=0xb8000020||off(read(pc-8))!=image_filter||
+      (read(pc-4)&0xffe00fff)!=0xf84003a0||(read(pc+4)&0xffe00fff)!=0xf84003a0||
+      (child&0xffe00fff)!=0xb8000020||off(child)<=0||off(child)>=std::min(image_enabled,image_filter)||
+      (save&0xffe00fff)!=0xf80003a1||(read(pc-16)&0xffe00fff)!=0xf84003a0||
+      read(pc-20)!=0xaa0003e1||read(pc-24)>>26!=0x25||!checked(pc-24,36))return false;
+   const auto widget=tag(home_engine::destination(read(pc-24),pc-24));
+   if(!widget)return false;
+   const auto feeds_parent=[&](uintptr_t at){
+    return (read(at)&0xffe00fff)==0xf84003a1&&off(read(at))==off(save)&&
+           read(at+4)==((child&~63u)|1u)&&checked(at,8);
+   };
+   const auto opacity=out.opacity_force;
+   if(opacity>pc+8&&opacity-pc<=0x100&&feeds_parent(opacity+4))return true;
+   // Validate the returned parent, reloaded child and independent animation
+   // argument. Neither the parent field nor the native animation is changed.
+   if(!fields||pc+44>last||read(pc+12)>>26!=0x25||!checked(pc+12,32)||
+      (read(pc+16)&0xffe00fff)!=0xf84003a1||(read(pc+20)&0xffe00fff)!=0xb8000001||
+      off(read(pc+20))<=off(child)||!feeds_parent(pc+24)||
+      read(pc+32)!=ret[0]||read(pc+36)!=ret[1]||read(pc+40)!=ret[2])return false;
+   const auto parent=tag(home_engine::destination(read(pc+12),pc+12));
+   const int flag=off(read(pc-4)),filter=off(read(pc-16)),argument=off(read(pc+16));
+   if(!parent||parent==widget||flag>=0||filter>=0||flag==filter||argument==flag||argument==filter)return false;
+   // The enabled spill also gates construction of this filter. Reject a
+   // same-shaped unrelated widget or a reused slot with no matching branch.
+   return find(first,pc-24,[&](auto at){
+    const auto spill=read(at);
+    if((spill&0xffe00fe0)!=0xf80003a0||off(spill)!=flag)return false;
+    const auto reg=spill&31u;
+    const auto branch=find(at+4,std::min(at+64,pc-24),[&](auto test){
+     return (read(test)&0xfff8001f)==(0x37200000|reg);
+    });
+    if(!branch)return false;
+    const auto skipped=(read(branch)>>5)&0x3fff;
+    const auto join=branch+4*skipped;
+    if(!skipped||join>=pc-24||!checked(at,branch-at+4))return false;
+    return find(join,std::min(join+48,pc-24),[&](auto store){
+     return (read(store)&0xffe00fe0)==0xf80003a0&&off(read(store))==filter&&checked(store,4);
+    })!=0;
+   })!=0;
+  });
+ }
+ // The two Positioned children of the animated menu share an origin.
+ // The fixed backing shares its boxed width with the content OverflowBox.
+ // Never resize that box or the native frame. Target only the backing's
+ // private height reference, after boxing and before the constant child.
+ if(out.opacity_force&&out.foreground_enabled_store>out.opacity_force&&out.opacity_force>first+256){
+  const auto frame=[&](auto at){return (read(at)&0xffe00fff)==0xfc4003a0&&off(read(at))<0&&off(read(at))%8==0;};
+  const auto pair=find(first+24,out.opacity_force-148,[&](auto pc){
+   if(!frame(pc)||!frame(pc+52)||read(pc-24)>>26!=0x25||
+      (read(pc-12)&0xffe00fff)!=0xf80003a3||read(pc+112)!=0xaa1603e1||
+      read(pc+116)!=0xd2800082||read(pc+120)>>26!=0x25||read(pc+124)!=0xaa0003e2||
+      (read(pc+128)&0xffe00fff)!=0xf84003a0||(read(pc+140)&0xffe00fff)!=0xf84003a0||
+      off(read(pc+140))!=off(read(pc-12))||read(pc+136)!=0xb800f040||read(pc+144)!=0xb8013040)return false;
+   return checked(pc-24,172)&&tag(home_engine::destination(read(pc-24),pc-24));
+  });
+  if(pair>first+136){
+   const auto backing=find(first+24,pair-112,[&](auto pc){
+    if(!frame(pc)||!frame(pc+52)||read(pc-24)>>26!=0x25||
+       home_engine::destination(read(pc-24),pc-24)!=home_engine::destination(read(pair-24),pair-24)||
+       (read(pc-12)&0xffe00fff)!=0xf80003a1||off(read(pc-12))!=off(read(pair+128))||
+       (read(pc+48)&0xffe00fff)!=0xb8000022||(read(pc+96)&0xffe00fff)!=0xb8000023||
+       (read(pair+48)&0xffe00fff)!=0xb8000060||(read(pair+100)&0xffe00fff)!=0xb8000064||
+       off(read(pc+48))!=off(read(pair+48))||off(read(pc+96))!=off(read(pair+100))||
+       (read(pc+108)&0xffe00fff)!=0xb8000023||(read(pair+108)&0xffe00fff)!=0xb8000061||
+       off(read(pc+108))!=off(read(pair+108))||!checked(pc-24,136))return false;
+    // Both children use the same boxed zero for left/top. Confirm that
+    // the first height is not spilled or reused, unlike the shared width.
+    if((read(pc-16)&0xffc003ff)!=0xf9400360||read(pc-16)!=read(pair-16)||
+       (read(pc-8)&0xffe00fff)!=0xb8000020||(read(pc-4)&0xffe00fff)!=0xb8000020||
+       read(pair-8)!=(read(pc-8)|0x40u)||read(pair-4)!=(read(pc-4)|0x40u)||
+       off(read(pc-8))>=off(read(pc-4))||off(read(pc-4))>=off(read(pc+48))||
+       off(read(pc+48))>=off(read(pc+96))||(read(pc+44)&0xffe00fff)!=0xf80003a2||
+       read(pc+92)!=0xfc007060||(read(pc+100)&0xffc003ff)!=0x91400363||
+       (read(pc+104)&0xffc003ff)!=0xf9400063)return false;
+    const auto width=find(pc+112,pair-24,[&](auto at){
+     return (read(at)&0xffe00fff)==0xf84003a2&&off(read(at))==off(read(pc+44))&&
+      (read(at+4)&0xffe00fff)==0xb8000022&&(read(at+8)&0xffe00fff)==0xb8000022&&
+      off(read(at+4))!=off(read(at+8))&&checked(at,12);
+    });
+    if(!width)return false;
+    const auto load=find(first,pc-32,[&](auto at){
+     const unsigned regs[]={1,2,0,7,4,5,6,3};
+     for(unsigned i=0;i<8;++i)if((read(at+4*i)&0xffe00fff)!=(0xfc4003a0|regs[i]))return false;
+     return off(read(at))==off(read(pair))&&off(read(at+4))==off(read(pair+52))&&
+            off(read(at+20))==off(read(pc))&&off(read(at+24))==off(read(pc+52))&&checked(at,32);
+    });
+    if(!load)return false;
+    std::unordered_set<int> slots;
+    for(unsigned i=0;i<8;++i)slots.insert(off(read(load+i*4)));
+    if(slots.size()!=8)return false;
+    return true;
+   });
+   if(backing){
+    out.backing_zero_pool=((read(backing-16)>>10)&4095u)*8;
+    if(out.backing_zero_pool)out.backing_height_store=backing+96;
+   }
   }
  }
  return true;

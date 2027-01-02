@@ -33,9 +33,9 @@ internal object SystemUiShadeOutline {
             output.alpha = alpha
             curveRadius = Float.NaN
         }
-        var glasmio = false
-        var sliderCurve = false
-        var preserveRadiusExtent = false
+
+
+
     }
 
     private val bindings = WeakHashMap<RenderNode, Binding>()
@@ -57,18 +57,18 @@ internal object SystemUiShadeOutline {
                     }
                     val binding = bindings[p.thisObject] ?: return
                     val surface = binding.surface.get() ?: return
-                    if (!config.lockEnabled && SystemUiGlass.modeFor(surface) == SystemUiScope.Mode.LOCKSCREEN_NOTIFICATION) return
+                    if (!SystemUiGlass.controls(SystemUiGlass.modeFor(surface), config)) return
                     val host = binding.host.get() ?: return
                     val source = p.args[0] as? Outline ?: return
                     if (SystemUiVolumePopup.publish(host, source, binding.output, binding.rect)) {
-                        if (config.systemUiGlasmioCurve) binding.publishGlasmio(binding.output.radius)
+                        binding.publishGlasmio(binding.output.radius)
                         p.args[0] = binding.output
                         return
                     }
                     if (!SystemUiGlass.isPlate(surface) || SystemUiGlass.isFill(surface) ||
                         (host !== surface && surface.parent !== host)) return
                     if (host === surface && SystemUiHeadsUp.publishMiniWindowOutline(surface, source, binding.output, binding.rect)) {
-                        if (config.systemUiGlasmioCurve) SystemUiGlass.launchShape(surface)?.let {
+                        SystemUiGlass.launchShape(surface)?.let {
                             binding.publishGlasmio(it.topRadius, it.bottomRadius)
                         }
                         p.args[0] = binding.output
@@ -106,20 +106,16 @@ internal object SystemUiShadeOutline {
                     // Owned liquid plates already publish their fitted path. The native
                     // progress child keeps its independent partial bounds and leading radius.
                     if (continuousClip) {
-                        val slider = SystemUiGlass.usesSliderCurve(surface)
-                        val preserveRadiusExtent = SystemUiGlass.preservesNativeRadius(surface)
-                        if (binding.curveBounds != binding.rect || binding.curveRadius != r || binding.sliderCurve != slider ||
-                            binding.glasmio != config.systemUiGlasmioCurve || binding.preserveRadiusExtent != preserveRadiusExtent) {
-                            val path = SystemUiGlassCurve.contour(binding.rect.width().toFloat(),
-                                binding.rect.height().toFloat(), r, slider = slider,
-                                preserveRadiusExtent = preserveRadiusExtent, glasmio = config.systemUiGlasmioCurve)
+                        if (binding.curveBounds != binding.rect || binding.curveRadius != r) {
+                            val path = SystemUiGlasmioCurve.contour(binding.rect.width().toFloat(),
+                                binding.rect.height().toFloat(), r)
                             path.offset(binding.rect.left.toFloat(), binding.rect.top.toFloat())
                             binding.output.setPath(path)
                             binding.curveBounds.set(binding.rect)
                             binding.curveRadius = r
-                            binding.glasmio = config.systemUiGlasmioCurve
-                            binding.sliderCurve = slider
-                            binding.preserveRadiusExtent = preserveRadiusExtent
+
+
+
                         }
                     } else {
                         binding.curveRadius = Float.NaN
@@ -140,7 +136,7 @@ internal object SystemUiShadeOutline {
         val contour = Path()
         var top = Float.NaN
         var bottom = Float.NaN
-        var glasmio = false
+
         var continuous = false
     }
 
@@ -174,12 +170,10 @@ internal object SystemUiShadeOutline {
                 if (rect.isEmpty) return
                 val top = SystemUiMaterial.fittedRadius(rect.width(), rect.height(), native[0] * scale)
                 val bottom = SystemUiMaterial.fittedRadius(rect.width(), rect.height(), native[4] * scale)
-                if (cache.previous != rect || cache.top != top || cache.bottom != bottom || cache.continuous != continuous ||
-                    cache.glasmio != config.systemUiGlasmioCurve) {
+                if (cache.previous != rect || cache.top != top || cache.bottom != bottom || cache.continuous != continuous) {
                     if (continuous) {
-                        if (config.systemUiGlasmioCurve)
-                            SystemUiGlasmioCurve.setContour(cache.contour, rect.width(), rect.height(), top, bottom)
-                        else cache.contour.set(SystemUiGlassCurve.contour(rect.width(), rect.height(), top, bottom))
+                        SystemUiGlasmioCurve.setContour(cache.contour, rect.width(), rect.height(), top, bottom)
+
                         cache.contour.offset(rect.left, rect.top)
                     } else {
                         cache.contour.rewind()
@@ -188,7 +182,7 @@ internal object SystemUiShadeOutline {
                     cache.previous.set(rect)
                     cache.top = top
                     cache.bottom = bottom
-                    cache.glasmio = config.systemUiGlasmioCurve
+
                     cache.continuous = continuous
                 }
                 output.set(cache.contour)

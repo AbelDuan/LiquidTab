@@ -1,7 +1,13 @@
 package io.github.offlineglass.hook.adapters.wechat
 
 import android.animation.ValueAnimator
+import io.github.offlineglass.config.WeChatShortcut
 import android.graphics.Rect
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.view.MotionEvent
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -21,6 +27,7 @@ internal class WeChatFoldController {
     private var detachedTarget = false
     private var widthAnimation: ValueAnimator? = null
     private var tabLayout: AdapterBarLayout? = null
+    private var actionSource: AdapterBarLayout? = null
     private val weChatFoldBarBaseTranslations = java.util.WeakHashMap<View, Float>()
     private var managedRoot = java.lang.ref.WeakReference<View>(null)
 
@@ -50,9 +57,138 @@ internal class WeChatFoldController {
         if (detachedProgress == 0f || height <= 0 || width <= 0) return null
         val reserved = height + DETACHED_GAP_DP * (managedRoot.get()?.resources?.displayMetrics?.density ?: 1f)
         val mainWidth = (width - reserved * detachedProgress).coerceAtLeast(1f)
-        return tabLayout?.takeIf { it.mainWidth == mainWidth && it.actionLeft == width.toFloat() }
-            ?: AdapterBarLayout(mainWidth, width.toFloat(), 0f, -1, tabIndices, localMainOptics = true,
-                indicatorPressSlots = tabIndices.size + 1).also { tabLayout = it }
+        val size = height * detachedProgress
+        val left = width - size
+        val fullMain = (width - reserved).coerceAtLeast(1f)
+        val source = actionSource?.takeIf { it.mainWidth == fullMain && it.actionSize == height.toFloat() &&
+            it.actionLeft == (width - height).toFloat() }
+            ?: AdapterBarLayout(fullMain, (width - height).toFloat(), height.toFloat(), tabIndices.size, tabIndices,
+                localMainOptics = true, localActionOptics = true,
+                indicatorPressSlots = tabIndices.size + 1).also { actionSource = it }
+        if (detachedProgress == 1f) return source
+        return tabLayout?.takeIf { it.actionTransitionSource === source && it.actionSize == size }
+            ?: source.copy(mainWidth = mainWidth, actionLeft = left, actionSize = size,
+                actionTransitionSource = source).also { tabLayout = it }
+    }
+
+    private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val arrow = Path()
+    private var shortcut = WeChatShortcut.NONE
+    private var page = -1
+    private var collapsed: Boolean? = null
+    private var arrowRotation = 0f
+    private var arrowAnimation: ValueAnimator? = null
+    private var pressedAction = WeChatShortcut.NONE
+    private var downX = 0f
+    private var downY = 0f
+    private var slop = 0
+    private var cancelled = false
+
+    private fun updateArrow(host: GlassHostLayout, next: Boolean?) {
+        if (next == collapsed) return
+        val first = collapsed == null
+        collapsed = next
+        arrowAnimation?.cancel()
+        if (next == null) return
+        val end = if (next) 0f else 180f
+        if (first) {
+            arrowRotation = end
+            host.invalidate()
+            return
+        }
+        arrowAnimation = ValueAnimator.ofFloat(arrowRotation, if (end == 0f) 360f else end).apply {
+            duration = 220L
+            addUpdateListener {
+                arrowRotation = (it.animatedValue as Float) % 360f
+                host.invalidate()
+            }
+            start()
+        }
+    }
+
+    fun drawAction(canvas: Canvas, host: GlassHostLayout) {
+        val bar = host.animatedNavigationLayout()?.takeIf { it.actionSize > 0f } ?: return
+        val d = host.resources.displayMetrics.density * (bar.actionSize / host.height.coerceAtLeast(1))
+        ink.style = Paint.Style.STROKE
+        ink.color = if (host.isDarkGlass()) Color.WHITE else 0xff191919.toInt()
+        ink.strokeWidth = 2.8f * d
+        ink.strokeCap = Paint.Cap.ROUND
+        ink.strokeJoin = Paint.Join.ROUND
+        val cx = bar.actionLeft + bar.actionSize / 2f
+        val cy = host.height / 2f
+        when (shortcut) {
+            WeChatShortcut.SEARCH -> {
+                ink.strokeWidth = 2.2f * d
+                canvas.drawCircle(cx - 2*d, cy - 2*d, 8*d, ink)
+                canvas.drawLine(cx + 3.7f*d, cy + 3.7f*d, cx + 10*d, cy + 10*d, ink)
+            }
+            WeChatShortcut.MORE -> {
+                ink.strokeWidth = 2.2f * d
+                canvas.drawLine(cx - 10*d, cy, cx + 10*d, cy, ink)
+                canvas.drawLine(cx, cy - 10*d, cx, cy + 10*d, ink)
+            }
+            WeChatShortcut.RETURN_TOP -> {
+                arrow.apply {
+                    rewind()
+                    moveTo(cx - 7f * d, cy + 3f * d)
+                    lineTo(cx, cy - 4f * d)
+                    lineTo(cx + 7f * d, cy + 3f * d)
+                }
+                canvas.drawPath(arrow, ink)
+            }
+            else -> {
+                arrow.apply {
+                    rewind()
+                    moveTo(cx - 7f * d, cy + 3f * d)
+                    lineTo(cx, cy - 4f * d)
+                    lineTo(cx + 7f * d, cy + 3f * d)
+                }
+                val arrowSave = canvas.save()
+                canvas.rotate(arrowRotation, cx, cy)
+                canvas.drawPath(arrow, ink)
+                canvas.restoreToCount(arrowSave)
+            }
+        }
+    }
+
+    // Keep ownership even when the native helper rebinds between DOWN and UP.
+    fun touchAction(host: GlassHostLayout, event: MotionEvent): Boolean? {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            pressedAction = WeChatShortcut.NONE
+            val bar = layout(host.width, host.height) ?: return null
+            if (!bar.containsAction(host.height.toFloat(), event.x, event.y)) return null
+            pressedAction = shortcut
+            downX = event.x
+            downY = event.y
+            slop = android.view.ViewConfiguration.get(host.context).scaledTouchSlop
+            cancelled = false
+            host.parent?.requestDisallowInterceptTouchEvent(true)
+            return true
+        }
+        val pressed = pressedAction
+        if (pressed == WeChatShortcut.NONE) return null
+        when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN -> cancelled = true
+            MotionEvent.ACTION_MOVE -> if (abs(event.x - downX) > slop || abs(event.y - downY) > slop) cancelled = true
+            MotionEvent.ACTION_CANCEL -> pressedAction = WeChatShortcut.NONE
+            MotionEvent.ACTION_UP -> {
+                pressedAction = WeChatShortcut.NONE
+                val bar = layout(host.width, host.height) ?: return true
+                if (cancelled || !detachedTarget || !host.hasWindowFocus() || pressed != host.config.wechatShortcut ||
+                    !bar.containsAction(host.height.toFloat(), event.x, event.y)) return true
+                when (pressed) {
+                    WeChatShortcut.FOLD -> if (page == 0) WeChatFoldPresentation.nativeAction(host.rootView)?.toggle()
+                    WeChatShortcut.SEARCH, WeChatShortcut.MORE ->
+                        WeChatLauncherActions.click(host, pressed, page, bar)
+                    WeChatShortcut.RETURN_TOP -> if (page == 0) {
+                        (host.rootView as? ViewGroup)?.let(WeChatFoldPresentation::nativeFeed)
+                            ?.takeIf(::feedCanScrollBack)
+                            ?.let(::scrollToTop)
+                    }
+                }
+            }
+        }
+        return true
     }
 
     fun adjust(host: GlassHostLayout, selected: Int, density: Float, recentVisible: Boolean) {
@@ -74,6 +210,26 @@ internal class WeChatFoldController {
             WeChatFoldPresentation.manage(host.rootView)
         }
 
+        // The toolbar keys are part of the bar even before window focus arrives.
+        val shortcut = host.config.wechatShortcut
+        val toolbarShortcut = shortcut == WeChatShortcut.SEARCH || shortcut == WeChatShortcut.MORE
+        val useDetachedButton = shortcut != WeChatShortcut.NONE &&
+            host.width > host.height * 2 + DETACHED_GAP_DP * density
+        page = selected
+        if (useDetachedButton && this.shortcut != shortcut) {
+            this.shortcut = shortcut
+            if (shortcut == WeChatShortcut.RETURN_TOP) {
+                arrowRotation = 0f
+                collapsed = null
+            }
+            host.invalidate()
+        }
+        if (toolbarShortcut && useDetachedButton && host.height > 0 && !detachedTarget) {
+            widthAnimation?.cancel()
+            detachedTarget = true
+            detachedProgress = 1f
+            host.refreshAnimatedBarGeometry()
+        }
         if (!host.isShown || host.width <= 0 || host.height <= 0 || !host.hasWindowFocus()) {
             restoreAllWeChatFoldBarTranslations()
             weChatFoldBarTouchProxy?.hideWithHost()
@@ -89,12 +245,17 @@ internal class WeChatFoldController {
             weChatFoldBarTouchProxy?.hideWithHost()
             return
         }
-        val useDetachedButton = host.config.wechatDetachedFoldButton &&
-            host.width > host.height * 2 + DETACHED_GAP_DP * density
         val hostRoot = host.rootView as? ViewGroup
-        val feed = hostRoot?.let(WeChatFoldPresentation::nativeFeed)
-        val showDetachedButton = useDetachedButton && selected == 0 &&
-            feedCanScrollBack(feed)
+        val feed = if (shortcut == WeChatShortcut.RETURN_TOP && selected == 0)
+            hostRoot?.let(WeChatFoldPresentation::nativeFeed) else null
+        val fold = if (useDetachedButton && shortcut == WeChatShortcut.FOLD && selected == 0)
+            WeChatFoldPresentation.nativeAction(host.rootView)?.state() else null
+        val showDetachedButton = useDetachedButton &&
+            if (shortcut == WeChatShortcut.RETURN_TOP) {
+                selected == 0 && feedCanScrollBack(feed)
+            } else {
+                toolbarShortcut || fold != null
+            }
         if (showDetachedButton != detachedTarget) {
             if (host.isShown && !recentVisible && host.isSelectionMotionRunning()) {
                 host.postInvalidateOnAnimation()
@@ -109,19 +270,10 @@ internal class WeChatFoldController {
         }
 
         if (detachedTarget) {
-            val root = hostRoot ?: return
             restoreAllWeChatFoldBarTranslations()
             weChatFoldBarTarget = null
-            val proxy = obtainProxy(host) ?: return
-            proxy.setPlanB(true)
-            proxy.configure(host, null, feed)
-            proxy.clickTarget = null
-            proxy.beforeClick = null
-            proxy.togglePinnedChats = null
-            proxy.returnToTop = feed?.let { view -> { scrollToTop(view) } }
-            positionButton(host, proxy)
-            proxy.showAnimated()
-            proxy.isEnabled = proxy.returnToTop != null && feedCanScrollBack(feed)
+            if (weChatFoldBarTouchProxy?.visibility == View.VISIBLE) weChatFoldBarTouchProxy?.hideWithHost()
+            if (shortcut != WeChatShortcut.RETURN_TOP) updateArrow(host, fold)
             return
         }
 
@@ -372,11 +524,9 @@ internal class WeChatFoldController {
         val glass = host as? io.github.offlineglass.hook.GlassHostLayout ?: return
 
         val proxy = obtainProxy(glass) ?: return
-        proxy.togglePinnedChats = null
         proxy.clickTarget = WeChatFoldTouchProxy.findClickTarget(bar)
         if (proxy.clickTarget == null) { hideWeChatFoldTouchProxy(); return }
         proxy.configure(glass, bar, WeChatFoldPresentation.nativeFeed(root))
-        proxy.setPlanB(false)
 
         if (proxy.beforeClick == null) proxy.beforeClick = {
 
@@ -436,9 +586,8 @@ internal class WeChatFoldController {
 
     private fun positionButton(host: io.github.offlineglass.hook.GlassHostLayout, proxy: WeChatFoldTouchProxy) {
         val d = host.resources.displayMetrics.density
-        val b = proxy.planB
-        val w = if (b) host.height else host.width
-        val h = if (b) host.height else (48f * d).roundToInt()
+        val w = host.width
+        val h = (48f * d).roundToInt()
         val padding = proxy.shadowInset
         val params = proxy.layoutParams
         if (params.width != w + padding * 2 || params.height != h + padding * 2) {
@@ -446,8 +595,8 @@ internal class WeChatFoldController {
         }
         // Keep the button's own fold animation independent of scene opacity.
         if (proxy.transitionAlpha != host.alpha) proxy.transitionAlpha = host.alpha
-        val x = host.x + (if (b) host.width - w else 0) - padding - proxy.left
-        val y = host.y - (if (b) 0f else h + 8f * d) - padding - proxy.top
+        val x = host.x - padding - proxy.left
+        val y = host.y - (h + 8f * d) - padding - proxy.top
         if (proxy.translationX != x || proxy.translationY != y) {
             proxy.translationX = x
             proxy.translationY = y
@@ -547,11 +696,17 @@ internal class WeChatFoldController {
     }
 
     fun dispose() {
+        arrowAnimation?.cancel()
+        arrowAnimation = null
+        collapsed = null
+        pressedAction = WeChatShortcut.NONE
+        shortcut = WeChatShortcut.NONE
         widthAnimation?.cancel()
         widthAnimation = null
         detachedTarget = false
         detachedProgress = 0f
         tabLayout = null
+        actionSource = null
         managedRoot.get()?.let(WeChatFoldPresentation::release)
         managedRoot.clear()
         weChatFoldBarTouchProxy?.let { proxy ->

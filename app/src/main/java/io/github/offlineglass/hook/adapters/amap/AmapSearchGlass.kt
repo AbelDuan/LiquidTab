@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.amap
 
+/* Archived: AMap only customizes the bottom navigation. See WORKSPACE.md.
+
 import io.github.offlineglass.rendering.setFloatUniformExact
 
 import android.app.Activity
@@ -270,7 +272,7 @@ internal object AmapSearchGlass {
         private val ownerLocation = IntArray(2)
         private val surfaceLocation = IntArray(2)
         private val node = RenderNode("LiquidTab-Amap-SearchFlow")
-        private val lens = PostureGlass.shader(GlassHostLayout.ROUNDED_RECT_REFRACTION_SHADER)
+        private val lens by lazy(LazyThreadSafetyMode.NONE) { PostureGlass.shader(GlassHostLayout.ROUNDED_RECT_REFRACTION_SHADER) }
         private var nodeWidth = 0
         private var nodeHeight = 0
         private var nodeDark = false
@@ -500,3 +502,5 @@ internal object AmapSearchGlass {
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 }
+
+*/

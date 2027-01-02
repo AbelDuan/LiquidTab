@@ -52,7 +52,7 @@ internal object AssistantHeaderGlass {
                 if (config.enabled) button.refresh(config) else button.remove()
             }
         }
-        if (config.enabled && wasEnabled == false) {
+        if (config.enabled && wasEnabled != true) {
             observed.keys.toList().forEach { rebinding?.invoke(it as FrameLayout) }
         }
     }
@@ -62,6 +62,10 @@ internal object AssistantHeaderGlass {
         val search = Class.forName("${AssistantGlass.PACKAGE}.homepage.header.GlobalSearchView", false, loader)
             .asSubclass(FrameLayout::class.java)
         val searchField = search.getMethod("getSearchContainer").also { require(it.returnType == View::class.java) }
+        // GlobalSearchView currently inherits both placement methods from FrameLayout.
+        // A new vendor layout must position its own children before we mute anything.
+        val standardSearch = search.superclass == FrameLayout::class.java &&
+            search.declaredMethods.none { it.name == "onMeasure" || it.name == "onLayout" }
         val theme = search.getMethod("onConfigurationChanged", Configuration::class.java)
         runCatching {
             val type = Class.forName("${AssistantGlass.PACKAGE}.utils.wallpaper.WallpaperUtils", false, loader)
@@ -88,11 +92,15 @@ internal object AssistantHeaderGlass {
         })
         material.observeNativeUpdates()
 
+        val headerIds = java.util.WeakHashMap<android.content.res.Resources, MutableMap<String, Int>>()
         fun bind(view: FrameLayout) {
             if (!AssistantGlass.inOverlay(view) || !view.isHardwareAccelerated) return
             val slot = view.parent as? FrameLayout ?: return
             val header = slot.parent as? ViewGroup ?: return
-            fun id(name: String) = view.resources.getIdentifier(name, "id", AssistantGlass.PACKAGE)
+            val resources = view.resources
+            val ids = headerIds.getOrPut(resources) { HashMap() }
+            fun id(name: String) = ids[name] ?: resources.getIdentifier(name, "id", AssistantGlass.PACKAGE)
+                .also { if (it != 0) ids[name] = it }
             if (slot.id != id("head_search_container") || header.id != id("cell_header")) return
             val field = searchField.invoke(view) as? ViewGroup ?: return
             val fieldId = id("miui_widget_content_layout")
@@ -112,7 +120,7 @@ internal object AssistantHeaderGlass {
             val plus = (parts[plusId] as? ImageView)?.takeIf { it.parent === picker } ?: return
             val motion = parts[motionId]
             if (motion != null && motion.parent !== picker) return
-            val config = settings ?: HookConfigReader.read(view.context, AssistantGlass.PACKAGE)
+            val config = settings ?: HookConfigReader.startupSnapshot(AssistantGlass.PACKAGE) ?: return
             if (!config.enabled) return
 
             fun mount(target: FrameLayout, icon: View, label: TextView?,
@@ -126,7 +134,8 @@ internal object AssistantHeaderGlass {
                 old?.remove()
                 val button = Button(target, icon, label, searchLabel, visuals, materials, material)
                 button.bindHeader(header)
-                if (!button.mount(config)) return
+                val standard = target.javaClass == FrameLayout::class.java || standardSearch && target.javaClass == search
+                if (!button.mount(config, standard)) return
                 buttons[target] = WeakReference(button)
             }
             // The native field fills the search owner. The plus slot is already square.
@@ -134,11 +143,11 @@ internal object AssistantHeaderGlass {
             mount(picker, plus, null, listOfNotNull(plus, motion), listOf(picker))
         }
 
+        val pending = AssistantWidgetFrames(once = true) { view ->
+            runCatching { bind(view as FrameLayout) }.onFailure { Log.w(TAG, "Reconstructed header unavailable", it) }
+        }
         fun schedule(view: FrameLayout) {
-            if (!view.isAttachedToWindow) return
-            view.post {
-                runCatching { bind(view) }.onFailure { Log.w(TAG, "Reconstructed header unavailable", it) }
-            }
+            if (view.isAttachedToWindow && pending.add(view)) view.invalidate()
         }
         rebinding = ::schedule
         XposedBridge.hookAllConstructors(search, object : XC_MethodHook() {
@@ -148,7 +157,7 @@ internal object AssistantHeaderGlass {
                 if (observed.put(view, Unit) != null) return
                 view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) = schedule(view)
-                    override fun onViewDetachedFromWindow(v: View) = Unit
+                    override fun onViewDetachedFromWindow(v: View) = pending.remove(v)
                 })
                 schedule(view)
             }
@@ -305,7 +314,6 @@ internal object AssistantHeaderGlass {
             override fun onDraw(canvas: Canvas) {
                 if (!active) return
                 optics.syncPose(this)?.let { setEffect(it) }
-                optics.drawFinish(canvas)
                 val cy = height / 2f
                 if (label == null) {
                     val cx = width / 2f
@@ -367,9 +375,23 @@ internal object AssistantHeaderGlass {
             retainedHeader = null
         }
 
-        fun mount(config: GlassConfig): Boolean {
+        fun mount(config: GlassConfig, standard: Boolean): Boolean {
             try {
                 target.addView(panel, 0, FrameLayout.LayoutParams(-1, -1))
+                // Attach fired before layout, but this one-shot now runs at pre-draw.
+                // Prime only the new match-parent layer. Leave native widgets untouched.
+                if (standard && target.isLaidOut && !target.isInLayout && panel.isAttachedToWindow &&
+                    target.foreground?.getPadding(bounds) != true) {
+                    val left = target.paddingLeft
+                    val top = target.paddingTop
+                    val right = target.width - target.paddingRight
+                    val bottom = target.height - target.paddingBottom
+                    if (right > left && bottom > top) {
+                        panel.measure(View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(bottom - top, View.MeasureSpec.EXACTLY))
+                        panel.layout(left, top, right, bottom)
+                    }
+                }
                 refresh(config)
                 return true
             } catch (failure: Throwable) {

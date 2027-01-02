@@ -16,11 +16,9 @@ internal object SpotifyIndicatorHooks {
             val getter = mainLayout.getMethod("getLimitedExperienceIndicatorContainer")
             // Native visibility management can restore this strip on resume or
             // new connection-state emissions. Enforce GONE at the write itself.
-            XposedBridge.hookAllMethods(View::class.java, "setVisibility", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (indicators.containsKey(param.thisObject)) param.args[0] = View.GONE
-                }
-            })
+            SpotifyViewHooks.setter("setVisibility", Integer.TYPE) { view, _ ->
+                if (indicators.containsKey(view)) arrayOf(View.GONE) else null
+            }
             val hooks = XposedBridge.hookAllMethods(mainLayout, "onFinishInflate", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val indicator = getter.invoke(param.thisObject) as? View ?: return

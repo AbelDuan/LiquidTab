@@ -10,6 +10,7 @@ import io.github.neoruaa.glasmio.glass.render.BackdropEffectScopeImpl
 import io.github.neoruaa.glasmio.glass.render.effects.lens
 import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.config.LockScreenMaterial
+import io.github.offlineglass.config.LockShortcut
 import io.github.offlineglass.rendering.KYANT_LENS_SHADER
 import io.github.offlineglass.rendering.PostureGlass
 import kotlin.math.roundToInt
@@ -20,12 +21,13 @@ private class LockScreenLens {
         override val shape get() = CircleShape
     }
 
-    fun effect(width: Int, height: Int, scale: Float, inset: Int): RenderEffect = with(scope) {
+    fun effect(width: Int, height: Int, scale: Float, inset: Int, strength: Float): RenderEffect = with(scope) {
         size = Size(width.toFloat(), height.toFloat())
         density = scale
         padding = inset.toFloat()
         renderEffect = null
-        lens(minOf(7f * scale, size.minDimension * .5f), 9f * scale, depthEffect = true, chromaticAberration = true)
+        lens(minOf(7f * scale, size.minDimension * .5f), 9f * scale * strength,
+            depthEffect = true, chromaticAberration = true)
         // The common frame owns blur, and the circular pass owns the rim.
         checkNotNull(renderEffect).asAndroidRenderEffect()
     }
@@ -40,33 +42,42 @@ internal class LockShortcutGlass {
     private val light = SystemUiGlasmioLight()
     // Archived legacy shortcut rim:
     // private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val legacyTint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var legacyTint: Paint? = null
     private var legacyLens: RuntimeShader? = null
     private var diameter = 0
     private var density = 0f
-    private var dark = false
+    private var refractionPercent = -1
     private var x = Int.MIN_VALUE
     private var y = Int.MIN_VALUE
     private var version = -1L
     private var input: RenderNode? = null
 
-    private fun prepare(px: Int, scale: Float, night: Boolean, legacy: Boolean) {
-        val inset = if (legacy) (14f * scale).roundToInt() else kotlin.math.ceil(.5333333333333333f * scale + 1f).toInt()
+    private fun prepare(px: Int, scale: Float, legacy: Boolean, percent: Int) {
+        val strength = LockShortcut.refractionScale(percent)
+        val inset = when {
+            strength == 0f -> 0
+            legacy -> (14f * scale * maxOf(1f, strength)).roundToInt()
+            else -> kotlin.math.ceil(.5333333333333333f * scale + 1f).toInt()
+        }
         val radius = px * .5f
-        if (legacy) {
-            legacyTint.color = if (night) 0x40000000 else 0x66ffffff
+        if (strength == 0f) {
+            // Keep the shared blurred frame, tint and rim, without running either lens.
+            legacyLens = null
+            node.setRenderEffect(null)
+        } else if (legacy) {
             legacyLens = (legacyLens ?: PostureGlass.shader(KYANT_LENS_SHADER)).apply {
                 setFloatUniform("size", px.toFloat(), px.toFloat())
                 setFloatUniform("offset", -inset.toFloat(), -inset.toFloat())
                 setFloatUniform("cornerRadii", radius, radius, radius, radius)
                 setFloatUniform("refractionHeight", 9f * scale)
-                setFloatUniform("refractionAmount", -14f * scale)
+                setFloatUniform("refractionAmount", -14f * scale * strength)
                 setFloatUniform("depthEffect", 0f)
             }
         } else {
             legacyLens = null
+            legacyTint = null
             val lens = LockScreenLens()
-            node.setRenderEffect(lens.effect(px, px, scale, inset))
+            node.setRenderEffect(lens.effect(px, px, scale, inset, strength))
         }
         node.setPosition(-inset, -inset, px + inset, px + inset)
         clip.rewind()
@@ -79,7 +90,7 @@ internal class LockShortcutGlass {
         */
         diameter = px
         density = scale
-        dark = night
+        refractionPercent = percent
         input = null
     }
 
@@ -92,10 +103,14 @@ internal class LockShortcutGlass {
         if (px < 2) return
         val tint = view.imageTintList
         val night = tint == null || Color.luminance(tint.getColorForState(view.drawableState, tint.defaultColor)) > .5f
-        val changed = diameter != px || density != scale || dark != night || legacy != (legacyLens != null)
+        // MIUI updates the icon tint during the wake animation. Lighting and
+        // tint follow that change, but the lens geometry is identical.
+        val useLegacyLens = legacy && settings.refractionPercent > 0
+        val changed = diameter != px || density != scale || refractionPercent != settings.refractionPercent ||
+            useLegacyLens != (legacyLens != null)
         if (changed) {
-            if (!legacy && legacyLens != null) PostureGlass.track(view, false)
-            prepare(px, scale, night, legacy)
+            if (!useLegacyLens && legacyLens != null) PostureGlass.track(view, false)
+            prepare(px, scale, legacy, settings.refractionPercent)
         }
         legacyLens?.let { shader ->
             PostureGlass.sync(shader, view, SystemUiWake.ready && config.postureEffectsEnabled,
@@ -127,7 +142,9 @@ internal class LockShortcutGlass {
             canvas.drawRenderNode(node)
             val r = px * .5f
             if (legacy) {
-                canvas.drawCircle(r, r, r, legacyTint)
+                val fill = legacyTint ?: Paint(Paint.ANTI_ALIAS_FLAG).also { legacyTint = it }
+                fill.color = if (night) 0x40000000 else 0x66ffffff
+                canvas.drawCircle(r, r, r, fill)
                 // canvas.drawCircle(r, r, r - rim.strokeWidth * .5f, rim)
             }
             if (!legacy || config.outlineEnabled)
@@ -135,9 +152,17 @@ internal class LockShortcutGlass {
         } finally { canvas.restoreToCount(save) }
     }
 
-    fun release(view: ImageView) {
+    fun pause(view: ImageView) {
         if (legacyLens != null) PostureGlass.track(view, false)
+    }
+
+    fun release(view: ImageView) {
+        pause(view)
+        node.setRenderEffect(null)
         node.discardDisplayList()
+        diameter = 0
+        legacyLens = null
+        legacyTint = null
         input = null
     }
 }

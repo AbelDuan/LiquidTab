@@ -33,6 +33,17 @@ internal object XhsHomeDiagnostics {
                     if (location[0] >= root.width || location[0] + view.width <= 0) return
                     val color = (view.background as? ColorDrawable)?.color?.toUInt()?.toString(16)
                     val group = view as? ViewGroup
+                    if (group != null && view.javaClass.name == "com.xingin.redview.viewpage.ExploreScrollableViewPager") {
+                        runCatching {
+                            val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
+                            val pages = adapter?.javaClass?.getMethod("getCount")?.invoke(adapter)
+                            val current = view.javaClass.getMethod("getCurrentItem").invoke(view)
+                            val visible = XhsPageCommit().run { bind(group); visibleTab() }
+                            out.println("XhsPager count=$pages current=$current visible=$visible scroll=${view.scrollX} " +
+                                "width=${view.width} children=${group.childCount} requested=${view.isLayoutRequested} " +
+                                "focus=${view.hasWindowFocus()} suppressed=${group.isLayoutSuppressed}")
+                        }.onFailure { out.println("XhsPager unavailable ${it.javaClass.simpleName}") }
+                    }
                     out.println("XhsChrome ${view.javaClass.name} #${view.id.toUInt().toString(16)} " +
                         "xy=${location[0]},${location[1]} size=${view.width}x${view.height} alpha=${view.alpha} nodeAlpha=${(renderNodeField?.get(view) as? android.graphics.RenderNode)?.alpha} " +
                         "padding=${view.paddingLeft},${view.paddingTop},${view.paddingRight},${view.paddingBottom} " +

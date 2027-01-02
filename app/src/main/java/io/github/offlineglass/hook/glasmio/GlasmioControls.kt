@@ -14,13 +14,16 @@ import io.github.offlineglass.hook.adapters.xhs.XhsGlassFace
 
 /** Non-ViewGroup controls and native Compose draw nodes retain their original drawing order.
  * Never insert children into a target layout. Only the original draw pass paints the material. */
-internal class GlasmioControls : View.OnAttachStateChangeListener {
+internal class GlasmioControls(
+    private val customContent: (@androidx.compose.runtime.Composable (io.github.neoruaa.glasmio.glass.render.Backdrop) -> Unit)? = null,
+) : View.OnAttachStateChangeListener {
     private var mount: Mount? = null
     private var glass: GlasmioPanel? = null
     private var node: RenderNode? = null
     private var dx = 0f
     private var dy = 0f
     private var lastFace: GlasmioFace? = null
+    private var fullControl: Array<RectF>? = null
     private var source: GlasmioLiveSource? = null
     private var contentRevision = 0L
     private var paintedRevision = 0L
@@ -127,7 +130,7 @@ internal class GlasmioControls : View.OnAttachStateChangeListener {
                 c.translate(dx, dy)
                 c.drawRenderNode(it)
             }
-        }).also { glass = it }
+        }).also { it.controlContent = customContent; glass = it }
         panel.setTheme(dark)
         panel.pageTint = pageTint.coerceIn(0f, 1f)
         panel.button(bounds = opticalBounds, contour = contour)
@@ -136,7 +139,11 @@ internal class GlasmioControls : View.OnAttachStateChangeListener {
             XhsGlassFace.commit(config.glasmioFace)
         }
         if (boxes != null || tint != null) {
-            val bounds = boxes ?: arrayOf(RectF(0f, 0f, w.toFloat(), h.toFloat()))
+            // Scratch bounds are only used for the comparison. Compose always
+            // gets immutable copies below, including on native view resize.
+            val bounds = boxes ?: (fullControl ?: arrayOf(RectF()).also { fullControl = it }).also {
+                it[0].set(0f, 0f, w.toFloat(), h.toFloat())
+            }
             if (panel.buttons?.matches(bounds, tint) != true) {
                 val next = bounds.mapIndexed { i, rect ->
                     GlasmioButton(RectF(rect), 1f, if (i == bounds.lastIndex && tint != null) Color(tint) else null, true)
@@ -163,6 +170,8 @@ internal class GlasmioControls : View.OnAttachStateChangeListener {
     fun release() {
         source?.unsubscribe(this)
         source = null
+        paintedRevision = 0L
+        contentRevision = 0L
         glass?.dispose()
         glass = null
         node = null

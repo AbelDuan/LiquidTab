@@ -17,13 +17,9 @@ import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 /** Xiaohongshu's five fixed slots; middle publish action is drawn, not a page label. */
 internal class XhsNavigationState(host: GlassHostLayout) : AppNavigationState {
     private var lastActionScan = Long.MIN_VALUE
-    private var lastListScan = Long.MIN_VALUE
-    private val messageLists = java.util.WeakHashMap<ViewGroup, ListPadding>()
-    private data class ListPadding(val bottom: Int, val clip: Boolean, var applied: Int)
-    private val hostPosition = IntArray(2)
-    private val listPosition = IntArray(2)
     private val messageViewport = XhsMessageViewport()
     private val homeViewport = XhsHomeViewport()
+    private val pageCommit = XhsPageCommit()
     private val bottomGradient = XhsBottomGradient()
     private val renderer = XhsNavigationRenderer()
     private val feedCollapse = XhsFeedCollapse(renderer, host)
@@ -35,7 +31,7 @@ internal class XhsNavigationState(host: GlassHostLayout) : AppNavigationState {
     internal fun glasmioArtwork(source: ViewGroup?) = nativeTabs.bind(source)?.artwork().orEmpty()
 
     override fun confirmCommittedSelection(source: ViewGroup?, slotCount: Int): Int? =
-        if (slotCount == 5) nativeTabs.bind(source)?.selectedPage() else null
+        if (slotCount == 5) pageCommit.visibleTab() ?: nativeTabs.bind(source)?.selectedPage() else null
 
     override fun animatedBarLayout(
         base: io.github.offlineglass.hook.adapters.AdapterBarLayout?, width: Int, height: Int,
@@ -46,12 +42,18 @@ internal class XhsNavigationState(host: GlassHostLayout) : AppNavigationState {
     override fun onNavigationTabSwitched(index: Int, slotCount: Int, now: Long) = feedCollapse.pauseInput()
 
     override fun onHostDetached() {
+        restoreFloatingActions()
+        pageCommit.clear()
+        messageViewport.restore()
         feedCollapse.detach(reset = false)
         nativeTabs.clear()
     }
 
     override fun onHostWindowFocusChanged(hasFocus: Boolean) {
-        if (!hasFocus) feedCollapse.pauseInput()
+        if (!hasFocus) {
+            pageCommit.cancel()
+            feedCollapse.pauseInput()
+        }
     }
 
     override fun pageAllowsNavigation(root: View?): Boolean? =
@@ -72,62 +74,17 @@ internal class XhsNavigationState(host: GlassHostLayout) : AppNavigationState {
         host: View, source: ViewGroup?, selected: () -> Int, enabled: Boolean,
         density: Float, barHeightPx: Int, surfaceColor: () -> Int,
     ) {
-        val page = if (enabled) selected() else -1
+        if (enabled) homeViewport.update(host.rootView) else homeViewport.restore()
+        pageCommit.bind(homeViewport.pages)
+        val page = if (enabled) pageCommit.visibleTab() ?: selected() else -1
         val bar = host as? GlassHostLayout
         if (bar != null && page >= 0 && page != bar.selectedIndex && bar.config.hiddenMask and (1 shl page) == 0) {
             bar.invalidate()
         }
         feedCollapse.update(host, enabled, page)
         bottomGradient.update(host, enabled)
-        if (enabled) homeViewport.update(host.rootView) else homeViewport.restore()
-        if (page != 3) {
-            messageViewport.restore()
-            restoreListPadding()
-            lastListScan = Long.MIN_VALUE
-            return
-        }
-        val now = SystemClock.uptimeMillis()
-        if (lastListScan == Long.MIN_VALUE || now - lastListScan >= 250L) {
-            lastListScan = now
-            val stack = ArrayDeque<View>()
-            (host.rootView as? ViewGroup)?.let { stack.add(it) }
-            while (stack.isNotEmpty()) {
-                val view = stack.removeLast()
-                if (view === host || view === source || view is GlassHostLayout || view is AdapterOwnedOverlay || !view.isShown) continue
-                messageViewport.discover(view)
-                if (view is ViewGroup && isRecyclerList(view) && view.height > barHeightPx * 2 && view.width > host.width / 2) {
-                    messageLists.getOrPut(view) { ListPadding(view.paddingBottom, view.clipToPadding, view.paddingBottom) }
-                    // Do not discover rows or nested carousels inside the main list.
-                    continue
-                }
-                if (view is ViewGroup) for (i in 0 until view.childCount) stack.add(view.getChildAt(i))
-            }
-        }
-        messageViewport.update()
-        host.getLocationInWindow(hostPosition)
-        val gap = (12f * density).roundToInt()
-        for ((list, padding) in messageLists) {
-            if (!list.isAttachedToWindow || !list.isShown) continue
-            list.getLocationInWindow(listPosition)
-            // Padding adds scroll range; disabling padding clipping preserves full-bleed drawing.
-            val clearance = (listPosition[1] + list.height - hostPosition[1] + gap).coerceAtLeast(0)
-            val wanted = maxOf(padding.bottom, clearance)
-            if (list.paddingBottom != wanted) {
-                list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, wanted)
-            }
-            padding.applied = wanted
-            if (list.clipToPadding) list.clipToPadding = false
-        }
-    }
-
-    private fun restoreListPadding() {
-        for ((list, padding) in messageLists) {
-            if (list.paddingBottom == padding.applied && list.paddingBottom != padding.bottom) {
-                list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, padding.bottom)
-            }
-            list.clipToPadding = padding.clip
-        }
-        messageLists.clear()
+        if (page == 3 && bar != null) messageViewport.update(homeViewport.pages, bar)
+        else messageViewport.restore()
     }
 
     private fun isRecyclerList(view: View): Boolean {
@@ -135,12 +92,17 @@ internal class XhsNavigationState(host: GlassHostLayout) : AppNavigationState {
     }
 
     override fun dispose() {
+        pageCommit.clear()
         feedCollapse.detach(reset = false)
         nativeTabs.clear()
         bottomGradient.clear()
         homeViewport.restore()
         messageViewport.restore()
-        restoreListPadding()
+        restoreFloatingActions()
+    }
+
+    private fun restoreFloatingActions() {
+        lastActionScan = Long.MIN_VALUE
         for ((view, base) in xhsFloatingActionBaseTranslations) view.translationY = base
         xhsFloatingActionBaseTranslations.clear()
     }
@@ -202,21 +164,25 @@ internal class XhsNavigationState(host: GlassHostLayout) : AppNavigationState {
         }, 1800L)
     }
     override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
+        pageCommit.cancel()
         if (XhsSidebar.progress(host) > 0f) return false
         val tabs = nativeTabs.bind(source ?: (host as? ViewGroup)?.getChildAt(0) as? ViewGroup)
         if (index == XhsSearch.INDEX) {
-            val page = tabs?.selectedPage() ?: (host as? GlassHostLayout)?.selectedIndex
+            val page = pageCommit.visibleTab() ?: tabs?.selectedPage() ?: (host as? GlassHostLayout)?.selectedIndex
             XhsSearch.openFromBottomBar(host, page == XhsBottomTabs.STORE)
             return false
         }
         val tabBar = tabs?.bar ?: return false
         val target = tabs.entry(index) ?: return false
+        pageCommit.bind(homeViewport.pages)
+        val previous = pageCommit.beforeTap(index) ?: tabs.selectedPage()
         val pager = if (index != 2 && io.github.offlineglass.BuildConfig.DEBUG && android.os.Trace.isEnabled())
             diagnosticPager(host) else null
         val before = pager?.let(::pagerIndex)
         val clicked = if (index == 1 && target.parent === tabBar && target.isAttachedToWindow &&
             target.isEnabled && target.hasOnClickListeners()) target.performClick() else performClickThroughTab(target, tabBar)
         if (clicked && pager != null && before != null) observePagerCommit(pager, index, before)
+        if (clicked && index != 2) pageCommit.afterTap(host, tabs, index, previous)
         if (clicked && index == 2) {
             // Publish opens a native action, not a page. This callback's true
             // result commits the page index in the host; keep the existing page.
@@ -315,130 +281,69 @@ internal class XhsNavigationState(host: GlassHostLayout) : AppNavigationState {
 
      */
 
-    override fun adjustFloatingActions(host: android.view.View, source: ViewGroup?) {
-        // Shared pre-draw can call this twice. Discovery never needs to walk
-        // the entire feed at display refresh rate, especially during tab switches.
+    override fun adjustFloatingActions(host: View, source: ViewGroup?) {
+        if (!host.isAttachedToWindow || !host.isShown || host.windowVisibility != View.VISIBLE ||
+            host.width <= 0 || host.height <= 0) {
+            lastActionScan = Long.MIN_VALUE
+            return
+        }
         val now = SystemClock.uptimeMillis()
         if (lastActionScan != Long.MIN_VALUE && now - lastActionScan < 200L) return
-        lastActionScan = now
-        val density = host.resources.displayMetrics.density
-
-        if (!host.isAttachedToWindow || !host.isShown || host.windowVisibility != View.VISIBLE) return
-
         val root = host.rootView as? ViewGroup ?: return
+        host.getLocationOnScreen(actionHostPosition)
+        val hostTop = actionHostPosition[1]
+        if (hostTop <= 0 || root.width <= 0) return
+        lastActionScan = now
 
-        val hostLocation = actionHostPosition.also(host::getLocationOnScreen)
-
-        val hostTop = hostLocation[1]
-
-        if (hostTop <= 0 || host.width <= 0 || host.height <= 0) return
-
+        val density = host.resources.displayMetrics.density
         val bottomGap = ((host.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0)
-
             .coerceAtLeast((12f * density).roundToInt())
-
         val desiredBottom = hostTop - bottomGap
-
-        val minimumSize = 36f * density
-
-        val maximumSize = 92f * density
-
+        val minimumSize = (36f * density).roundToInt()
+        val maximumSize = (92f * density).roundToInt()
         val rightEdge = root.width * 0.68f
-
         val touched = HashSet<View>()
 
-        
-
-        val stack = ArrayDeque<Pair<View, Int>>()
-
-        stack += root to 0
-
-        while (stack.isNotEmpty()) {
-
-            val (view, depth) = stack.removeLast()
-
-            if (view === host || view === source || view is GlassHostLayout || view is AdapterOwnedOverlay) continue
-
-            if (view.visibility != View.VISIBLE || view.alpha <= 0f) continue
-
-
-
-            val compact = view.width in minimumSize.roundToInt()..maximumSize.roundToInt() &&
-
-                view.height in minimumSize.roundToInt()..maximumSize.roundToInt()
-
-            if (compact && view.isClickable && view.isShown) {
-
-                val location = actionPosition.also(view::getLocationOnScreen)
-
-                val base = xhsFloatingActionBaseTranslations.getOrPut(view) { view.translationY }
-
-                val appliedDelta = view.translationY - base
-
-                val originalBottom = location[1] + view.height - appliedDelta
-
-                val originalTop = originalBottom - view.height
-
-                val rightAligned = location[0] + view.width / 2f >= rightEdge
-
-                val intersectsSafetyZone = originalBottom > desiredBottom && originalTop < hostTop + host.height
-
-                if (rightAligned && intersectsSafetyZone) {
-
-                    val lift = originalBottom - desiredBottom
-
-                    val wantedTranslation = base - lift
-
-                    if (abs(view.translationY - wantedTranslation) > 0.5f) {
-
-                        view.translationY = wantedTranslation
-
+        // Same forward child order, with no queue entries for each descendant.
+        fun visit(view: View, depth: Int) {
+            if (view === host || view === source || view is GlassHostLayout || view is AdapterOwnedOverlay ||
+                view.visibility != View.VISIBLE || view.alpha <= 0f || XhsMessageViewport.isPage(view)) return
+            if (view.isClickable && view.width in minimumSize..maximumSize &&
+                view.height in minimumSize..maximumSize && view.isShown) {
+                view.getLocationOnScreen(actionPosition)
+                val base = xhsFloatingActionBaseTranslations[view] ?: view.translationY
+                val originalBottom = actionPosition[1] + view.height - (view.translationY - base)
+                if (actionPosition[0] + view.width / 2f >= rightEdge &&
+                    originalBottom > desiredBottom && originalBottom - view.height < hostTop + host.height) {
+                    // Leave unrelated controls and their native animations entirely alone.
+                    if (!xhsFloatingActionBaseTranslations.containsKey(view)) {
+                        xhsFloatingActionBaseTranslations[view] = base
                     }
-
+                    val target = base - (originalBottom - desiredBottom)
+                    if (abs(view.translationY - target) > 0.5f) view.translationY = target
                     touched += view
-
                     var ancestor = view.parent as? ViewGroup
-
-                    repeat(4) {
-
-                        ancestor?.clipChildren = false
-
-                        ancestor?.clipToPadding = false
-
-                        ancestor = ancestor?.parent as? ViewGroup
-
+                    for (i in 0 until 4) {
+                        val group = ancestor ?: break
+                        if (group.clipChildren) group.clipChildren = false
+                        if (group.clipToPadding) group.clipToPadding = false
+                        ancestor = group.parent as? ViewGroup
                     }
-
                 }
-
             }
-
             // Feed cells are business content, never floating page chrome.
-            // Do not inspect hundreds of card descendants every 200ms.
             if (view is ViewGroup && depth < 14 && !isRecyclerList(view)) {
-
-                for (index in view.childCount - 1 downTo 0) {
-
-                    stack += view.getChildAt(index) to (depth + 1)
-
-                }
-
+                for (i in 0 until view.childCount) visit(view.getChildAt(i), depth + 1)
             }
-
         }
-
-
-
-        xhsFloatingActionBaseTranslations.entries.forEach { (view, base) ->
-
-            if (view !in touched && view.isAttachedToWindow && view.translationY != base) {
-
-                view.translationY = base
-
-            }
-
+        visit(root, 0)
+        val iterator = xhsFloatingActionBaseTranslations.entries.iterator()
+        while (iterator.hasNext()) {
+            val (view, base) = iterator.next()
+            if (view in touched) continue
+            if (view.translationY != base) view.translationY = base
+            iterator.remove()
         }
-
     }
 
 

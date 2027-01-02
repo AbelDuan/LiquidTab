@@ -40,7 +40,9 @@ internal object TikTokNativeTextureFactory {
         val cache = java.io.File(context.codeCacheDir, "liquidtab-tiktok-texture.properties")
         val values = Properties()
         if (cache.isFile) runCatching { cache.inputStream().use(values::load) }
-        val binding = if (values.getProperty("identity") == identity && values.getProperty("surfaceField") != null)
+        val cached = values.getProperty("identity") == identity &&
+            listOf("factory", "method", "config", "surfaceField").all { !values.getProperty(it).isNullOrEmpty() }
+        val binding = if (cached)
             TikTokTextureContract.Binding(values.getProperty("factory"), values.getProperty("method"),
                 values.getProperty("config"), values.getProperty("surfaceField"))
         else TikTokTextureContract.inspect(paths.toTypedArray())
@@ -48,7 +50,8 @@ internal object TikTokNativeTextureFactory {
         val config = Class.forName(binary(binding.config()), false, loader)
         val player = Class.forName("com.ss.android.ugc.aweme.feed.adapter.playerview.BaseFeedPlayerView", false, loader)
         check(player.getMethod("getSurfaceHolder").returnType.isAssignableFrom(holder))
-        check(View::class.java.isAssignableFrom(holder.getMethod("getView").returnType))
+        val readView = holder.getMethod("getView")
+        check(View::class.java.isAssignableFrom(readView.returnType))
         check(holder.getMethod("getSurface").returnType == Surface::class.java)
         val factory = holder.getDeclaredMethod(binding.configMethod(), config)
         check(Modifier.isStatic(factory.modifiers) && factory.returnType == holder)
@@ -68,7 +71,7 @@ internal object TikTokNativeTextureFactory {
                 HookConfigReader.read(group.context, group.context.packageName).enabled
         }
         fun observe(value: Any?) {
-            val texture = value?.let { holder.getMethod("getView").invoke(it) } as? TextureView ?: return
+            val texture = value?.let { readView.invoke(it) } as? TextureView ?: return
             TikTokTextureHooks.observe(texture)
             TikTokVideoCenter.prepare(texture)
         }
@@ -103,6 +106,7 @@ internal object TikTokNativeTextureFactory {
             }
         })
         installed = true
+        if (cached) return
         values.clear()
         values.setProperty("identity", identity)
         values.setProperty("factory", binding.factory())

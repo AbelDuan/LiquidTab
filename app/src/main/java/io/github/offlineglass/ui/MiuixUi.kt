@@ -141,9 +141,6 @@ fun MiuixManager(
     }
     var entryTargetKey by rememberSaveable { mutableStateOf<String?>(null) }
     val detailRoute = entryTargetKey?.removePrefix("${HyperOsApps.route}/")
-    val outlineToolbar = LocalOutlineToolbar.current?.value
-    val stackPage = LocalControlCenterStackPage.current
-    val editingStack = detailRoute == SystemUiSection.SHADE.route && stackPage?.value != null
     val entryTarget = detailRoute?.let(HyperOsApps::targetForRoute)
     val scrollBehavior = MiuixScrollBehavior()
     val surfaceColor = MiuixTheme.colorScheme.surface
@@ -181,7 +178,6 @@ fun MiuixManager(
                     versionWarning = appDetail?.let { settings.mismatchedVersion(it.packageName) },
                     title = when {
                         page == ManagerPage.HOME && homeSubpage != ManagerHomeSubpage.NONE -> homeSubpage.title
-                        page == ManagerPage.APPS && editingStack -> "叠放组件"
                         page == ManagerPage.APPS && detailRoute == "mi_home/shortcut-menu" -> "长按菜单"
                         page == ManagerPage.APPS && entryTargetKey in setOf(DouyinTopChannels.SETTINGS_ROUTE, TikTokTopChannels.ROUTE) -> "选择常驻顶栏页面"
                         page == ManagerPage.APPS -> HomeParameterSection.forRoute(detailRoute)?.title
@@ -191,22 +187,18 @@ fun MiuixManager(
                     },
                     onBack = when {
                         page == ManagerPage.HOME && homeSubpage != ManagerHomeSubpage.NONE -> ({ homeSubpageName = ManagerHomeSubpage.NONE.name })
-                        page == ManagerPage.APPS && editingStack -> ({ stackPage?.value = null })
                         page == ManagerPage.APPS && entryTarget != null -> ({
                             entryTargetKey = SystemUiSection.parentRoute(entryTargetKey)
                         })
                         else -> null
                     },
-                    hint = outlineToolbar?.hint.takeIf { page == ManagerPage.APPS && detailRoute == SystemUiSection.SHADE.route && !editingStack },
-                    endPadding = if (page == ManagerPage.APPS && detailRoute == SystemUiSection.SHADE.route && !editingStack)
-                        outlineToolbar?.end ?: 16.dp else 16.dp,
                     trailingAction = {
                         if (page == ManagerPage.SETTINGS) {
                             RestoreParametersButton { restoreSettingsSliders(settings, previewActions) }
-                        } else if (page == ManagerPage.APPS && !editingStack) {
-                            if (detailRoute == SystemUiSection.SHADE.route || detailRoute == SystemUiSection.LOCKSCREEN.route) ShadeMaterialAction {
+                        } else if (page == ManagerPage.APPS) {
+                            if (detailRoute == SystemUiSection.LOCKSCREEN.route) ShadeMaterialAction {
                                 entryTargetKey = entryTargetKey?.let { "$it/material" }
-                            } else if (detailRoute == SystemUiSection.SHADE_MATERIAL.route && entryTarget != null) {
+                            } else if (detailRoute == SystemUiSection.SHADE.route && entryTarget != null) {
                                 RestoreShadeMaterialAction(entryTarget.packageName, settings, actions)
                             } else if (detailRoute == ASSISTANT_TARGET_KEY) {
                                 RestoreParametersButton(actions.restoreAssistant)
@@ -563,6 +555,14 @@ private fun MiuixApps(
                         }, insideHyperOs = true)
                     }
                 }
+            } else if (key == HyperOsApps.dialogRoute) {
+                MiuixList(padding) {
+                    item {
+                        Card(Modifier.fillMaxWidth(), allowTilt = false) {
+                            SystemDialogRows(settings, actions, miuix = true)
+                        }
+                    }
+                }
             } else {
                 val target = AppCatalog.uiTargets.firstOrNull { it.key == key.substringBefore('/') }
                 val homeSection = HomeParameterSection.forRoute(key)
@@ -571,6 +571,19 @@ private fun MiuixApps(
                     else if (key == TikTokTopChannels.ROUTE) MiuixTikTokTopChannels(target, settings, padding, actions)
                     else if (key == "mi_home/shortcut-menu") MiuixHomeMenuSettings(target, settings, padding, actions)
                     else if (homeSection != null) MiuixHomeParameters(homeSection, target, settings, padding, actions)
+                    else if (target.hyperOsSwitch != null) MiuixList(padding) {
+                        item {
+                            Card(Modifier.fillMaxWidth(), allowTilt = false) {
+                                val option = checkNotNull(target.hyperOsSwitch)
+                                SwitchPreference(
+                                    title = option.title,
+                                    summary = option.summary,
+                                    checked = HyperOsApps.isEnabled(target, settings),
+                                    onCheckedChange = { HyperOsApps.setEnabled(target, it, settings, actions) },
+                                )
+                            }
+                        }
+                    }
                     else if (key == SECURITY_KEY) MiuixList(padding) {
                         item { SidebarMaterialMenu(settings, actions) { selected, open ->
                             Card(Modifier.fillMaxWidth(), allowTilt = false) {
@@ -634,10 +647,12 @@ private fun MiuixAppList(
     MiuixList(PaddingValues(top = padding.calculateTopPadding(),
         bottom = padding.calculateBottomPadding()),
         state = listState) {
+        if (insideHyperOs) item(key = "hyperos-scope") { HyperOsScopeRow(settings, miuix = true) }
         for (section in sections) {
             items(section.apps, key = { it.packageName }) { target ->
                 val version = settings.displayVersion(target.packageName)
                 val subtitle = when {
+                    target.key == HyperOsApps.dialogRoute -> "双开选择与权限申请"
                     target.key == HyperOsApps.route -> version ?: "版本未知"
                     version != null -> version
                     target.packageName in settings.installedPackages -> "版本未知"
@@ -646,8 +661,9 @@ private fun MiuixAppList(
                 val mismatch = settings.mismatchedVersion(target.packageName) != null
                 Card(Modifier.fillMaxWidth(), allowTilt = false) {
                     ArrowPreference(
-                        title = target.displayName,
-                        summary = subtitle,
+                        title = target.managerListTitle,
+                        summary = if (target.managerListTitle == target.displayName) subtitle
+                            else managerText(target.displayName) + " · " + managerText(subtitle),
                         versionMismatch = mismatch,
                         startAction = {
                             // Keep the label column fixed, including when the version wraps.
@@ -784,6 +800,10 @@ private fun MiuixSystemUiSettings(
 ) {
     val config = settings.appConfigs[target.packageName] ?: settings.glass
     fun save(value: GlassConfig) = actions.setAppConfig(target.packageName, value)
+    if (section == SystemUiSection.VOLUME) {
+        SystemUiVolumePage(config, padding, miuix = true, save = ::save)
+        return
+    }
     if (section == SystemUiSection.LOCKSCREEN) {
         LockScreenEditor(config, padding, miuix = true, settings = settings, save = ::save)
         return
@@ -795,9 +815,9 @@ private fun MiuixSystemUiSettings(
     if (section == SystemUiSection.GESTURE_HINT) {
         MiuixList(padding) {
             item {
-                Card { SwitchPreference(title = "自动隐藏", summary = "关闭后在应用内持续显示，桌面和最近任务仍隐藏。", checked = config.gestureHintAutoHide, onCheckedChange = { save(config.copy(gestureHintAutoHide = it)) }) }
+                Card { GestureHintModeRow(settings, config, MiuixTheme.colorScheme.onSurface, ::save) }
             }
-            item {
+            if (config.gestureHintMode.supportsWindowFollow) item {
                 Card { SwitchPreference(title = "跟随窗口", summary = "提示线随应用窗口移动，关闭后使用系统原生动效",
                     checked = config.gestureHintFollowWindow, onCheckedChange = { save(config.copy(gestureHintFollowWindow = it)) }) }
             }
@@ -807,24 +827,10 @@ private fun MiuixSystemUiSettings(
     if (section == null || section == SystemUiSection.ISLAND) {
         MiuixList(padding) {
             if (section == null) {
-                items(SystemUiSection.entries.filter { SystemUiSection.parentRoute(it.route) == "systemui" }, key = { it.route }) { feature ->
+                item {
                     Card(Modifier.fillMaxWidth(), allowTilt = false) {
-                        ArrowPreference(
-                            title = feature.title,
-                            summary = feature.summary,
-                            endActions = {
-                                if (feature.hasSwitch) ManagerStyleSwitch(
-                                    checked = feature.enabled(config),
-                                    onCheckedChange = { save(feature.update(config, it)) },
-                                )
-                            },
-                            onClick = { onNavigate(feature.route) },
-                        )
+                        SystemUiFeatureRows(config, ::save, onNavigate, miuix = true)
                     }
-                }
-                item(key = "systemui_glasmio_curve") {
-                    Card { SwitchPreference(title = "glasmio连续曲线", summary = "统一锁屏、侧边音量条、控制中心和通知中心的圆角",
-                        checked = config.systemUiGlasmioCurve, onCheckedChange = { save(config.copy(systemUiGlasmioCurve = it)) }) }
                 }
                 if (io.github.offlineglass.BuildConfig.DEBUG_FUSION_TWO_ROWS) item {
                     ManagerSliderGroup {
@@ -862,74 +868,56 @@ private fun MiuixSystemUiSettings(
         return
     }
     if (section == SystemUiSection.SHADE) {
-        ControlCenterOutlineEditor(config, padding, settings, ::save)
-        return
-    }
-    if (section == SystemUiSection.SHADE_MATERIAL) {
+        val maximum = if (config.usesShadeLiquidGlass)
+            io.github.offlineglass.hook.adapters.systemui.rememberSystemUiNativeBlurMaximum() else 0
         MiuixList(padding) {
+            item { ShadeEditorNotice() }
             item {
-                Card {
-                    ArrowPreference(
-                        title = "液态玻璃",
-                        summary = "调节模糊与折射",
-                        onClick = { onNavigate(SystemUiSection.SHADE_LIQUID.route) },
-                        endActions = {
-                            ManagerStyleSwitch(checked = config.usesShadeLiquidGlass,
-                                onCheckedChange = { save(config.copy(systemUiShadeEnabled = it, systemUiShadeSoftGlass = !it)) })
-                        },
-                    )
-                    SwitchPreference(title = "原生材质", summary = "使用系统原生材质。", checked = !config.usesShadeLiquidGlass, onCheckedChange = { save(config.copy(systemUiShadeSoftGlass = it, systemUiShadeEnabled = !it)) })
+                ShadeMaterialMenu(settings, config, ::save) { selected, open ->
+                    Card(Modifier.fillMaxWidth()) {
+                        ArrowPreference(title = "材质", summary = selected, onClick = open)
+                    }
                 }
             }
             item {
-                ManagerSliderGroup {
+                ManagerGroupHeading("材质") {
+                    ManagerCardTitle("材质", Modifier.padding(start = 18.dp, top = 2.dp))
+                }
+                Card(Modifier.fillMaxWidth()) {
                     MiuixEffectSlider("通知卡片圆角大小", config.systemUiNotificationCornerPercent, 0f..200f,
-                        detents = listOf(SliderDetent(120f, "120%")), valueSuffix = "%") {
+                        inCard = true, detents = listOf(SliderDetent(120f, "120%")), valueSuffix = "%") {
                         save(config.copy(systemUiNotificationCornerPercent = it))
                     }
-                }
-            }
-        }
-        return
-    }
-    if (section == SystemUiSection.SHADE_LIQUID) {
-        val maximum = io.github.offlineglass.hook.adapters.systemui.rememberSystemUiNativeBlurMaximum()
-        MiuixList(padding) {
-            if (!config.usesShadeLiquidGlass) {
-                item { Text("开启液态玻璃后可调节模糊与折射。", Modifier.padding(16.dp)) }
-                return@MiuixList
-            }
-            item {
-                if (maximum > 0) ManagerSliderGroup {
-                    MiuixEffectSlider("背景模糊半径\n0 关闭模糊；原生上限 $maximum px。松手后自动保存并生效。",
-                        maximum * config.systemUiBlurFraction, 0f..maximum.toFloat(), detents = listOf(SliderDetent(minOf(30, maximum).toFloat(), "${minOf(30, maximum)} px")),
-                        valueFormatter = ::formatSystemUiButtonBlurPx) {
-                        actions.setAppConfig(target.packageName, config.copy(systemUiBlurFraction =
-                            io.github.offlineglass.hook.adapters.systemui.systemUiBlurFractionAtRadius(it, maximum)))
+                    MiuixEffectSlider("高光强度", config.systemUiShadeHighlight.toFloat(),
+                        0f..100f, inCard = true, detents = listOf(SliderDetent(50f, "50%")), valueFormatter = { "${it.roundToInt()}%" }) {
+                        save(config.copy(systemUiShadeHighlight = it.roundToInt()))
                     }
-                } else Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(20.dp)) {
-                        ManagerCardTitle("背景模糊半径")
-                        ManagerCardDescription("等待系统报告原生上限，请先展开一次通知或控制中心。")
-                    }
-                }
-            }
-            item {
-                ManagerSliderGroup {
-                    MiuixEffectSlider("背景缩放幅度", config.systemUiShadeBackgroundScalePercent.toFloat(),
-                        0f..100f, detents = listOf(SliderDetent(15f, "15%")), valueFormatter = { "${it.roundToInt()}%" }) {
-                        save(config.copy(systemUiShadeBackgroundScalePercent = it.roundToInt()))
-                    }
-                    MiuixEffectSlider("背景混色强度", config.systemUiShadeBackgroundBlendPercent.toFloat(),
-                        0f..100f, detents = listOf(SliderDetent(100f, "100%")), valueFormatter = { "${it.roundToInt()}%" }) {
-                        save(config.copy(systemUiShadeBackgroundBlendPercent = it.roundToInt()))
-                    }
-                    MiuixEffectSlider("液态玻璃折射强度", config.systemUiShadeGlassStrength * 100f, 0f..(GlassConfig.MAX_SHADE_STRENGTH * 100f), detents = listOf(SliderDetent(300f, "300%")), valueSuffix = "%") {
-                        actions.setAppConfig(target.packageName, config.copy(systemUiShadeGlassStrength = it / 100f))
-                    }
-                    MiuixEffectSlider("液态玻璃折射范围", config.systemUiShadeRefractionRange * 100f,
-                        0f..(GlassConfig.MAX_SHADE_RANGE * 100f), detents = listOf(SliderDetent(170f, "170%")), valueSuffix = "%") {
-                        save(config.copy(systemUiShadeRefractionRange = it / 100f))
+                    if (config.usesShadeLiquidGlass) {
+                        if (maximum > 0) {
+                            MiuixEffectSlider("背景模糊半径\n0 关闭模糊；原生上限 $maximum px。松手后自动保存并生效。",
+                                maximum * config.systemUiBlurFraction, 0f..maximum.toFloat(), inCard = true, detents = listOf(SliderDetent(minOf(30, maximum).toFloat(), "${minOf(30, maximum)} px")),
+                                valueFormatter = ::formatSystemUiButtonBlurPx) {
+                                save(config.copy(systemUiBlurFraction =
+                                    io.github.offlineglass.hook.adapters.systemui.systemUiBlurFractionAtRadius(it, maximum)))
+                            }
+                        } else {
+                            Text("等待系统报告原生模糊上限，请先展开一次通知或控制中心。", Modifier.padding(16.dp))
+                        }
+                        MiuixEffectSlider("背景缩放幅度", config.systemUiShadeBackgroundScalePercent.toFloat(),
+                            0f..100f, inCard = true, detents = listOf(SliderDetent(15f, "15%")), valueFormatter = { "${it.roundToInt()}%" }) {
+                            save(config.copy(systemUiShadeBackgroundScalePercent = it.roundToInt()))
+                        }
+                        MiuixEffectSlider("背景混色强度", config.systemUiShadeBackgroundBlendPercent.toFloat(),
+                            0f..100f, inCard = true, detents = listOf(SliderDetent(100f, "100%")), valueFormatter = { "${it.roundToInt()}%" }) {
+                            save(config.copy(systemUiShadeBackgroundBlendPercent = it.roundToInt()))
+                        }
+                        MiuixEffectSlider("液态玻璃折射强度", config.systemUiShadeGlassStrength * 100f, 0f..(GlassConfig.MAX_SHADE_STRENGTH * 100f), inCard = true, detents = listOf(SliderDetent(300f, "300%")), valueSuffix = "%") {
+                            save(config.copy(systemUiShadeGlassStrength = it / 100f))
+                        }
+                        MiuixEffectSlider("液态玻璃折射范围", config.systemUiShadeRefractionRange * 100f,
+                            0f..(GlassConfig.MAX_SHADE_RANGE * 100f), inCard = true, detents = listOf(SliderDetent(170f, "170%")), valueSuffix = "%") {
+                            save(config.copy(systemUiShadeRefractionRange = it / 100f))
+                        }
                     }
                 }
             }
@@ -998,15 +986,25 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
     val labels = if (target.key == "spotify") emptyList() else entryLabels(target.key, settings)
     val toggleIndices = labels.indices.filter { labels[it].isNotBlank() }
     MiuixList(padding) {
+        @Composable
+        fun VideoFillSwitch() {
+            SwitchPreference(
+                title = "拉伸填充全屏",
+                summary = "将 9:16 及更修长的竖屏视频等比放大至全屏，左右可能裁切。重新进入视频后生效。",
+                checked = config.tallVideoFill,
+                onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(tallVideoFill = it)) },
+            )
+        }
         if (isXhs) {
             item {
                 ManagerGroupHeading("拓展功能") {
                     ManagerCardTitle("拓展功能", Modifier.padding(start = 18.dp, top = 2.dp))
                 }
-                ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->
-                    Card(Modifier.fillMaxWidth()) {
+                Card(Modifier.fillMaxWidth()) {
+                    ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->
                         ArrowPreference(title = "独立快捷键", summary = selected, onClick = openMenu)
                     }
+                    VideoFillSwitch()
                 }
             }
         }
@@ -1020,6 +1018,7 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                         ArrowPreference(title = "独立快捷键", summary = selected, onClick = openMenu)
                     }
                     val international = target.key == "bilibili_in"
+                    if (!international) VideoFillSwitch()
                     val ambient = if (international) config.bilibiliInVideoAmbient else config.bilibiliVideoAmbient
                     val summary = if (international) "实验性：以低频画面取样生成柔和模糊背景，保留系统状态栏图标；默认关闭。"
                         else "以低频画面取样生成柔和模糊背景，保留系统状态栏图标；默认关闭。"
@@ -1033,32 +1032,8 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
         }
         if (target.key == "mi_home") {
             item {
-                Card(Modifier.fillMaxWidth()) {
-                    ArrowPreference(title = "长按菜单",
-                        summary = "菜单模糊、底色与桌面背景效果",
-                        onClick = { onNavigate("mi_home/shortcut-menu") })
-                }
-            }
-            item {
-                HomeMaterialMenu(settings, config, actions) { selected, open ->
-                    Card(Modifier.fillMaxWidth()) {
-                        ArrowPreference(title = "材质", summary = selected, onClick = open)
-                    }
-                }
-            }
-            for (section in HomeParameterSection.entries) {
-                if (section == HomeParameterSection.MATERIAL && !config.homeLiquidGlassEnabled) continue
-                item(key = section.route) {
-                    Card(Modifier.fillMaxWidth()) {
-                        if (section == HomeParameterSection.DOCK) {
-                            ArrowPreference(title = section.title, onClick = { onNavigate(section.route) },
-                                endActions = {
-                                    ManagerStyleSwitch(checked = config.homeDockEnabled, onCheckedChange = {
-                                        actions.setAppConfig(target.packageName, config.copy(homeDockEnabled = it))
-                                    })
-                                })
-                        } else ArrowPreference(title = section.title, onClick = { onNavigate(section.route) })
-                    }
+                Card(Modifier.fillMaxWidth(), allowTilt = false) {
+                    LauncherFeatureRows(settings, config, actions, onNavigate, miuix = true)
                 }
             }
         }
@@ -1102,11 +1077,12 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                         ArrowPreference(title = "独立快捷键", summary = selected, onClick = openMenu)
                     }
                     SwitchPreference(
-                        title = "竖屏视频上下铺满（实验）",
-                        summary = "对 9:16 及更修长的视频等比缩放至屏幕上下边界，可能裁切左右；关闭恢复完整居中。切换后重新进入视频生效。",
-                        checked = config.tiktokTallVideoFill,
-                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(tiktokTallVideoFill = it)) },
+                        title = "按键横向布局",
+                        summary = "将视频右侧按键横排到底栏上方，随底栏一起折叠",
+                        checked = config.horizontalFeedActions,
+                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(horizontalFeedActions = it)) },
                     )
+                    VideoFillSwitch()
                     ManagerSliderGroup {
                         if (config.feedScrollCollapse) {
                             MiuixEffectSlider("底栏折叠等待时长", config.douyinCollapseSeconds.toFloat(),
@@ -1130,6 +1106,12 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                     ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->
                         ArrowPreference(title = "独立快捷键", summary = selected, onClick = openMenu)
                     }
+                    SwitchPreference(
+                        title = "按键横向布局",
+                        summary = "将视频右侧按键横排到底栏上方，随底栏一起折叠",
+                        checked = config.horizontalFeedActions,
+                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(horizontalFeedActions = it)) },
+                    )
                     ManagerSliderGroup {
                         if (config.feedScrollCollapse) {
                             MiuixEffectSlider("首页底栏折叠等待时长", config.hongguoCollapseSeconds.toFloat(),
@@ -1154,6 +1136,13 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                     ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->
                         ArrowPreference(title = "独立快捷键", summary = selected, onClick = openMenu)
                     }
+                    VideoFillSwitch()
+                    SwitchPreference(
+                        title = "按键横向布局",
+                        summary = "将视频右侧按键横排到底栏上方，随底栏一起折叠",
+                        checked = config.horizontalFeedActions,
+                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(horizontalFeedActions = it)) },
+                    )
                     ManagerSliderGroup {
                         if (config.feedScrollCollapse) {
                             MiuixEffectSlider("底栏折叠等待时长", config.douyinCollapseSeconds.toFloat(),
@@ -1170,7 +1159,7 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
         }
         if (target.key in shortcutMenuTargets) {
             item {
-                if (target.key in setOf("xianyu", "wechat")) {
+                if (target.key in setOf("xianyu", "wechat", "reddit")) {
                     ManagerGroupHeading("拓展功能") {
                         ManagerCardTitle("拓展功能", Modifier.padding(start = 18.dp, top = 2.dp))
                     }
@@ -1270,7 +1259,7 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
             item {
                 Text("请先打开知乎主页，读取实际底栏后再设置入口开关。", modifier = Modifier.padding(20.dp))
             }
-        } else if ((labels.isNotEmpty() || target.key in setOf("hongguo", "weread", "fanqie")) && target.key != "meituan_main") {
+        } else if ((labels.isNotEmpty() || target.key in setOf("hongguo", "weread", "fanqie", "reddit")) && target.key != "meituan_main") {
             item {
                 ManagerGroupHeading("页面开关") { ManagerCardTitle("页面开关", Modifier.padding(start = 18.dp, top = 2.dp)) }
                 if (toggleIndices.isEmpty()) {
@@ -1504,6 +1493,7 @@ private fun MiuixSettings(settings: ManagerSettings, padding: PaddingValues, act
                     checked = settings.dynamicColor,
                     onCheckedChange = actions.setDynamicColor,
                 )
+                LauncherIconSwitch(miuix = true)
                 MiuixBottomBarGeometrySliders(settings, actions)
             }
         }

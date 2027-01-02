@@ -1,6 +1,8 @@
 package io.github.offlineglass.hook.adapters.xhs
 
 import android.content.Context
+import android.content.res.Resources
+import android.system.Os
 import io.github.offlineglass.hook.glasmio.GlasmioContext
 import io.github.offlineglass.hook.glasmio.GlasmioWindow
 import android.view.View
@@ -82,25 +84,61 @@ internal class XhsGlasmio(
             window.focusChanged(focused)
             lifecycle.currentState = if (focused) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
             if (focused) {
+                val rebound = nativeScene.windowReady()
                 restoreWindowScene()
                 refreshTheme()
-                source.rebind()
+                if (!rebound) source.rebind()
             }
         }
     }
-    private val lens = mutableStateOf(ChannelLens(0f, 1f, 0f))
-    fun channelLens(center: Float, width: Float, press: Float) {
-        lens.value = ChannelLens(center, width, press)
+    // Shared surfaces and XHS buttons use this renderer too. Only the XHS
+    // tab row needs page state, glyphs, insets and the two fold endpoints.
+    private class HomeTabs(var geometryConfig: GlassConfig, initial: XhsGlasmioGeometry) {
+        var geometry by mutableStateOf(initial)
+        var measuredInsets: WindowInsets? = null
+        var measuredDensity = 0f
+        val collapseProgress = mutableFloatStateOf(0f)
+        var selected by mutableIntStateOf(0)
+        var pendingPage by mutableStateOf<Int?>(null)
+        val selectionTimeout = Runnable { pendingPage = null }
+        var icons by mutableStateOf<Map<Int, ImageBitmap>>(emptyMap())
+        var iconOnly by mutableStateOf(false)
+        var entryOrder by mutableStateOf("")
+        var hiddenPages by mutableIntStateOf(0)
+        var detachedPublish by mutableStateOf(false)
+        var detachedSearch by mutableStateOf(false)
+        val publish = GlasmioTabItem(2, "发布", SfSymbol.Sparkles)
+        val pages = listOf(
+            GlasmioTabItem(0, "首页", SfSymbol.House),
+            GlasmioTabItem(1, "市集", SfSymbol.Safari),
+            publish,
+            GlasmioTabItem(3, "消息", SfSymbol.Heart),
+            GlasmioTabItem(4, "我", SfSymbol.PersonFilled),
+        )
+        val searchItem = GlasmioTabItem(XhsSearch.INDEX, "搜索", SfSymbol.Search)
     }
-    private var selected by mutableIntStateOf(0)
-    private var pendingPage by mutableStateOf<Int?>(null)
-    private val selectionTimeout = Runnable { pendingPage = null }
-    private var iconOnly by mutableStateOf(false)
-    private fun choose(index: Int) {
-        clearPendingPage()
-        if (index != 2 && index != XhsSearch.INDEX && index != selected) {
-            pendingPage = index
 
+    private val tabs = if (shared == null && buttons == null && topAction == null && !channel) {
+        val config = (host as? io.github.offlineglass.hook.GlassHostLayout)?.config ?: GlassConfig()
+        HomeTabs(config, measureGeometry(config))
+    } else null
+    private val lens = if (channel && shared == null) mutableStateOf(ChannelLens(0f, 1f, 0f)) else null
+
+    internal fun enableLensOverscan() {
+        nativeScene.isolateInput((18f * host.resources.displayMetrics.density).roundToInt())
+        nativeScene.invalidateInput()
+        source.rebind()
+    }
+
+    fun channelLens(target: ChannelLens) {
+        lens?.value = target
+    }
+
+    private fun choose(index: Int) {
+        val row = tabs ?: return
+        clearPendingPage()
+        if (index != 2 && index != XhsSearch.INDEX && index != row.selected) {
+            row.pendingPage = index
         }
         select(index)
         if ((host as? io.github.offlineglass.hook.GlassHostLayout)?.glasmioColdRequest?.value == null)
@@ -108,15 +146,21 @@ internal class XhsGlasmio(
     }
 
     fun awaitPageConfirmation() {
-        if (pendingPage != null) view.postDelayed(selectionTimeout, 300L)
+        val row = tabs ?: return
+        if (row.pendingPage != null) view.postDelayed(row.selectionTimeout, 300L)
     }
 
     fun clearPendingPage() {
-        view.removeCallbacks(selectionTimeout)
-        pendingPage = null
+        val row = tabs ?: return
+        view.removeCallbacks(row.selectionTimeout)
+        row.pendingPage = null
     }
 
-    private val source = SceneRefresh(host)
+    // Video controls have a dedicated plate. For the home and note chrome only
+    // the existing native draw pass may paint glass or determine layout.
+    private val canvasLayer = if (host is XhsNoteButtons) null else XhsCanvasLayer(host)
+
+    private val source = SceneRefresh(host, canvasLayer)
     private val nativeScene = GlasmioScene(host, drawScene) { source.rebind() }
     private var darkTheme by mutableStateOf(shared?.dark ?: XhsTopTheme.dark(host.context))
     val isDarkTheme get() = darkTheme
@@ -132,53 +176,29 @@ internal class XhsGlasmio(
     }
     private var wasLive = false
     private var lastScene = Long.MIN_VALUE
-    private val collapseProgress = mutableFloatStateOf(0f)
     var expand: () -> Unit = {}
-    private var geometryConfig = GlassConfig()
-    private var geometry by mutableStateOf(measureGeometry(geometryConfig))
 
     fun setCollapseProgress(progress: Float) {
-        collapseProgress.floatValue = progress
+        tabs?.collapseProgress?.floatValue = progress
     }
-
-    private var measuredInsets: WindowInsets? = null
-    private var measuredDensity = 0f
 
     fun setGeometry(config: GlassConfig) {
-        measuredDensity = 0f
-        geometryConfig = config
-        layoutHost()
+        val row = tabs ?: return
+        row.measuredDensity = 0f
+        row.geometryConfig = config
+        row.layoutHost()
     }
-    private var icons by mutableStateOf<Map<Int, ImageBitmap>>(emptyMap())
+
     private val scroll = ViewTreeObserver.OnScrollChangedListener {
-        if (active && host.isShown && host.windowVisibility == android.view.View.VISIBLE) {
-            nativeScene.onScroll()
-            if (shared != null) nativeScene.invalidateInput()
-            // Scroll can precede the first dirty child, including after returning
-            // from a detail page. Coalesce with pre-draw, but record the live source.
-            source.refresh()
+        if (active && host.isShown && host.windowVisibility == android.view.View.VISIBLE && nativeScene.onScroll()) {
+            val inputOnly = shared != null && wasLive && nativeScene.canRefreshInput() &&
+                (host as? io.github.offlineglass.hook.GlassHostLayout)?.hasLiveSharedInput() == true
+            if (shared != null) nativeScene.invalidateInput(inputOnly)
+            source.refresh(inputOnly)
         }
     }
-    private var entryOrder by mutableStateOf("")
-    private var hiddenPages by mutableIntStateOf(0)
-    private var detachedPublish by mutableStateOf(false)
-    private var detachedSearch by mutableStateOf(false)
-    private val publish = GlasmioTabItem(2, "发布", SfSymbol.Sparkles)
-    private val pages = buildList {
-        add(GlasmioTabItem(0, "首页", SfSymbol.House))
-        add(GlasmioTabItem(1, "市集", SfSymbol.Safari))
-        add(publish)
-        add(GlasmioTabItem(3, "消息", SfSymbol.Heart))
-        add(GlasmioTabItem(4, "我", SfSymbol.PersonFilled))
-    }
-    private val searchItem = GlasmioTabItem(XhsSearch.INDEX, "搜索", SfSymbol.Search)
     val view = ComposeView(GlasmioContext(host.context))
-    // Video controls have a dedicated plate. For the home and note chrome only
-    // the existing native draw pass may paint glass or determine layout.
-    private val canvasLayer = if (host is XhsNoteButtons) null else XhsCanvasLayer(host)
-
     private fun restoreWindowScene() {
-        nativeScene.windowReady()
         val plate = host as? io.github.offlineglass.hook.GlassHostLayout ?: return
         plate.invalidateLiveSceneOnReturn()
         // Focus return already rebinds the live source. Retain the mounted
@@ -198,11 +218,11 @@ internal class XhsGlasmio(
     }
 
     init {
-        if (shared != null) {
+        if (shared != null || channel) {
             // Only tab lenses grow beyond both edges while pressed. Other controls
             // keep their small original offscreen allocation.
             val navigation = (host as? io.github.offlineglass.hook.GlassHostLayout)?.sharedNavigation == true
-            nativeScene.isolateInput(if (navigation) (18f * host.resources.displayMetrics.density).roundToInt() else 0)
+            nativeScene.isolateInput(if (navigation || channel) (18f * host.resources.displayMetrics.density).roundToInt() else 0)
         }
         XhsGlassFace.listen(host.context)
         XhsGlasmioOptics.prepare(host.context)
@@ -301,51 +321,52 @@ internal class XhsGlasmio(
                         ) {}
                         return@GlasmioBackdropProvider
                     }
-                    if (channel) {
+                    if (lens != null) {
                         XhsChannelGlass(scene, lens)
                         return@GlasmioBackdropProvider
                     }
+                    val row = tabs ?: return@GlasmioBackdropProvider
                     val localDensity = LocalDensity.current
-                    val barHeight = with(localDensity) { geometry.height.toDp() }
+                    val barHeight = with(localDensity) { row.geometry.height.toDp() }
                     val layout = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .offset {
-                            IntOffset(0, geometry.hostGap - geometry.bottomAt(collapseProgress.floatValue))
+                            IntOffset(0, row.geometry.hostGap - row.geometry.bottomAt(row.collapseProgress.floatValue))
                         }
                         .layout { measurable, constraints ->
-                            val margin = geometry.sideAt(collapseProgress.floatValue)
+                            val margin = row.geometry.sideAt(row.collapseProgress.floatValue)
                                 .coerceIn(0, (constraints.maxWidth - 1).coerceAtLeast(0) / 2)
                             val child = measurable.measure(constraints.offset(horizontal = -margin * 2))
                             layout(child.width + margin * 2, child.height) { child.placeRelative(margin, 0) }
                         }
-                    val visible = remember(hiddenPages, entryOrder) {
-                        val ids = pages.indices.filter { hiddenPages and (1 shl pages[it].key) == 0 }
-                        io.github.offlineglass.config.orderedEntries(ids, entryOrder).map(pages::get)
+                    val visible = remember(row.hiddenPages, row.entryOrder) {
+                        val ids = row.pages.indices.filter { row.hiddenPages and (1 shl row.pages[it].key) == 0 }
+                        io.github.offlineglass.config.orderedEntries(ids, row.entryOrder).map(row.pages::get)
                     }
                     val shortcut = when {
-                        detachedSearch -> searchItem
-                        detachedPublish && publish in visible -> publish
+                        row.detachedSearch -> row.searchItem
+                        row.detachedPublish && row.publish in visible -> row.publish
                         else -> null
                     }
-                    val entries = if (shortcut == publish) visible - publish else visible
-                    if (entries.none { it != publish }) return@GlasmioBackdropProvider
+                    val entries = if (shortcut == row.publish) visible - row.publish else visible
+                    if (entries.none { it != row.publish }) return@GlasmioBackdropProvider
                     CompositionLocalProvider(
-                        LocalXhsIcon provides { icons[it] },
-                        LocalXhsIconOnly provides iconOnly,
+                        LocalXhsIcon provides { row.icons[it] },
+                        LocalXhsIconOnly provides row.iconOnly,
                         LocalXhsBarHeight provides barHeight,
                     ) {
                         if (shortcut != null) {
                             XhsNavigationWithTrailingItem(
-                                items = entries, trailingItem = shortcut, selectedKey = pendingPage ?: selected,
+                                items = entries, trailingItem = shortcut, selectedKey = row.pendingPage ?: row.selected,
                                 onSelected = ::choose, onReselect = ::choose, onExpand = expand,
-                                compactProgress = collapseProgress, modifier = layout,
+                                compactProgress = row.collapseProgress, modifier = layout,
                             )
                         } else {
                             XhsNavigationBar(
-                                items = entries, selectedKey = pendingPage ?: selected, onSelected = ::choose,
+                                items = entries, selectedKey = row.pendingPage ?: row.selected, onSelected = ::choose,
                                 onReselect = ::choose, onExpand = expand,
-                                compactProgress = collapseProgress,
+                                compactProgress = row.collapseProgress,
                                 compactSize = io.github.neoruaa.glasmio.ui.CompactBottomControlSize,
                                 modifier = layout,
                             )
@@ -357,34 +378,38 @@ internal class XhsGlasmio(
     }
 
     fun update(page: Int, artwork: Map<Int, ImageBitmap>, config: GlassConfig) {
-        iconOnly = config.bottomBarIconOnly
-        entryOrder = config.entryOrder
-        hiddenPages = config.hiddenMask
-        detachedPublish = config.detachedPublish
-        detachedSearch = config.xhsDetachedSearch && XhsSearch.available
-        pendingPage?.let { if (hiddenPages and (1 shl it) != 0) clearPendingPage() }
-        icons = artwork
-        if (pendingPage == page) clearPendingPage()
-        if (selected != page) {
-            selected = page
+        val row = tabs ?: return
+        row.iconOnly = config.bottomBarIconOnly
+        row.entryOrder = config.entryOrder
+        row.hiddenPages = config.hiddenMask
+        row.detachedPublish = config.detachedPublish
+        row.detachedSearch = config.xhsDetachedSearch && XhsSearch.available
+        row.pendingPage?.let { if (row.hiddenPages and (1 shl it) != 0) clearPendingPage() }
+        row.icons = artwork
+        if (row.pendingPage == page) clearPendingPage()
+        if (row.selected != page) {
+            row.selected = page
             source.refresh()
         }
-        layoutHost()
+        row.layoutHost()
     }
 
     // Called after capture. A retained node can change pixels without changing
     // identity, and software captures can overwrite the same bitmap in place.
+    val presentingSnapshot: Boolean get() = active && !disposed && nativeScene.presentingSnapshot
     fun refreshTexture() {
         if (active && !disposed) source.refresh()
     }
 
-    fun sceneReady(live: Boolean, signature: Long, changed: Boolean, retained: Boolean = false) {
+    fun sceneReady(live: Boolean, signature: Long, changed: Boolean, retained: Boolean = false,
+                   inputOnly: Boolean = false) {
         if (!active || disposed) return
         val rebound = live != wasLive || signature != lastScene
         if (rebound || changed) {
             val reuse = retained && !rebound
-            if (!reuse && shared != null) nativeScene.invalidateInput()
-            source.refresh(reuse)
+            val bridge = !rebound && inputOnly && shared != null && nativeScene.canRefreshInput()
+            if (!reuse && shared != null) nativeScene.invalidateInput(bridge)
+            source.refresh(reuse || bridge)
         }
         wasLive = live
         lastScene = signature
@@ -405,7 +430,7 @@ internal class XhsGlasmio(
         )
     }
 
-    private fun layoutHost() {
+    private fun HomeTabs.layoutHost() {
         val lp = host.layoutParams as? FrameLayout.LayoutParams ?: return
         val density = host.resources.displayMetrics.density
         val insets = host.rootWindowInsets
@@ -459,7 +484,7 @@ internal data class XhsGlasmioGeometry(
 // Invalidate just the source layer during pre-draw. Glasmio notifies all its
 // consumers when layerBackdrop records, including the detached control and lens.
 // A snapshot write here would defer the notification to another frame.
-private class SceneRefresh(private val owner: android.view.View) : ModifierNodeElement<SceneRefresh.Node>() {
+private class SceneRefresh(private val owner: android.view.View, private val layer: XhsCanvasLayer?) : ModifierNodeElement<SceneRefresh.Node>() {
     private var attached: Node? = null
     val observers = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
     private var queued = false
@@ -482,15 +507,23 @@ private class SceneRefresh(private val owner: android.view.View) : ModifierNodeE
             val now = owner.drawingTime
             if (now > 0L && now == notifiedAt) return
             notifiedAt = now
-            observers.forEach { it() }
+            notifyLayer(null)
             return
         }
         queued = true
-        node.invalidateDraw()
-        // A consumer may have already been scheduled before layerBackdrop records.
-        // Drop its retained input signature in the same traversal as the source.
-        // The normal post-record notification still covers first layout/rebind.
-        if (owner.isShown) observers.forEach { it() }
+        notifyLayer(node)
+    }
+
+    // Every observer must drop its own optical cache. Only identical synchronous
+    // invalidations at the boundary of the single Compose child can be merged.
+    private fun notifyLayer(source: Node?) {
+        layer?.beginRefresh()
+        try {
+            source?.invalidateDraw()
+            if (source == null || owner.isShown) observers.forEach { it() }
+        } finally {
+            layer?.endRefresh()
+        }
     }
     override fun create() = Node()
     override fun update(node: Node) = Unit
@@ -519,13 +552,44 @@ private class SceneRefresh(private val owner: android.view.View) : ModifierNodeE
 // Glasmio checks its library once, on first use. A module loaded from DEX can
 // have no native search directory even though its installed APK contains the
 // matching contour solver. Only extend the module loader, never the app loader.
-private object XhsGlasmioOptics {
+internal object XhsGlasmioOptics {
     private const val LIB = "glasmio_liquid_menu_sdf"
-    private var checked = false
+    private val checked = java.util.concurrent.atomic.AtomicBoolean()
+    @Volatile private var prefetchedDirectory: String? = null
 
+    private fun supportedAbis() = if (android.os.Process.is64Bit()) android.os.Build.SUPPORTED_64_BIT_ABIS
+        else android.os.Build.SUPPORTED_32_BIT_ABIS
+
+    // The resource manager already opened the APK. openNonAssetFd accepts
+    // uncompressed entries only. Verify the descriptor belongs to the exact
+    // module APK, since an AssetManager can also contain splits and overlays.
+    fun prefetch(context: Context, resources: Resources) {
+        if (checked.get()) return
+        runCatching {
+            val loader = XhsGlasmioOptics::class.java.classLoader
+            if (loader !is dalvik.system.BaseDexClassLoader || loader === context.classLoader ||
+                loader.findLibrary(LIB) != null) return
+            val apk = XposedBridge.framework().moduleApplicationInfo.sourceDir
+            val source = Os.stat(apk)
+            for (abi in supportedAbis()) {
+                if (checked.get()) return
+                val descriptor = try {
+                    resources.assets.openNonAssetFd("lib/$abi/${System.mapLibraryName(LIB)}")
+                } catch (_: java.io.IOException) { continue }
+                descriptor.use {
+                    val file = Os.fstat(it.fileDescriptor)
+                    if (file.st_dev == source.st_dev && file.st_ino == source.st_ino)
+                        prefetchedDirectory = "$apk!/lib/$abi"
+                }
+                return
+            }
+        }
+    }
+
+    // Only the first real UI consumer may modify the module loader or initialize
+    // the native solver. An unfinished or failed prefetch never delays that path.
     fun prepare(context: Context) {
-        if (checked) return
-        checked = true
+        if (!checked.compareAndSet(false, true)) return
         val loader = io.github.neoruaa.glasmio.glass.LiquidMenuNativeField::class.java.classLoader
         if (loader !is dalvik.system.BaseDexClassLoader || loader === context.classLoader ||
             loader !== XhsGlasmio::class.java.classLoader) return
@@ -533,13 +597,12 @@ private object XhsGlasmioOptics {
             if (loader.findLibrary(LIB) == null) {
                 val apk = runCatching { XposedBridge.framework().moduleApplicationInfo.sourceDir }
                     .getOrElse { context.packageManager.getApplicationInfo("io.github.offlineglass", 0).sourceDir }
-                val abi = if (android.os.Process.is64Bit()) android.os.Build.SUPPORTED_64_BIT_ABIS
-                    else android.os.Build.SUPPORTED_32_BIT_ABIS
-                val directory = java.util.zip.ZipFile(apk).use { zip ->
-                    abi.firstOrNull {
-                        zip.getEntry("lib/$it/${System.mapLibraryName(LIB)}")?.method == java.util.zip.ZipEntry.STORED
-                    }?.let { "$apk!/lib/$it" }
-                } ?: return@runCatching false
+                val directory = prefetchedDirectory?.takeIf { it.startsWith("$apk!/lib/") }
+                    ?: java.util.zip.ZipFile(apk).use { zip ->
+                        supportedAbis().firstOrNull {
+                            zip.getEntry("lib/$it/${System.mapLibraryName(LIB)}")?.method == java.util.zip.ZipEntry.STORED
+                        }?.let { "$apk!/lib/$it" }
+                    } ?: return@runCatching false
                 org.lsposed.hiddenapibypass.HiddenApiBypass.invoke(
                     dalvik.system.BaseDexClassLoader::class.java, loader, "addNativePath", listOf(directory),
                 )

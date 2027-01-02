@@ -149,12 +149,12 @@ extern "C" __attribute__((visibility("default"))) bool mi_home_guard_protect_tar
 extern "C" __attribute__((visibility("default"))) uintptr_t mi_home_bridge_target(){return ready?reclaim_entry:0;}
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_bridge_status(){return (__atomic_load_n(&calls,__ATOMIC_RELAXED)<<8)|(ready?1:0)|(enabled?2:0);}
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_bridge_metrics(){return __atomic_load_n(&skipped,__ATOMIC_RELAXED);}
-// Called by the verified Dock adapter before it publishes any branch patches.
+// Batch-register validated launcher offsets for Dock and folder layout before publication.
 // Synchronize with reclaim so an older call cannot discard a newly patched page
 // after registration returns. The original helper only calls madvise.
 extern "C" __attribute__((visibility("default"))) bool mi_home_guard_protect_dock(const uintptr_t* sites,unsigned count){
- if(!ready||!sites||!count||count>80)return false;
- uintptr_t addresses[80];
+ uintptr_t addresses[96];
+ if(!ready||!sites||!count||count>sizeof(addresses)/sizeof(addresses[0]))return false;
  for(unsigned i=0;i<count;++i){
   if(!sites[i]||sites[i]>UINTPTR_MAX-dart)return false;
   addresses[i]=dart+sites[i];

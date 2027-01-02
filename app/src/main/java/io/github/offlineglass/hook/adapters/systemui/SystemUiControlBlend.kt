@@ -18,7 +18,10 @@ internal object SystemUiControlBlend {
         override fun onViewAttachedToWindow(v: View) {
             if (SystemUiScope.inControlCenter(v)) bind(v)
         }
-        override fun onViewDetachedFromWindow(v: View) = release(v)
+        override fun onViewDetachedFromWindow(v: View) {
+            release(v)
+            SystemUiScope.forget(v)
+        }
     }
     private val originalGlass = WeakHashMap<View, FloatArray>()
     private val scaledGlass = WeakHashMap<View, FloatArray>()
@@ -187,7 +190,8 @@ internal object SystemUiControlBlend {
     }
 
     fun bind(v: View) {
-        if (!installed || indicators.containsKey(v) || controls.containsKey(v)) return
+        if (!installed || indicators.containsKey(v) || controls.containsKey(v) ||
+            SystemUiScope.nativeSliderChild(v)) return
         val state = Palette(points(read.invoke(v)), points(readSelf.invoke(v)))
         controls[v] = state
         if (percent != 100) apply(v, state, percent)

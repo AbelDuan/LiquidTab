@@ -36,8 +36,7 @@ internal object QqMusicBinding {
         val selected: android.graphics.drawable.Drawable)
 
     fun nativeIconPair(source: ViewGroup, cell: View): NativeIconPair? = runCatching {
-        val item = io.github.offlineglass.hook.compat.XposedHelpers.callMethod(source,
-            "getItem", cell.tag as Int) ?: return@runCatching null
+        val item = QqMusicSelection.item(source, cell.tag as Int) ?: return@runCatching null
         val resources = source.resources
         val ids = item.javaClass.declaredFields.filter { it.type == Int::class.javaPrimitiveType &&
             !java.lang.reflect.Modifier.isStatic(it.modifiers) }.mapNotNull { field ->
@@ -107,7 +106,11 @@ internal object QqMusicBinding {
         val icons: List<ImageView>,
         val label: TextView?,
         val badges: List<View>,
-    )
+    ) {
+        val primary = icons.singleOrNull {
+            AdapterNavigationSearch.resourceEntryName(it) == "main_desk_bottom_navigate_item_img"
+        }
+    }
 
     // ------------------------------------------------------------------
     // Bounded structural probes

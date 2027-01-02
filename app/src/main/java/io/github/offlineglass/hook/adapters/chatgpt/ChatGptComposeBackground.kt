@@ -25,7 +25,7 @@ internal object ChatGptComposeBackground {
     private var nativeShadowInstalled = false
     private val renderedGlass = WeakHashMap<Any, Unit>()
     fun isGlassActive(owner: Any): Boolean =
-        renderedGlass.containsKey(owner) && ChatGptPageSource.hasBackdrop(owner) && b.attached(owner)
+        renderedGlass.containsKey(owner) && b.attached(owner)
 
     // A sibling fade can draw while its parent is recording the backdrop.
     // Recording forbids sampling that node recursively, but it does not undo
@@ -34,7 +34,7 @@ internal object ChatGptComposeBackground {
         editorViews.containsKey(owner) && renderedGlass.containsKey(owner) && b.attached(owner)
 
     private fun suppressShadow(owner: Any) =
-        nativeShadowInstalled && renderedGlass.containsKey(owner) && ChatGptPageSource.hasBackdrop(owner)
+        nativeShadowInstalled && renderedGlass.containsKey(owner)
 
     private val borders = WeakHashMap<Any,java.lang.ref.WeakReference<Any>>()
     private var borderType: Class<*>? = null
@@ -173,7 +173,7 @@ internal object ChatGptComposeBackground {
                         return
                     }
                     val primary=extras[owner]?.get()?:return
-                    if(renderedGlass.containsKey(primary)&&ChatGptPageSource.hasBackdrop(primary)){b.call("scope.content",param.args[0]);param.result=null}
+                    if(renderedGlass.containsKey(primary)){b.call("scope.content",param.args[0]);param.result=null}
                     return
                 }
                 var painted = false
@@ -190,7 +190,7 @@ internal object ChatGptComposeBackground {
                     val direction=b.read("parameters.direction",parameters)
                     val cached=shapes[owner]
                     val shape=if(cached!=null&&cached.factory===factory&&cached.size==size&&cached.direction==direction)cached.shape else {
-                        val outline=b.call("shape.outline",factory,size,direction,b.read("parameters.density",parameters))!!
+                        val outline=b.outline(factory,size,direction,parameters)
                         val path=Path();val radii=FloatArray(8)
                         when {
                             b.type("outline.round").isInstance(outline)->{

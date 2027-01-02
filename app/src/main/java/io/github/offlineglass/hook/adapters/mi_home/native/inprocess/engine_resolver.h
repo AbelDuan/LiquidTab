@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +25,7 @@ struct Binding{uint64_t address=0,window=0,limit=0;std::vector<unsigned char> by
 struct NativeContour {
  Binding polygon,release_path,init_path,destroy_geometry,path_source;
  uint64_t table=0;
+ Binding shared_copy;
 };
 static constexpr char contour_polygon[]="_ZN6SkPath7PolygonE6SkSpanIK7SkPointEb14SkPathFillTypeb";
 static constexpr char contour_polygon_builder[]="_ZN13SkPathBuilder10addPolygonE6SkSpanIK7SkPointEb";
@@ -45,13 +47,32 @@ static std::string canonical(const char*raw){
 }
 class Elf {
  const std::vector<unsigned char>*data_;Header header_{};std::vector<Section>sections_;
+ // Only populated for the temporary launcher metadata. Store row numbers,
+ // not exported addresses or borrowed symbol strings. Each resolver still
+ // checks ownership, code and ABI, including duplicate definitions.
+ std::vector<uint32_t> heads_,next_;
+ size_t symbols_=0,executable_=0;
+ static size_t bucket(std::string_view key,size_t count){
+  return std::hash<std::string_view>{}(key)&(count-1);
+ }
+ static std::string_view semantic_name(const char*raw,std::string&storage){
+  if(!strstr(raw,"$_"))return raw;
+  storage=canonical(raw);
+  return storage;
+ }
  public:
  bool bytes(uint64_t at,uint64_t n)const{return at<=data_->size()&&n<=data_->size()-at;}
  const unsigned char*at(uint64_t offset)const{return data_->data()+offset;}
  bool open(const std::vector<unsigned char>&data){
+  heads_.clear();next_.clear();sections_.clear();symbols_=executable_=0;
   data_=&data;if(data.size()<sizeof(Header))return false;memcpy(&header_,data.data(),64);
   if(memcmp(header_.ident,"\177ELF\2\1",6)||header_.machine!=183||header_.shsize!=64||!header_.shnum||header_.shstr>=header_.shnum||!bytes(header_.shoff,uint64_t(header_.shnum)*64))return false;
-  sections_.resize(header_.shnum);memcpy(sections_.data(),at(header_.shoff),sections_.size()*64);return true;
+  sections_.resize(header_.shnum);memcpy(sections_.data(),at(header_.shoff),sections_.size()*64);
+  for(size_t i=0;i<sections_.size();++i)if(sections_[i].type==1&&(sections_[i].flags&4)){
+   if(executable_){executable_=0;break;}
+   executable_=i+1;
+  }
+  return true;
  }
  const char*string(const Section&s,uint64_t offset)const{
   if(offset>=s.size||!bytes(s.offset,s.size))return nullptr;
@@ -61,6 +82,11 @@ class Elf {
   const auto&names=sections_[header_.shstr];for(const auto&s:sections_){auto*n=string(names,s.name);if(n&&!strcmp(n,name))return &s;}return nullptr;
  }
  const unsigned char*code(uint64_t pc,size_t size)const{
+  if(executable_){
+   const auto& s=sections_[executable_-1];
+   if(pc<s.address||size>s.size||pc-s.address>s.size-size||!bytes(s.offset,s.size))return nullptr;
+   return at(s.offset+(pc-s.address));
+  }
   const unsigned char*result=nullptr;unsigned hits=0;
   for(const auto&s:sections_)if(s.type==1&&(s.flags&4)&&pc>=s.address&&size<=s.size&&pc-s.address<=s.size-size&&bytes(s.offset+pc-s.address,size)){result=at(s.offset+pc-s.address);++hits;}
   return hits==1?result:nullptr;
@@ -79,7 +105,51 @@ class Elf {
    }
   }
  }
+ // One bounded index per decoded .symtab. Multiple tables and oversized
+ // inputs keep the general visitor, so duplicates cannot be hidden.
+ bool index_definitions(){
+  if(!heads_.empty())return true;
+  size_t table=sections_.size();
+  for(size_t i=0;i<sections_.size();++i)if(sections_[i].type==2){
+   if(table!=sections_.size())return false;
+   table=i;
+  }
+  if(table==sections_.size())return false;
+  const auto& s=sections_[table];
+  if(s.entsize!=sizeof(Symbol)||s.link>=sections_.size()||s.size%sizeof(Symbol)||
+     !bytes(s.offset,s.size)||!s.size||s.size>262144*sizeof(Symbol))return false;
+  const size_t count=s.size/sizeof(Symbol);
+  size_t bins=1;
+  while(bins<count&&bins<65536)bins*=2;
+  symbols_=table;
+  heads_.assign(bins,0);next_.assign(count,0);
+  std::string storage;
+  for(size_t i=0;i<count;++i){
+   Symbol sym;memcpy(&sym,at(s.offset+i*sizeof(Symbol)),sizeof(sym));
+   if(!sym.section||!sym.size)continue;
+   const auto* raw=string(sections_[s.link],sym.name);
+   if(!raw)continue;
+   auto& head=heads_[bucket(semantic_name(raw,storage),bins)];
+   next_[i]=head;head=uint32_t(i+1);
+  }
+  return true;
+ }
  bool definitions(const std::unordered_set<std::string>&needed,std::unordered_map<std::string,Definition>&out)const{
+  if(!heads_.empty()){
+   const auto& s=sections_[symbols_];
+   std::string storage;
+   for(const auto& name:needed){
+    for(uint32_t link=heads_[bucket(name,heads_.size())];link;link=next_[link-1]){
+     Symbol sym;memcpy(&sym,at(s.offset+(link-1)*sizeof(Symbol)),sizeof(sym));
+     const auto* raw=string(sections_[s.link],sym.name);
+     if(!raw||semantic_name(raw,storage)!=name)continue;
+     if(!out.emplace(name,Definition{sym.address,sym.size,unsigned(sym.info&15)}).second){
+      out.erase(name);break;
+     }
+    }
+   }
+   return true;
+  }
   std::unordered_set<std::string>ambiguous;
   visit_definitions([&](const char*raw,Definition definition){
    auto n=canonical(raw);if(needed.count(n)&&!out.emplace(n,definition).second)ambiguous.insert(n);
@@ -108,7 +178,7 @@ static const char* engine_metadata(const Elf& elf,const std::unordered_set<std::
   constexpr size_t limit=16*1024*1024;
   warning="mini debug metadata rejected";
   if(debug->size<=limit&&elf.bytes(debug->offset,debug->size)){
-   std::vector<unsigned char> bytes(1024*1024);xz_crc32_init();xz_crc64_init();
+   std::vector<unsigned char> bytes(1024*1024);home_dock_app::init_xz();
    auto* decoder=xz_dec_init(XZ_DYNALLOC,limit);
    if(decoder){
     xz_buf buffer{};buffer.in=elf.at(debug->offset);buffer.in_size=debug->size;
@@ -142,6 +212,51 @@ static Binding verified_window(const Elf& elf,const Definition& owner,uint64_t a
  if(owner.kind!=2||address<owner.address||size>owner.size||address-owner.address>owner.size-size)return {};
  const auto* code=elf.code(address,size);if(!code)return {};
  return {address,address,owner.address+owner.size,{code,code+size}};
+}
+
+// Clip entries dispatch through a LayerStateStack delegate. Only the painting
+// delegate forwards to a DlCanvas; preroll and the platform mutator stay native.
+static constexpr char canvas_delegate[]="_ZTVN7flutter16DlCanvasDelegateE";
+static constexpr char round_layer_table[]="_ZTVN7flutter14ClipRRectLayerE";
+static constexpr char super_layer_table[]="_ZTVN7flutter22ClipRSuperellipseLayerE";
+struct CanvasClipRoute { const char* entry; const char* forward; };
+static constexpr CanvasClipRoute canvas_clip_routes[]={
+ {"_ZNK7flutter14ClipRRectEntry5applyEPNS_15LayerStateStackE",
+  "_ZN7flutter16DlCanvasDelegate9clipRRectERKN8impeller9RoundRectENS_8DlClipOpEbbNS_18DlClipCornerAaModeE"},
+ {"_ZNK7flutter22ClipRSuperellipseEntry5applyEPNS_15LayerStateStackE",
+  "_ZN7flutter16DlCanvasDelegate17clipRSuperellipseERKN8impeller17RoundSuperellipseENS_8DlClipOpEbb"},
+ {"_ZNK7flutter13ClipPathEntry5applyEPNS_15LayerStateStackE",
+  "_ZN7flutter16DlCanvasDelegate8clipPathERKNS_6DlPathENS_8DlClipOpEb"}
+};
+static Binding resolve_canvas_clip(const Elf& elf,const Definition* table,const Definition* entry,
+                                   const Definition* forward,unsigned last_arg){
+ if(!table||!entry||!forward||table->kind!=1||table->size>512||table->size%8||entry->kind!=2||
+    entry->size<24||entry->size>96||entry->size%4||forward->size!=16)return {};
+ const auto* data=elf.data(table->address,table->size);
+ const auto* code=elf.code(entry->address,entry->size);
+ auto fn=verified_window(elf,*forward,forward->address,16);
+ if(!data||!code||!fn.address)return {};
+ uint32_t w[4];memcpy(w,fn.bytes.data(),16);
+ // The forwarder must preserve the shape in x1 and the complete argument
+ // list. Only the canvas vtable offset may vary between engine builds.
+ if(w[0]!=0xf9400400||w[1]!=0xf9400008||(w[2]&0xffc003ff)!=(0xf9400100|last_arg)||
+    w[3]!=(0xd61f0000|(last_arg<<5)))return {};
+ uint32_t dispatch[2];memcpy(dispatch,code+entry->size-8,8);
+ const auto slot=16+((dispatch[0]>>10)&4095u)*8;
+ if((dispatch[0]&0xffc003ff)!=(0xf9400120|last_arg)||dispatch[1]!=w[3]||slot+8>table->size)return {};
+ uint64_t target;memcpy(&target,data+slot,8);
+ if(target!=fn.address)return {};
+ for(unsigned j=16;j+8<=table->size;j+=8){
+  uint64_t other;memcpy(&other,data+j,8);
+  if(j!=slot&&other==target)return {};
+ }
+ bool shape=false,intersection=false;
+ for(unsigned i=0;i+8<entry->size;i+=4){
+  uint32_t op;memcpy(&op,code+i,4);
+  shape|=op==0x91002001; // reference to the embedded shape
+  intersection|=op==0x52800022;
+ }
+ return shape&&intersection?fn:Binding{};
 }
 
 static NativeContour resolve_native_contour(const Elf& elf,
@@ -198,6 +313,8 @@ static NativeContour resolve_native_contour(const Elf& elf,
   0x390023ff,0x390063ff,0xb9002bff,0xf801c3ff,0x390093ff,0xf9001bf5,0x3c8383e0
  };
  bool matched=false;
+ bool compatible_copy=true;
+ uint64_t first_copy=0,last_copy=0;
  for(size_t i=7;i+22<dispatch->size/4;i++){
   uint32_t w[29];memcpy(w,code+(i-7)*4,sizeof(w));
   if(memcmp(w+7,layout,sizeof(layout))||w[2]!=0x3cc082c0||w[3]!=0xf90003e8||
@@ -208,11 +325,20 @@ static NativeContour resolve_native_contour(const Elf& elf,
   if(page_delta&(1<<20))page_delta-=1<<21;
   const uint64_t vtable=(pc&~4095ull)+page_delta*4096+((w[1]>>10)&0xfff);
   const unsigned call=w[26]==0x2a1f03e5?27:26;
-  if(vtable==table->address+16&&calls(w[call],pc+call*4,clip->address))matched=true;
+  if(vtable!=table->address+16||!calls(w[call],pc+call*4,clip->address))continue;
+  matched=true;
+  // dl_path + 8 is copied as two words. The second word owns an
+  // additional shared reference at control + 8. Verify the retain before
+  // allowing the widget replay cache to outlive the canvas callback.
+  compatible_copy&=w[4]==0xf9400ac8&&w[14]==0xb4000088&&w[15]==0x91002101&&
+                    w[16]==0x52800020&&(w[17]>>26)==0x25;
+  if(!first_copy)first_copy=pc;
+  last_copy=pc+18*4;
  }
  if(!matched)return {};
+ auto shared_copy=compatible_copy?verified_window(elf,*dispatch,first_copy,last_copy-first_copy):Binding{};
  return {std::move(poly),std::move(release),std::move(init),std::move(destroy),
-         std::move(source),table->address+16};
+          std::move(source),table->address+16,std::move(shared_copy)};
 }
 
 // Preserve the first instruction for the replay trampoline. The number of
@@ -529,6 +655,8 @@ class Resolver {
  struct WidgetGeometry {uint64_t vtable=0,slot=0,method=0;} widget_ellipse,widget_rect;
  struct FolderClips {
   uint64_t id_offset=0,round_rect=0,superellipse=0,engine_layer_vtable=0,engine_layer_value=0;
+  Binding apply[2];
+  Binding paint[3];
  } folder_clips;
  NativeContour native_contour;
  Binding glass_blur,glass_radius;
@@ -589,6 +717,8 @@ class Resolver {
  }
  bool can_patch(uint64_t offset,bool replay)const{
   if(offset&&(offset==folder_clips.round_rect||offset==folder_clips.superellipse))return replay;
+  if(offset&&folder_clips.paint[2].address&&
+     (offset==folder_clips.paint[0].address||offset==folder_clips.paint[1].address))return replay;
   for(unsigned i=0;i<bindings.size();i++){
    const auto&b=bindings[i];const auto&r=engine_contracts[i];
    if(b.address!=offset||b.field||b.validation||r.kind!=2||b.bytes.empty())continue;
@@ -650,6 +780,8 @@ class Resolver {
   needed.insert(is_replacing);
   needed.insert(round_clip);
   needed.insert(super_clip);
+  needed.insert(round_layer_table);needed.insert(super_layer_table);needed.insert(canvas_delegate);
+  for(const auto& route:canvas_clip_routes){needed.insert(route.entry);needed.insert(route.forward);}
   needed.insert(layer_wrapper);
   needed.insert(retained_layer_consumer);
   for(const auto* name:{contour_polygon,contour_polygon_builder,contour_polygon_detach,contour_release,
@@ -679,13 +811,29 @@ class Resolver {
    if(slot&&assign[0]==(0xf9400028|slot)&&assign[1]==(0xf9000008|slot)&&assign[2]==0xd65f03c0&&
       replacing[0]==(0xf9400008|slot)&&replacing[1]==(0xf9400049|slot)&&
       replacing[2]==0xeb09011f&&replacing[3]==0x1a9f17e0&&replacing[4]==0xd65f03c0){
-    const uint32_t round_entry[]={0xaa0003e8,0xbc45cd00,0xb9403109,0x2d408502,0x1e212000,0xbd400d00};
-    const uint32_t super_entry[]={0xf81c0ffe,0xa9015ff8,0xa90257f6,0xa9034ff4,0xaa0003f4,0xf9400020};
-    uint32_t words[6];
-    const auto round= instructions(round_clip,words,sizeof(words));
-    if(round&&!memcmp(words,round_entry,sizeof(words)))folder_clips.round_rect=round;
-    const auto super= instructions(super_clip,words,sizeof(words));
-    if(super&&!memcmp(words,super_entry,sizeof(words)))folder_clips.superellipse=super;
+     // Code scheduling and stack size vary. Verify the virtual owner of
+     // ApplyClip and both identity operations instead of six exact opcodes.
+      auto layer_method=[&](const char* table_name,const char* method)->Binding{
+      const auto it=definitions.find(table_name);
+      uint32_t first;
+      const auto address=instructions(method,&first,4);
+       if(!address||it==definitions.end()||it->second.kind!=1||it->second.size>512)return {};
+      const auto* table=elf.data(it->second.address,it->second.size);
+      if(!table||((first&0xffffffe0)!=0xaa0003e0&&(first&0xffe00fff)!=0xf8000ffe&&
+          (first&0xffc003ff)!=0xa98003fd&&(first&0xffc003ff)!=0xd10003ff))return {};
+      unsigned hits=0,copy=0,compare=0;
+      for(unsigned j=16;j+8<=it->second.size;j+=8){
+       uint64_t target;memcpy(&target,table+j,8);
+       hits+=target==address;copy+=target==definitions.at(assign_old).address;
+       compare+=target==definitions.at(is_replacing).address;
+      }
+       if(hits!=1||copy!=1||compare!=1)return {};
+       return verified_window(elf,definitions.at(method),address,24);
+      };
+      folder_clips.apply[0]=layer_method(round_layer_table,round_clip);
+      folder_clips.apply[1]=layer_method(super_layer_table,super_clip);
+      folder_clips.round_rect=folder_clips.apply[0].address;
+      folder_clips.superellipse=folder_clips.apply[1].address;
     folder_clips.id_offset=(slot>>10)*sizeof(uint64_t);
    }
   }
@@ -808,6 +956,12 @@ class Resolver {
                                                               find(clip_geometry),find(clip_geometry_with_aa),r,canvas);
   }
   native_contour=resolve_native_contour(elf,definitions,geometry_dispatch.target);
+   if(native_contour.shared_copy.address&&folder_clips.engine_layer_value){
+   for(unsigned i=0;i<3;++i){
+    const auto& route=canvas_clip_routes[i];
+    folder_clips.paint[i]=resolve_canvas_clip(elf,find(canvas_delegate),find(route.entry),find(route.forward),6-i);
+   }
+  }
   auto bind=[&](const EngineContract& r,std::string& reason)->Binding{
    if(&r==snapshot_target||(snapshot_caller&&!strcmp(r.semantic,snapshot_caller->semantic))){
     if(!snapshot.call.address)reason="native snapshot call/stack contract rejected";

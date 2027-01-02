@@ -4,11 +4,13 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <string>
 #include <mutex>
 #include <vector>
 #include "home_config_protocol.h"
+#include "home_worker_timing.h"
 #include "home_surface_policy.h"
 #include "dock_geometry_settings.h"
 static std::mutex lock;
@@ -41,6 +43,7 @@ extern "C" __attribute__((visibility("default"))) void*mi_home_allocate_relay(ui
 #include "menu_panel_resolver.h"
 #include "widget_return_resolver.h"
 #include "widget_floating_resolver.h"
+#include "widget_animation_radius_resolver.h"
 struct LauncherImageFiles {
  std::vector<unsigned char> file,unpacked;
  home_engine::Elf elf,metadata;
@@ -51,6 +54,8 @@ struct LauncherImageFiles {
   std::string reason;
   if(!image.load(owner.c_str(),file,reason)||!elf.open(file)||
      !home_dock_app::decode_metadata(elf,unpacked)||!metadata.open(unpacked))return false;
+  const char* slash=strrchr(owner.c_str(),'/');
+  if(!strcmp(slash?slash+1:owner.c_str(),"libapp.so"))metadata.index_definitions();
   path=owner;
   return true;
  }
@@ -58,6 +63,15 @@ struct LauncherImageFiles {
 // The applying worker decodes the app image once per initialization and
 // releases the bytes afterward. Every consumer still verifies its own code.
 static thread_local LauncherImageFiles* launcher_startup_files;
+// A worker may also resolve the feed scale and the desktop in one request.
+// Share bytes only on this thread and only during that request. The address
+// and executable segments of each live owner are always checked afresh.
+struct LauncherStartupScope {
+ LauncherImageFiles local;
+ LauncherImageFiles* previous=launcher_startup_files;
+ LauncherStartupScope(){if(!previous)launcher_startup_files=&local;}
+ ~LauncherStartupScope(){launcher_startup_files=previous;}
+};
 struct LauncherImage {
  const char* leaf;
  std::string path;
@@ -94,6 +108,7 @@ struct LauncherImage {
   return resolver(files.elf,files.metadata,[&](const auto& source,uint64_t pc,size_t size){return verify(source,pc,size);});
  }
 };
+#include "folder_resize_runtime.h"
 struct LauncherPlatformSites {uintptr_t semantics=0;HomeCaptureSites capture{};};
 // Share the one metadata decode between early PassBlur registration and
 // the semantics consumer. Never retain an APK buffer or a window pointer.
@@ -162,6 +177,7 @@ extern "C" __attribute__((visibility("default"))) bool mi_home_resolve_material_
   LauncherImage{"libapp.so"}.discover([&](const auto& elf,const auto& metadata,const auto& compare){
    if(!home_material_roles::resolve(elf,metadata,compare,sites))return false;
    home_widget_floating::resolve(elf,metadata,compare,sites.widget_floating);
+   sites.widget_animation_radius=home_widget_radius::resolve(elf,metadata,compare);
    return true;
   });
   return sites;
@@ -234,7 +250,11 @@ extern "C" __attribute__((visibility("default"))) int mi_home_dock_height_contra
  if(!dock_app_attempted){
   dock_app_attempted=true;std::vector<std::pair<uintptr_t,std::string>>images;dl_iterate_phdr(dock_app_image,&images);
   if(images.size()!=1)return dock_app_resolver.reject("Dock loaded owner missing/ambiguous");
-  if(!dock_app_resolver.prepare(images[0].second.c_str()))return 0;
+  if(launcher_startup_files){
+   auto& files=*launcher_startup_files;
+   if(!files.open(images[0].second))return dock_app_resolver.reject("Dock startup image missing or changed");
+   if(!dock_app_resolver.prepare_image(files.elf,files.metadata))return 0;
+  }else if(!dock_app_resolver.prepare(images[0].second.c_str()))return 0;
   for(unsigned i=0;i<dock_app_resolver.contract.count;i++)
    if(memcmp(reinterpret_cast<void*>(images[0].first+dock_app_resolver.contract.sites[i]),&dock_app_resolver.contract.words[i],4)||
       memcmp(reinterpret_cast<void*>(images[0].first+dock_app_resolver.contract.sites[i]-4),&dock_app_resolver.contract.producers[i],4))
@@ -259,6 +279,7 @@ extern "C" __attribute__((visibility("default"))) int mi_home_dock_height_contra
 
 static home_engine::Resolver engine_resolver;
 static uintptr_t resolved_engine_base;
+static uintptr_t last_compare_pc;
 static bool engine_bindings_ready;
 static bool engine_binding_attempted;
 static std::string engine_binding_rejection;
@@ -295,6 +316,12 @@ static bool prepare_engine(){
     layout.snapshot_stack,layout.valid_offset,layout.sampler_stride);
  if(!engine_resolver.degraded.empty())
   __android_log_print(ANDROID_LOG_WARN,"LiquidTabHomeRuntime","Optional engine bindings unavailable: %s",engine_resolver.degraded.c_str());
+ // The shared comparison entry also sees ordinary data (rects, radii,
+ // material caches). Only resolved instruction sites and their +4 replay
+ // addresses can require the verified image bytes. Compute the bound once
+ // after optional bindings have been rejected, before publishing readiness.
+ for(const auto& r:engine_resolver.bindings)
+  if(!r.field&&!r.bytes.empty())last_compare_pc=std::max(last_compare_pc,uintptr_t(r.address+4));
  engine_bindings_ready=true;return true;
 }
 extern "C" __attribute__((visibility("default"))) bool mi_home_filter_layout(HomeFilterLayout* out,size_t size){
@@ -318,7 +345,26 @@ extern "C" __attribute__((visibility("default"))) uintptr_t mi_home_engine_offse
 extern "C" __attribute__((visibility("default"))) void mi_home_folder_clip_sources(uintptr_t*offsets){
  if(!engine_bindings_ready)return;
  const auto& clips=engine_resolver.folder_clips;
- offsets[0]=clips.id_offset;offsets[1]=clips.round_rect;offsets[2]=clips.superellipse;
+ offsets[0]=clips.id_offset;
+ for(unsigned i=0;i<2;++i){
+  const auto& fn=clips.apply[i];
+  if(fn.address&&fn.bytes.size()==24&&
+     !memcmp(reinterpret_cast<const void*>(resolved_engine_base+fn.address),fn.bytes.data(),24))
+   offsets[i+1]=fn.address;
+ }
+}
+extern "C" __attribute__((visibility("default"))) void mi_home_widget_canvas_clips(uintptr_t* offsets){
+ if(!engine_bindings_ready||!offsets)return;
+ const auto& copy=engine_resolver.native_contour.shared_copy;
+ if(!copy.address||copy.bytes.empty()||
+    memcmp(reinterpret_cast<const void*>(resolved_engine_base+copy.window),copy.bytes.data(),copy.bytes.size()))return;
+ const auto& clips=engine_resolver.folder_clips;
+ for(unsigned i=0;i<3;++i){
+  const auto& fn=clips.paint[i];
+  if(fn.address&&fn.bytes.size()==16&&
+     !memcmp(reinterpret_cast<const void*>(resolved_engine_base+fn.address),fn.bytes.data(),16))
+   offsets[i]=fn.address;
+ }
 }
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_native_widget_clip_id(uintptr_t wrapper){
  const auto& clips=engine_resolver.folder_clips;
@@ -362,6 +408,7 @@ extern "C" __attribute__((visibility("default"))) int mi_home_native_contour(uin
 extern "C" __attribute__((visibility("default"))) int mi_home_engine_patch_allowed(uintptr_t offset,int replay){return engine_bindings_ready&&engine_resolver.can_patch(offset,replay!=0);}
 extern "C" __attribute__((visibility("default"))) int mi_home_engine_compare(const void*a,const void*b,size_t n){
  if(engine_bindings_ready){uintptr_t pc=reinterpret_cast<uintptr_t>(a)-resolved_engine_base;
+  if(pc>last_compare_pc)return memcmp(a,b,n);
   for(const auto&r:engine_resolver.bindings)if(!r.field&&!r.bytes.empty()&&(pc==r.address||pc==r.address+4)){
    if(r.validation)return 0;
    size_t skip=pc-r.window;if(skip>=r.bytes.size())return 1;
@@ -372,7 +419,12 @@ extern "C" __attribute__((visibility("default"))) int mi_home_engine_compare(con
  }return memcmp(a,b,n);
 }
 #endif
-static bool target(){char name[128]{};FILE*f=fopen("/proc/self/cmdline","r");if(!f)return false;fread(name,1,127,f);fclose(f);return !strcmp(name,"com.miui.home");}
+static bool home_read_process(char* name,size_t capacity){
+ FILE*f=fopen("/proc/self/cmdline","r");if(!f)return false;
+ const auto n=fread(name,1,capacity,f);fclose(f);
+ return n&&memchr(name,0,n);
+}
+static bool target(){char name[128]{};return home_read_process(name,sizeof(name))&&!strcmp(name,"com.miui.home");}
 static int modules(dl_phdr_info*i,size_t,void*ctx){auto*c=static_cast<unsigned*>(ctx);if(!i->dlpi_name)return 0;const char*s=strrchr(i->dlpi_name,'/');s=s?s+1:i->dlpi_name;if(!strcmp(s,"libapp.so"))++c[0];if(!strcmp(s,"libapp_launcher.so"))++c[1];if(!strcmp(s,"libhyper_os_flutter.so"))++c[2];return 0;}
 static bool native_ready(){unsigned c[3]{};dl_iterate_phdr(modules,c);return c[0]==1&&c[1]==1&&c[2]==1;}
 static void fail(const std::string&s){error=s;__android_log_print(ANDROID_LOG_ERROR,"LiquidTabHomeRuntime","%s",s.c_str());}
@@ -561,35 +613,50 @@ static std::string initialize(const std::string&next,const int*c){
 #endif
  if(!installed){
 #ifdef __ANDROID__
-  LauncherImageFiles startup_files;
-  struct StartupScope {
-   explicit StartupScope(LauncherImageFiles& files){launcher_startup_files=&files;}
-   ~StartupScope(){launcher_startup_files=nullptr;}
-  } startup_scope(startup_files);
+  LauncherStartupScope startup_scope;
 #endif
   for(unsigned i=0;i<9;i++)if(!prepare_part(i,part_mode(i,c),c))return error;
+#ifdef __ANDROID__
+  if(c[0])home_folder_resize::prepare_once();
+#endif
   installed=true;
  }
  bool ok=apply(c);if(ok)__android_log_print(ANDROID_LOG_INFO,"LiquidTabHomeRuntime","module-owned in-process runtime active=%d liquid=%d",c[0],c[3]);
+#ifdef __ANDROID__
+ if(ok)home_folder_resize::configure(c[0]);
+ else if(!configured)home_folder_resize::configure(false);
+#endif
  if(!ok)return error;
  if(!c[0])return "disabled";
  for(unsigned i:{6u,7u,8u})if(parts[i].mode)return "active";
  return error.empty()?"no desktop feature contract available":error;
 }
-static uint64_t refresh_native(){
+static uint64_t refresh_native(bool frame=true,bool semantics=true){
  std::lock_guard<std::mutex>hold(lock);if(!installed||!parts[1].mode)return 0;
- auto request=reinterpret_cast<uint64_t(*)()>(dlsym(parts[1].handle,"mi_home_request_owned_frame"));if(request)request();
- auto refresh=reinterpret_cast<uint64_t(*)()>(dlsym(parts[1].handle,"mi_home_refresh_owned_semantics"));if(refresh)refresh();
- if(parts[4].mode){
-  auto folders=reinterpret_cast<uint64_t(*)()>(dlsym(parts[4].handle,"mi_home_refresh_owned_semantics"));if(folders)folders();
+ auto ambiguous=[](){return !parts[1].status||HomeStartupProgress::ambiguous(parts[1].status());};
+ if(ambiguous())return 0;
+ if(frame){
+  auto request=reinterpret_cast<uint64_t(*)()>(dlsym(parts[1].handle,"mi_home_request_owned_frame"));if(request)request();
+ }
+ // Both bridges dispatch to the same owner. A successful Shell request
+ // already enqueued the update, so only use the alternate route on a miss.
+ if(semantics){
+  auto refresh=reinterpret_cast<uint64_t(*)()>(dlsym(parts[1].handle,"mi_home_refresh_owned_semantics"));
+  if((!refresh||!refresh())&&parts[4].mode){
+   auto folders=reinterpret_cast<uint64_t(*)()>(dlsym(parts[4].handle,"mi_home_refresh_owned_semantics"));
+   if(folders&&!ambiguous())folders();
+  }
  }
  return parts[3].status?parts[3].status()>>8:0;
 }
-static bool native_consumers_ready(){
+static HomeStartupProgress native_consumers(){
  std::lock_guard<std::mutex>hold(lock);
- return installed&&parts[1].status&&(parts[1].status()&768)==256&&
-  parts[3].status&&(parts[3].status()>>8)&&parts[5].status&&(parts[5].status()>>8)&&
-   (!parts[7].mode||(parts[7].status&&(parts[7].status()>>8)));
+ if(!installed||!parts[1].mode)return {};
+ auto active=[](unsigned index)->uint64_t{
+  const auto& p=parts[index];
+  return p.mode&&p.status?p.status():0;
+ };
+ return HomeStartupProgress::inspect(active(1),active(3),active(5),active(7),parts[4].mode!=0);
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_io_github_offlineglass_hook_adapters_mi_1home_HomeNativeRuntime_ready(JNIEnv*,jclass){return target()&&native_ready();}
 extern "C" JNIEXPORT jstring JNICALL Java_io_github_offlineglass_hook_adapters_mi_1home_HomeNativeRuntime_apply(JNIEnv*env,jclass,jstring root,jintArray values){

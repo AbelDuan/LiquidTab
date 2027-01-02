@@ -17,12 +17,16 @@ import android.widget.LinearLayout
 import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.HookConfigReader
+import io.github.offlineglass.hook.bottomBarMarginIncreasePx
+import io.github.offlineglass.hook.glassHostBottomMarginPx
+import io.github.offlineglass.hook.symmetricGlassSideMarginPx
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
 import java.util.WeakHashMap
 
 /** Homepage comment sheet: the native list draws under the native composer. */
 internal object DouyinHomeCommentGlass {
+    private val composed = WeakHashMap<View, DouyinComposeComment>()
     private val sessions = WeakHashMap<View, Session>()
     private data class Retry(val generation: Int, val after: Long, val attempts: Int, val nativeFit: Boolean)
     private val failedLayouts = WeakHashMap<View, Retry>()
@@ -37,6 +41,12 @@ internal object DouyinHomeCommentGlass {
     }
 
     fun update(activity: Activity, root: View, sheet: ViewGroup?, config: GlassConfig) {
+        val compose = composed[root]
+        if (compose != null && (compose.sheet !== sheet || !compose.valid() ||
+                !config.enabled || !config.liquidGlassEnabled || DouyinDetailCommentGlass.isDetailContext(activity))) {
+            composed.remove(root)?.close()
+            if (sheet != null) failedLayouts.remove(sheet)
+        }
         val existing = sessions[root]
         if (existing != null && (existing.sheet !== sheet || !existing.binding.isValid(sheet))) {
             existing.close()
@@ -48,25 +58,38 @@ internal object DouyinHomeCommentGlass {
             return
         }
 
+        composed[root]?.let { it.update(config); return }
         val layout = DouyinCommentLayoutHooks.layoutGeneration(sheet)
         val session = sessions[root] ?: run {
             val now = SystemClock.uptimeMillis()
             val failure = failedLayouts[sheet]
-            if (failure != null && (now < failure.after ||
-                    failure.generation == layout && failure.attempts >= 4)) return
+            if (failure != null && now < failure.after && failure.generation == layout) return
             val binding = bind(sheet)
             if (binding == null) {
+                val candidate = DouyinComposeComment.bind(sheet, config) { detached ->
+                    if (composed[root] === detached) composed.remove(root)
+                }
+                if (candidate != null) {
+                    failedLayouts.remove(sheet)
+                    composed[root] = candidate
+                    candidate.update(config)
+                    report("active: combined comment owner")
+                    return
+                }
                 val attempts = if (failure?.generation == layout) failure.attempts + 1 else 1
-                failedLayouts[sheet] = Retry(layout, now + 300L, attempts,
+                // The first Compose display list is committed after pre-draw.
+                val delay = when (attempts) { 1 -> 0L; 2, 3 -> 300L; else -> 1200L }
+                failedLayouts[sheet] = Retry(layout, now + delay, attempts,
                     nativeFit = failure?.nativeFit == true || attempts >= 4)
-                if (attempts < 4) sheet.postInvalidateDelayed(310L)
+                if (attempts == 1) sheet.postInvalidateOnAnimation()
+                else if (attempts < 4) sheet.postInvalidateDelayed(delay + 10L)
                 if (attempts == 1) report("pending: list and composer contract")
                 return
             }
             failedLayouts.remove(sheet)
             Session(activity, root, sheet, binding, config).also { sessions[root] = it }
         }
-        session.update()
+        session.update(config)
     }
 
     private fun report(state: String) {
@@ -221,8 +244,8 @@ internal object DouyinHomeCommentGlass {
         private val originalClipPadding = binding.list.clipToPadding
         private var originalFooterY = binding.footer.translationY
         private var appliedFooterY = originalFooterY
-        private var lastInsets: WindowInsets? = null
-        private var navigationTop: Int? = null
+        private var settings = config
+        private var resized = false
         private val originalFooterZ = binding.footer.translationZ
         private val originalDividerAlpha = binding.divider?.alpha
         private var appliedFooterZ = originalFooterZ
@@ -250,7 +273,11 @@ internal object DouyinHomeCommentGlass {
             observer.addOnScrollChangedListener(this)
         }
 
-        fun update() {
+        fun update(config: GlassConfig) {
+            if (settings !== config) {
+                settings = config
+                panel.syncAdapterConfig(config)
+            }
             val insets = root.rootWindowInsets
             val focus = root.findFocus()
             val imeVisible = insets?.isVisible(WindowInsets.Type.ime()) == true
@@ -262,12 +289,12 @@ internal object DouyinHomeCommentGlass {
                 return
             }
             if (insets != null) {
-                if (edgeRequested) updateViewport(insets) else restoreViewport()
+                if (edgeRequested) updateViewport() else restoreViewport()
             }
             updateMaterial()
         }
 
-        private fun updateViewport(insets: WindowInsets) {
+        private fun updateViewport() {
             val (column, branch, list, footer, _, _, divider) = binding
             val params = branch.layoutParams as? LinearLayout.LayoutParams ?: return
             if (branch.isLayoutRequested || footer.isLayoutRequested) return
@@ -316,7 +343,7 @@ internal object DouyinHomeCommentGlass {
             }
             if (list.clipToPadding) list.clipToPadding = false
 
-            updateComposerClearance(footer, insets)
+            updateComposerClearance(footer)
             appliedFooterZ = maxOf(originalFooterZ, branch.z + 1f - footer.elevation)
             if (footer.translationZ != appliedFooterZ) footer.translationZ = appliedFooterZ
             if (divider != null && divider.alpha != 0f) divider.alpha = 0f
@@ -386,32 +413,35 @@ internal object DouyinHomeCommentGlass {
             }
         }
 
-        private fun updateComposerClearance(footer: FrameLayout, insets: WindowInsets) {
-            if (lastInsets != insets) {
-                lastInsets = insets
-                val metrics = activity.windowManager.currentWindowMetrics
-                val bars = WindowInsets.Type.navigationBars()
-                val windowInsets = metrics.windowInsets
-                val bottomInset = maxOf(
-                    insets.getInsets(bars).bottom,
-                    windowInsets.getInsets(bars).bottom,
-                )
-                navigationTop = if (bottomInset > 0) metrics.bounds.height() - bottomInset else null
-            }
+        private fun updateComposerClearance(footer: FrameLayout) {
+            val input = binding.input
+            if (input.height <= 0) return
+            val side = symmetricGlassSideMarginPx(root, root.resources.displayMetrics.density)
+            val gap = glassHostBottomMarginPx(root, settings) + bottomBarMarginIncreasePx(root, settings)
             val currentY = footer.translationY
             if (currentY != appliedFooterY) originalFooterY = currentY
-            // The sheet's entrance translation moves the whole panel. Inset
-            // clearance is based on its laid-out edge and stays constant during it.
-            root.getLocationInWindow(origin)
-            var nativeBottom = origin[1] + footer.height
-            var node: View = footer
-            while (node !== root) {
-                val parent = node.parent as? View ?: return
-                nativeBottom += node.top - parent.scrollY
-                node = parent
+            // Ignore the entrance transform. The input's laid-out bottom, not
+            // the footer (which may already reserve navigation insets), is the anchor.
+            var bottom = input.height
+            var parentLeft = 0
+            var child: View = input
+            while (child !== root) {
+                val parent = child.parent as? View ?: return
+                bottom += child.top - parent.scrollY
+                if (child !== input) parentLeft += child.left
+                parentLeft -= parent.scrollX
+                child = parent
             }
-            val overlap = navigationTop?.let { (nativeBottom - it).coerceAtLeast(0).toFloat() } ?: 0f
-            appliedFooterY = originalFooterY - overlap
+            val width = root.width - 2 * side
+            val x = side - parentLeft
+            if (width > input.height && (input.left != x || input.width != width)) {
+                val h = input.height
+                input.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+                input.layout(x, input.top, x + width, input.top + h)
+                resized = true
+            }
+            appliedFooterY = (root.height - gap - bottom).toFloat()
             if (currentY != appliedFooterY) footer.translationY = appliedFooterY
         }
 
@@ -472,7 +502,8 @@ internal object DouyinHomeCommentGlass {
             list.clipToPadding = originalClipPadding
             if (footer.translationY == appliedFooterY) footer.translationY = originalFooterY
             appliedFooterY = footer.translationY
-            lastInsets = null
+            if (resized) binding.input.requestLayout()
+            resized = false
             if (footer.translationZ == appliedFooterZ) footer.translationZ = originalFooterZ
             if (divider != null && divider.alpha == 0f && originalDividerAlpha != null) divider.alpha = originalDividerAlpha
             for (index in column.indexOfChild(footer) + 1 until column.childCount) {
@@ -531,8 +562,9 @@ internal object DouyinHomeCommentGlass {
         }
     }
 
-    private class ComposerAdapter(private val state: Session) : TargetAdapter {
+    internal class ComposerAdapter(private val state: AppNavigationState) : TargetAdapter {
         override val key = "douyin-home-comment"
+        override val standardSearchOutline = true
         override val ownsNavigationDrawing = true
         override val ownsHostLayout = true
         override val contentAncestorMaxDepth = 0

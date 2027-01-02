@@ -31,9 +31,6 @@ internal object XhsDetailGlass {
     private val paddingOwners = WeakHashMap<View, WeakReference<Session>>()
     private val observerOwners = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Session, Boolean>())
     private val observers = ArrayList<XC_MethodHook.Unhook>()
-    private val configWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
-        Thread(task, "LiquidTab-XhsConfig").apply { isDaemon = true }
-    }
     private fun observe(session: Session) {
         if (!observerOwners.add(session) || observers.isNotEmpty()) return
         observers += XposedBridge.hookAllMethods(Activity::class.java, "dispatchTouchEvent", object : XC_MethodHook() {
@@ -42,17 +39,23 @@ internal object XhsDetailGlass {
                 (param.args.firstOrNull() as? android.view.MotionEvent)?.let(owner::observeTouch)
             }
         })
-        observers += XposedBridge.hookAllMethods(View::class.java, "invalidateDrawable", object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                XhsVerticalButtonSkin.invalidateIcon(param.thisObject as? View)
+        val mode = io.github.libxposed.api.XposedInterface.ExceptionMode.PASSTHROUGH
+        val invalidate = View::class.java.getDeclaredMethod("invalidateDrawable", Drawable::class.java)
+        val icon = XposedBridge.framework().hook(invalidate).setExceptionMode(mode).intercept { chain ->
+            try { chain.proceed() } finally {
+                try { XhsVerticalButtonSkin.invalidateIcon(chain.thisObject as? View) }
+                catch (error: Throwable) { XposedBridge.log("[LiquidTab][XHS] icon update failed: $error") }
             }
-        })
-        observers += XposedBridge.hookAllMethods(View::class.java, "setPadding", object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                val owner = paddingOwners[param.thisObject as? View]?.get() ?: return
-                if (owner.extending && param.args.size == 4) param.args[3] = 0
-            }
-        })
+        }
+        observers += XC_MethodHook.Unhook(icon::unhook)
+        val int = Integer.TYPE
+        val padding = View::class.java.getDeclaredMethod("setPadding", int, int, int, int)
+        val insets = XposedBridge.framework().hook(padding).setExceptionMode(mode).intercept { chain ->
+            val owner = paddingOwners[chain.thisObject as? View]?.get()
+            if (owner?.extending != true) chain.proceed()
+            else chain.proceed(chain.args.toTypedArray().also { it[3] = 0 })
+        }
+        observers += XC_MethodHook.Unhook(insets::unhook)
     }
     private fun unobserve(session: Session) {
         observerOwners.remove(session)
@@ -132,6 +135,8 @@ internal object XhsDetailGlass {
         private var observingTouch = false
         private val touchOrigin = IntArray(2)
         private val touchRoot = IntArray(2)
+        private val toolbarScreen = IntArray(2)
+        private val rootScreen = IntArray(2)
         fun observeTouch(event: android.view.MotionEvent) {
             if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) firstContent.finish()
             val target = row?.takeIf { it.isShown } ?: run {
@@ -224,7 +229,7 @@ internal object XhsDetailGlass {
             if ((!usesGlasmio || now - configReadAt >= 600L) && configReading.compareAndSet(false, true)) {
                 configReadAt = now
                 val context = root.context.applicationContext
-                configWorker.execute {
+                xhsConfigWorker.execute {
                     try {
                         latestConfig = HookConfigReader.read(context, "com.xingin.xhs").normalized()
                     } finally { configReading.set(false) }
@@ -319,14 +324,10 @@ internal object XhsDetailGlass {
             }
         }
         private fun discoverViewport(toolbar: ViewGroup) {
-            val toolbarPosition = IntArray(2)
-            val position = IntArray(2)
-            toolbar.getLocationInWindow(toolbarPosition)
             fun visit(view: View) {
                 if (view === toolbar || !view.isShown) return
                 if (view is ViewGroup && view.javaClass.name ==
                     "com.xingin.comment.consumer.list.CommentListView") {
-                    view.getLocationInWindow(position)
                     if (view.width >= toolbar.width * 0.9f && view.height > toolbar.height * 2 &&
                         (view.parent as? View)?.javaClass?.name ==
                         "com.xingin.matrix.base.widgets.NestedScrollLayout") {
@@ -427,13 +428,11 @@ internal object XhsDetailGlass {
                 toolbar.translationY = originalRowTranslation
                 return
             }
-            val position = IntArray(2)
-            val rootPosition = IntArray(2)
-            toolbar.getLocationOnScreen(position)
-            root.getLocationOnScreen(rootPosition)
+            toolbar.getLocationOnScreen(toolbarScreen)
+            root.getLocationOnScreen(rootScreen)
             val gap = globalGlassBottomGapPx(toolbar) * if (latestConfig.classicNavigation) 2 else 1
-            val target = rootPosition[1] + root.height - gap
-            val translation = target - (position[1] - toolbar.translationY + capsuleBottom)
+            val target = rootScreen[1] + root.height - gap
+            val translation = target - (toolbarScreen[1] - toolbar.translationY + capsuleBottom)
             if (kotlin.math.abs(toolbar.translationY - translation) > 0.5f)
                 toolbar.translationY = translation
         }

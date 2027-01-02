@@ -34,10 +34,10 @@ internal object DouyinPlayerTextureHooks {
     private var installed = false
     private var nativeStatusWritten = false
     private var installedApk: String? = null
-    private var installStatus: File? = null
+    private var reportContext: Context? = null
     fun prepare(context: Context) {
         installedApk = context.applicationInfo.sourceDir
-        installStatus = context.getExternalFilesDir(null)?.let { File(it, "dy_player_binding_install.txt") }
+        reportContext = context.applicationContext
     }
     private val diagnostics = ArrayDeque<String>()
     private val scopedCalls = java.util.Collections.synchronizedMap(WeakHashMap<XC_MethodHook.MethodHookParam, Boolean>())
@@ -74,10 +74,7 @@ internal object DouyinPlayerTextureHooks {
                         val parent = p.args.firstOrNull() as? ViewGroup ?: return
                         // Homepage factories include photo-video prerender,
                         // which does not run through FeedVideoPlayerView.
-                        val livePhoto = hasLivePhotoVideoHost(parent) ||
-                            Thread.currentThread().stackTrace.any { it.className in livePhotoOwners }
-                        if (!eligible(parent.context) &&
-                            !(livePhoto && eligible(parent.context, requireHomepage = false))) return
+                        if (!eligible(parent.context, parent)) return
                     }
                     selectedCalls[p] = true
                     p.args[1] = false // Native texture branch in both verified player factories.
@@ -92,20 +89,20 @@ internal object DouyinPlayerTextureHooks {
                     if (!nativeStatusWritten) {
                         nativeStatusWritten = true
                         val context = (p.args.firstOrNull() as? ViewGroup)?.context
-                        if (context != null) runCatching {
-                            File(context.getExternalFilesDir(null), "dy_native_binding_status.txt").writeText(
-                                "time=${System.currentTimeMillis()} factory=${factoryMethod.declaringClass.name}.${factoryMethod.name}\n" +
+                        if (context != null) writePageReport(context, "dy_native_binding_status.txt",
+                            "time=${System.currentTimeMillis()} factory=${factoryMethod.declaringClass.name}.${factoryMethod.name}\n" +
                                 "texture=${texture.javaClass.name} forced=$selected livePhotoOwners=$livePhotoOwners\n")
-                        }
                     }
                 }
             })
             installed = true
-            runCatching { installStatus?.writeText("time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()} installed=true factory=${factoryMethod.declaringClass.name}.${factoryMethod.name} entry=${binding.entry.name}\n") }
+            reportContext?.let { app -> writePageReport(app, "dy_player_binding_install.txt",
+                "time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()} installed=true factory=${factoryMethod.declaringClass.name}.${factoryMethod.name} entry=${binding.entry.name}\n") }
 
             Log.i("OfflineGlassDouyin", "native feed texture hooks installed")
         }.onFailure {
-            runCatching { installStatus?.writeText("time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()} installed=false\n${it.stackTraceToString()}") }
+            reportContext?.let { app -> writePageReport(app, "dy_player_binding_install.txt",
+                "time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()} installed=false\n${it.stackTraceToString()}") }
             Log.w("OfflineGlassDouyin", "native texture unavailable; retain capture fallback", it)
         }
         // Feed obfuscation must not disable the independent live-player path.
@@ -168,9 +165,16 @@ internal object DouyinPlayerTextureHooks {
         pending.forEach(log)
     }
 
-    private fun eligible(context: Context, requireHomepage: Boolean = true): Boolean {
+    private fun eligible(context: Context, livePhotoParent: ViewGroup? = null): Boolean {
         if (File(context.getExternalFilesDir(null), "dy_capture_fallback").exists()) return false
-        if (!requireHomepage) return true
+        if (isFeedOrDetailContext(context)) return true
+        // Only a non-feed factory can need the live-photo exception. No stack
+        // snapshot on regular page changes, or when no owner was resolved.
+        return livePhotoParent != null && (hasLivePhotoVideoHost(livePhotoParent) ||
+            (livePhotoOwners.isNotEmpty() && Thread.currentThread().stackTrace.any { it.className in livePhotoOwners }))
+    }
+
+    private fun isFeedOrDetailContext(context: Context): Boolean {
         var current = context
         repeat(12) {
             if (current.javaClass.name == "com.ss.android.ugc.aweme.main.MainActivity" ||

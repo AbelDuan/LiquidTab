@@ -71,9 +71,9 @@ internal class WeiboHomeViewport(private val activity: Activity, private val roo
         nativeListBackground = nativeList.background
         offsetReader = nativeList.javaClass.getMethod("computeVerticalScrollOffset")
         refresh = WeiboHomeRefresh(view, nativeList)
-        view.getLocationInWindow(position); root.getLocationInWindow(rootPosition)
+        root.getLocationInWindow(rootPosition)
         var diagnostic: View? = nativeList
-        repeat(16) {
+        if (WeiboHomeTopProbe.due()) repeat(16) {
             val node = diagnostic
             if (node is ViewGroup && node !== root) {
                 node.getLocationInWindow(position)
@@ -84,7 +84,14 @@ internal class WeiboHomeViewport(private val activity: Activity, private val roo
         view.getLocationInWindow(position)
         bottomGap = (root.height - (position[1] - rootPosition[1] + view.height)).coerceAtLeast(0)
     }
-    fun update() {
+    // One sample per pre-draw for both the channel fade and the list surface.
+    // The caller passes it directly back into update, never across frames.
+    fun scrollOffset(source: ViewGroup?): Int? {
+        if (source == null || source !== list) return null
+        return (offsetReader?.invoke(source) as? Int)?.coerceAtLeast(0)
+    }
+
+    fun update(sample: Int?) {
         refresh?.sync()
         val view = body?.takeIf { it.isAttachedToWindow } ?: return
         if (!windowOwned) {
@@ -119,9 +126,9 @@ internal class WeiboHomeViewport(private val activity: Activity, private val roo
         val height = (root.height - bottomGap).coerceAtLeast(1)
         if (view.layoutParams.height != height) view.layoutParams = view.layoutParams.apply { this.height = height }
         list?.let { native ->
-            val offset = (offsetReader?.invoke(native) as? Int ?: 0).coerceAtLeast(0)
+            val offset = sample ?: scrollOffset(native) ?: 0
             val start = (topReservation - offset).coerceAtLeast(0)
-            val color = backgrounds.values.filterIsInstance<android.graphics.drawable.ColorDrawable>().firstOrNull()?.color
+            val color = backgrounds.values.firstNotNullOfOrNull { (it as? android.graphics.drawable.ColorDrawable)?.color }
                 ?: if (contentDark) 0xFF1B1B1B.toInt() else Color.WHITE
             if (contentStart != start || contentColor != color) {
                 contentStart = start; contentColor = color; listSurface.invalidateSelf()

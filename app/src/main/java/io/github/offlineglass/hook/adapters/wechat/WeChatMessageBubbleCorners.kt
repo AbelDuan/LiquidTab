@@ -3,7 +3,6 @@ package io.github.offlineglass.hook.adapters.wechat
 import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Outline
-import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.NinePatchDrawable
@@ -23,7 +22,6 @@ import android.widget.TextView
 import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import kotlin.math.abs
-import kotlin.math.sqrt
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 
@@ -279,7 +277,7 @@ internal object WeChatMessageBubbleCorners : View.OnAttachStateChangeListener {
     private class BubbleOutline(private val kind: Kind, private val tailSide: Int) : ViewOutlineProvider() {
         private val padding = Rect()
         private val nativeBounds = Rect()
-        private val shape = Path()
+        private val clip = WeChatBubbleClip()
 
         override fun getOutline(view: View, outline: Outline) {
             val w = view.width.toFloat()
@@ -315,18 +313,13 @@ internal object WeChatMessageBubbleCorners : View.OnAttachStateChangeListener {
             val radius = minOf(RADIUS_DP * density, (w - tail) / 2f, h / 2f)
             if (radius <= 0f || tail <= 0f) return
             val leftTail = if (tailSide != Gravity.NO_GRAVITY) tailSide == Gravity.LEFT else padding.left > padding.right
+            if (patch != null && WeChatBubbleArtworkOutline.clipNativeTail(
+                    clip, outline, view, patch, leftTail, radius)) return
+            // Some themed backgrounds do not provide a measurable nine-patch.
             val left = if (leftTail) tail else 0f
             val right = if (left == 0f) w - tail else w
-            shape.rewind()
-            shape.addRoundRect(left, 0f, right, h, radius, radius, Path.Direction.CW)
-            // Keep the tail's native vertical span even as the body radius grows.
-            // At the start of that span, overlap the corner arc by one pixel.
-            val tailInset = minOf(radius, MAX_TAIL_INSET_DP * density)
-            val rise = radius - tailInset
-            val overlap = radius - sqrt(radius * radius - rise * rise) + 1f
-            if (left > 0f) shape.addRect(0f, tailInset, left + overlap, h - tailInset, Path.Direction.CW)
-            else shape.addRect(right - overlap, tailInset, w, h - tailInset, Path.Direction.CW)
-            outline.setPath(shape)
+            val inset = minOf(MAX_TAIL_INSET_DP * density, h * .3f)
+            clip.apply(outline, w, left, 0f, right, h, radius, leftTail, inset, inset)
         }
     }
 }

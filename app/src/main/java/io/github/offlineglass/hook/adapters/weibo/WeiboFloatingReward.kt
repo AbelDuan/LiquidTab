@@ -1,6 +1,5 @@
 package io.github.offlineglass.hook.adapters.weibo
 
-import android.graphics.Rect
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -18,15 +17,18 @@ internal fun GlassHostLayout.adjustWeiboFloatingReward() {
 
         val cached = weiboState.rewardTarget
 
-        if (cached == null || !cached.isAttachedToWindow || now - weiboState.lastRewardProbe > 700L) {
+        val point = weiboState.rewardPoint
+        val age = now - weiboState.lastRewardProbe
+        // A miss is reusable only until layout changes. Recheck transient content on natural frames.
+        if (weiboState.lastRewardProbe == 0L || cached?.isAttachedToWindow == false ||
+            age > (if (cached == null) 200L else 700L)) {
 
             weiboState.lastRewardProbe = now
 
             val root = rootView as? ViewGroup ?: return
 
-            val hostLocation = IntArray(2).also(::getLocationInWindow)
-
-            val hostTop = hostLocation[1]
+            getLocationInWindow(point)
+            val hostTop = point[1]
 
             var best: View? = null
 
@@ -40,7 +42,7 @@ internal fun GlassHostLayout.adjustWeiboFloatingReward() {
 
                 val view = stack.removeLast()
 
-                if (view === this || isDescendantOf(view, this)) continue
+                if (view === this) continue // Descendants are not enqueued when this branch is skipped.
 
                 if (view is ViewGroup) {
 
@@ -86,7 +88,7 @@ internal fun GlassHostLayout.adjustWeiboFloatingReward() {
 
                 }
 
-                val location = IntArray(2).also(candidate::getLocationInWindow)
+                val location = point.also(candidate::getLocationInWindow)
 
                 val rightSide = location[0] + candidate.width / 2 > root.width * 0.68f
 
@@ -128,19 +130,19 @@ internal fun GlassHostLayout.adjustWeiboFloatingReward() {
 
         val base = weiboState.rewardBaseTranslations.getOrPut(target) { target.translationY }
 
-        val hostLocation = IntArray(2).also(::getLocationInWindow)
-
-        val targetLocation = IntArray(2).also(target::getLocationInWindow)
+        getLocationInWindow(point)
+        val hostY = point[1]
+        target.getLocationInWindow(point)
 
         val safeGap = ((layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0)
 
             .coerceAtLeast((8f * density).roundToInt())
 
-        val currentBottom = targetLocation[1] + target.height
+        val currentBottom = point[1] + target.height
 
         val baseBottom = currentBottom - (target.translationY - base).roundToInt()
 
-        val wanted = (base + (hostLocation[1] - safeGap - baseBottom)).coerceAtMost(base)
+        val wanted = (base + (hostY - safeGap - baseBottom)).coerceAtMost(base)
 
         if (abs(target.translationY - wanted) > 0.5f) target.translationY = wanted
 
@@ -148,9 +150,9 @@ internal fun GlassHostLayout.adjustWeiboFloatingReward() {
 
         repeat(4) {
 
-            parent?.clipChildren = false
-
-            parent?.clipToPadding = false
+            val group = parent ?: return
+            if (group.clipChildren) group.clipChildren = false
+            if (group.clipToPadding) group.clipToPadding = false
 
             parent = parent?.parent as? ViewGroup
 

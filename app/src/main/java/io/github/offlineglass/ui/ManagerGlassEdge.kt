@@ -33,7 +33,7 @@ internal class ManagerGlassEdge {
     private val radii = FloatArray(8)
 
     fun draw(scope: DrawScope, shape: Shape, dark: Boolean, alpha: Float,
-        lightX: Float = .5f, lightY: Float = -.3f, blackOutline: Boolean = true,
+        lightX: Float = 0f, lightY: Float = -1f, blackOutline: Boolean = true,
         hiddenProgress: Float? = null) {
         if (scope.size.width <= 0f || scope.size.height <= 0f) return
         val target = scope.drawContext.canvas.nativeCanvas

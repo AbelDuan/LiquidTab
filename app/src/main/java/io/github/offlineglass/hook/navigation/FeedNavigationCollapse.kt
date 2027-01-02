@@ -14,17 +14,19 @@ import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.adapters.AdapterBarLayout
 import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
-import io.github.offlineglass.hook.compat.XC_MethodHook
-import io.github.offlineglass.hook.compat.XposedBridge
+import io.github.offlineglass.hook.WindowTouchDispatch
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import kotlin.math.abs
 
 /** A verified page can use the idle timer, the scroll gesture, or both. */
-internal data class FeedCollapsePage(
+internal data class FeedCollapsePage @JvmOverloads constructor(
     val key: Any,
     val dwellMs: Long? = null,
     val collapseOnScroll: Boolean = dwellMs == null,
+    /** Native playback temporarily removes the chrome without leaving this page. */
+    val retainOnHide: Boolean = false,
+    val expandOnScroll: Boolean = true,
 )
 
 /** One non-consuming window observer, with gesture state owned by the active main bar. */
@@ -49,6 +51,7 @@ internal class FeedNavigationCollapse(
     private fun landscapeAllowed(): Boolean = host.feedCollapseLandscapeAllowed()
     private var window = WeakReference<View>(null)
     val progress get() = session.motion.progress
+    val retainsPageShape get() = session.motion.retainsPageShape
     private val bounds = Rect()
     private val rootLocation = IntArray(2)
     private val feedSearch = ArrayDeque<View>()
@@ -61,7 +64,9 @@ internal class FeedNavigationCollapse(
     private var vertical = false
     private var animation: ValueAnimator? = null
     private var currentDwellPage: Any? = null
+    private var dwellPosted = false
     private val collapseAfterDwell = Runnable {
+        dwellPosted = false
         val page = if (pageMode != null) pageMode.invoke()?.takeIf { it.dwellMs != null } else dwellPage?.invoke()
         if (enabled() && eligible() && hasGestureWindow() && currentDwellPage != null &&
             page == currentDwellPage) move(true, timed = true) else update()
@@ -120,7 +125,7 @@ internal class FeedNavigationCollapse(
             if (page != currentDwellPage) {
                 currentDwellPage = page
                 unbindInput()
-                move(false)
+                if (!session.motion.continuesPage(page)) move(false)
                 restartDwell()
             }
             if (page?.collapseOnScroll == true) bindInput(current) else unbindInput()
@@ -140,12 +145,23 @@ internal class FeedNavigationCollapse(
         resumeMotion()
     }
 
+    private fun labelWidth(base: AdapterBarLayout?, height: Int, density: Float) =
+        compactLabelWidth?.invoke()?.let {
+            TextNavigationStyle.compactCapsuleWidth(it, height, base?.mainHeight ?: height.toFloat(), density)
+        }
+
+    // Give the first expanded composition the same compact endpoint as its animation.
+    fun compactTarget(base: AdapterBarLayout?, width: Int, height: Int): Float {
+        val density = host.resources.displayMetrics.density
+        val initial = base?.mainHeight ?: height.toFloat()
+        return minOf(base?.mainWidth ?: width.toFloat(),
+            labelWidth(base, height, density) ?: EdgeNavigationCollapse.compactHeight(initial, density))
+    }
+
     fun layout(base: AdapterBarLayout?, width: Int, height: Int, slots: Int): AdapterBarLayout? {
         if (progress <= 0f || width <= height || height <= 0) return base
         val density = host.resources.displayMetrics.density
-        val compactWidth = compactLabelWidth?.invoke()?.let {
-            TextNavigationStyle.compactCapsuleWidth(it, height, base?.mainHeight ?: height.toFloat(), density)
-        }
+        val compactWidth = labelWidth(base, height, density)
         cachedLayout?.let {
             if (cachedBase == base && cachedWidth == width && cachedHeight == height && cachedSlots == slots &&
                 cachedCompactWidth == compactWidth && it.collapseProgress == progress) return it
@@ -161,16 +177,23 @@ internal class FeedNavigationCollapse(
         }
     }
 
-    private fun restartDwell() {
+    private fun cancelDwell() {
+        if (!dwellPosted) return
+        dwellPosted = false
         host.removeCallbacks(collapseAfterDwell)
+    }
+
+    private fun restartDwell() {
+        cancelDwell()
         val delay = (currentDwellPage as? FeedCollapsePage)?.dwellMs
             ?: if (pageMode == null && dwellPage != null && currentDwellPage != null) dwellDelayMs() else null
-        if (delay != null) host.postDelayed(collapseAfterDwell, delay)
+        if (delay != null && session.motion.target != 1f)
+            dwellPosted = host.postDelayed(collapseAfterDwell, delay)
     }
 
     private fun move(collapsed: Boolean, timed: Boolean = false) {
         if (!session.motion.request(collapsed)) return
-        if (collapsed) host.removeCallbacks(collapseAfterDwell)
+        if (collapsed) cancelDwell()
         if (BuildConfig.DEBUG && pageMode != null && Trace.isEnabled()) {
             val marker = when {
                 !collapsed -> "LiquidTab.FeedExpand"
@@ -204,6 +227,11 @@ internal class FeedNavigationCollapse(
         animation = null
     }
 
+    private fun expandAndRestartDwell() {
+        move(false)
+        restartDwell()
+    }
+
     fun intercept(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             if (progress <= 0f || session.owner.get() !== this || !enabled() || !hasGestureWindow()) return false
@@ -217,8 +245,7 @@ internal class FeedNavigationCollapse(
             MotionEvent.ACTION_UP -> {
                 tap = false
                 if (abs(event.x - tapX) <= slop && abs(event.y - tapY) <= slop) {
-                    move(false)
-                    restartDwell()
+                    expandAndRestartDwell()
                 }
             }
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> tap = false
@@ -259,6 +286,10 @@ internal class FeedNavigationCollapse(
                 if (abs(y - origin) < slop * 2) return
                 vertical = true
                 val wantCollapse = y < origin
+                if (!wantCollapse && (currentDwellPage as? FeedCollapsePage)?.expandOnScroll == false) {
+                    origin = y
+                    return
+                }
                 // Pre-draw owns the recurring availability check. Revalidate
                 // before an actual animation change, not on every MOVE.
                 if (wantCollapse != (session.motion.target > 0f) &&
@@ -304,14 +335,14 @@ internal class FeedNavigationCollapse(
     }
 
     private fun bindInput(current: View) {
-        if (root === current || !install()) return
+        if (root === current || !WindowTouchDispatch.observeFeed()) return
         root = current
         owners[current] = WeakReference(this)
     }
 
     /** A hidden/defocused window stops drawing animation frames but keeps its geometry. */
     fun suspend() {
-        host.removeCallbacks(collapseAfterDwell)
+        cancelDwell()
         currentDwellPage = null
         unbindInput()
         stopMotion()
@@ -330,16 +361,19 @@ internal class FeedNavigationCollapse(
         // No view/activity is retained by the value; recreated hosts in this window inherit the motion.
         private val sessions = WeakHashMap<View, Session>()
         private val owners = WeakHashMap<View, WeakReference<FeedNavigationCollapse>>()
-        private var installed: Boolean? = null
-        private fun install(): Boolean = installed ?: runCatching {
-            XposedBridge.hookAllMethods(Activity::class.java, "dispatchTouchEvent", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val root = (param.thisObject as? Activity)?.window?.peekDecorView() ?: return
-                    val owner = owners[root]?.get() ?: return
-                    (param.args.firstOrNull() as? MotionEvent)?.let(owner::observe)
-                }
-            }).isNotEmpty()
-        }.onFailure { android.util.Log.w("LiquidTab", "Unable to observe feed scroll", it) }
-            .getOrDefault(false).also { installed = it }
+        /** A companion control can expand only the current gesture owner of its own window. */
+        fun expandFromCompanion(host: GlassHostLayout) {
+            val owner = owners[host.rootView]?.get() ?: return
+            if (owner.host === host && owner.session.owner.get() === owner && owner.progress > 0f &&
+                owner.enabled() && owner.hasGestureWindow() && owner.eligible()) {
+                owner.expandAndRestartDwell()
+            }
+        }
+
+        internal fun afterWindowTouch(activity: Activity, event: MotionEvent) {
+            if (owners.isEmpty()) return
+            val root = activity.window?.peekDecorView() ?: return
+            owners[root]?.get()?.observe(event)
+        }
     }
 }

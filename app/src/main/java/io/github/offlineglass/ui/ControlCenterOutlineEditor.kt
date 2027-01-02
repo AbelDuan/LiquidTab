@@ -13,6 +13,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateIntOffsetAsState
@@ -36,6 +38,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import io.github.offlineglass.config.ControlCenterArrangement
+import io.github.offlineglass.config.ControlCenterEditorViewport
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.verticalScroll
@@ -49,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -83,7 +87,12 @@ import io.github.offlineglass.config.ControlCenterStack
 import io.github.offlineglass.config.ControlCenterMediaCardMetrics
 import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.config.ManagerSettings
-import io.github.offlineglass.hook.adapters.systemui.SystemUiGlassCurve
+import io.github.offlineglass.hook.adapters.systemui.SystemUiGlasmioCurve
+import io.github.offlineglass.hook.adapters.systemui.SystemUiControlOrder
+import io.github.offlineglass.hook.adapters.systemui.SystemUiEditSession
+import io.github.offlineglass.hook.adapters.systemui.SystemUiEditorPlate
+import io.github.offlineglass.hook.adapters.systemui.LocalSystemUiEditorConfig
+import io.github.offlineglass.hook.adapters.systemui.systemUiEditorSurface
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -135,6 +144,17 @@ internal fun ControlCenterOutlineEditor(
     padding: PaddingValues,
     settings: ManagerSettings,
     save: (GlassConfig) -> Unit,
+) = key(io.github.offlineglass.config.SystemUiEditorStore.revision) {
+    ControlCenterBoard(config, padding, settings, save, null)
+}
+
+@Composable
+internal fun ControlCenterBoard(
+    config: GlassConfig,
+    padding: PaddingValues,
+    settings: ManagerSettings,
+    save: (GlassConfig) -> Unit,
+    native: SystemUiEditSession?,
 ) {
     val dynamicColor = settings.dynamicColor
     val confirm = LocalManagerConfirmation.current
@@ -144,18 +164,21 @@ internal fun ControlCenterOutlineEditor(
     val configuration = LocalConfiguration.current
     val resolver = context.contentResolver
     val icons = remember(context, configuration) { ControlCenterIcons(context) }
-    var blueprint by remember(context, configuration) { mutableStateOf(ControlCenterBlueprint.read(context)) }
+    var managerPreview by remember(context, configuration) {
+        mutableStateOf(if (native == null) ControlCenterBlueprint.read(context) else null)
+    }
+    val blueprint = native?.preview ?: managerPreview
     var fusionHeight by remember(configuration) {
-        mutableStateOf(ControlCenterBlueprint.fusionHeight(configuration.orientation))
+        mutableStateOf(native?.fusionHeight ?: ControlCenterBlueprint.fusionHeight(configuration.orientation))
     }
     fun readCardLabels() = listOf("card:wifi", "card:cell").mapNotNull { key ->
-        ControlCenterBlueprint.cardLabel(key)?.let { key to it }
+        (if (native != null) SystemUiControlOrder.editorLabel(key) else ControlCenterBlueprint.cardLabel(key))?.let { key to it }
     }.toMap()
     var cardLabels by remember { mutableStateOf(readCardLabels()) }
     var artworkRevision by remember { mutableIntStateOf(0) }
-    DisposableEffect(resolver, configuration) {
+    if (native == null) DisposableEffect(resolver, configuration) {
         fun read() {
-            blueprint = ControlCenterBlueprint.read(context)
+            managerPreview = ControlCenterBlueprint.read(context)
             fusionHeight = ControlCenterBlueprint.fusionHeight(configuration.orientation)
         }
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
@@ -171,7 +194,6 @@ internal fun ControlCenterOutlineEditor(
             resolver.registerContentObserver(ControlCenterBlueprint.orderUri, false, observer)
             resolver.registerContentObserver(Settings.Secure.getUriFor(ControlCenterBlueprint.TILES), false, observer)
             resolver.registerContentObserver(Settings.Secure.getUriFor(ControlCenterBlueprint.WORDLESS), false, observer)
-            resolver.registerContentObserver(Settings.Secure.getUriFor(ControlCenterBlueprint.DEVICE_CONTROL), false, observer)
             resolver.registerContentObserver(ControlCenterBlueprint.cardLabelUri, false, labelObserver)
         }
         cardLabels = readCardLabels()
@@ -191,20 +213,14 @@ internal fun ControlCenterOutlineEditor(
         return
     }
     val saved = remember(config.systemUiControlArrangement, nativeLayout.width) {
-        ControlCenterArrangement.decode(config.systemUiControlArrangement)
+        if (native != null) null else ControlCenterArrangement.decode(config.systemUiControlArrangement)
             ?.takeIf { it.board.width == nativeLayout.width }
     }
-    val fusionEnabled = blueprint?.fusionEnabled != false
-    val base = remember(saved, nativeLayout, fusionEnabled) {
-        val native = ControlCenterArrangement(nativeLayout, hidden = if (fusionEnabled) emptySet() else setOf("fusion"))
-        val current = saved?.includeNativeTiles(nativeLayout.controls.map { it.key })
-        if (fusionEnabled) current ?: native else current?.withoutDeviceCenter() ?: native
+    val base = remember(saved, nativeLayout) {
+        saved?.includeNativeTiles(nativeLayout.controls.map { it.key }) ?: ControlCenterArrangement(nativeLayout)
     }
-    LaunchedEffect(fusionEnabled) {
-        if (!fusionEnabled && selectedKey == "fusion") selectedKey = null
-    }
-    var draft by remember(fusionEnabled) { mutableStateOf<ControlCenterArrangement?>(null) }
-    var drag by remember(fusionEnabled) { mutableStateOf<OutlineDrag?>(null) }
+    var draft by (native?.draft ?: remember { mutableStateOf<ControlCenterArrangement?>(null) })
+    var drag by remember { mutableStateOf<OutlineDrag?>(null) }
     var editSelection by remember { mutableStateOf<String?>(null) }
     var selectedStackMember by remember { mutableStateOf<String?>(null) }
     var dissolvingStack by remember { mutableStateOf<StackDissolve?>(null) }
@@ -215,9 +231,13 @@ internal fun ControlCenterOutlineEditor(
             dissolvingStack = null
         }
     }
-    val stackPageState = LocalControlCenterStackPage.current ?: remember { mutableStateOf<String?>(null) }
-    var stackPage by stackPageState
-    DisposableEffect(stackPageState) { onDispose { stackPageState.value = null } }
+    val stackPageState = if (native != null) null else LocalControlCenterStackPage.current
+        ?: remember { mutableStateOf<String?>(null) }
+    val stackPage = native?.stackPage?.value ?: stackPageState?.value
+    fun showStack(key: String?) {
+        if (native != null) native.showStack(key) else stackPageState?.value = key
+    }
+    if (stackPageState != null) DisposableEffect(stackPageState) { onDispose { stackPageState.value = null } }
     val scroll = remember { ScrollState(0) }
     var stackDropError by remember { mutableStateOf(false) }
     var layoutError by remember { mutableStateOf(false) }
@@ -225,7 +245,7 @@ internal fun ControlCenterOutlineEditor(
         val updated = next.withoutFusionTwoRows()
         val current = draft ?: base
         if (current == updated) return null
-        val encoded = updated.forStorage()?.encode() ?: run { layoutError = true; return null }
+        val encoded = updated.encode()
         if (ControlCenterArrangement.decode(encoded) == null) {
             layoutError = true
             return null
@@ -240,10 +260,10 @@ internal fun ControlCenterOutlineEditor(
     }
     fun endEdit() {
         drag = null
-        draft = null
+        if (native == null) draft = null
         editSelection = null
         selectedStackMember = null
-        stackPage = null
+        showStack(null)
         stackDropError = false
         layoutError = false
     }
@@ -252,46 +272,71 @@ internal fun ControlCenterOutlineEditor(
             ?.let(source::previewFusionTwoRows) ?: source
     val storedArrangement = draft ?: base
     val arrangement = remember(storedArrangement, fusionHeight) { withLiveFusion(storedArrangement) }
-    val customized = saved != null || (draft != null && draft != base)
-    val display = remember(arrangement, customized) {
-        arrangement.displayLayout(alignTallControls = customized)
+    val customized = if (native != null) config.systemUiControlArrangement.isNotEmpty()
+        else saved != null || (draft != null && draft != base)
+    val labelGap = native?.labelGap ?: 0
+    val display = remember(arrangement, customized, labelGap) {
+        arrangement.displayLayout(alignTallControls = customized).withLabels(labelGap)
     }
     val layout = remember(arrangement.board, display) {
         val height = maxOf(arrangement.board.height, display.controls.maxOfOrNull { it.y + it.height } ?: 0)
-        arrangement.board.copy(height = height, controls = display.controls)
+        arrangement.board.copy(height = height, controls = if (native == null) display.controls
+            else display.controls.filterNot { it.key == "edit" })
     }
     val editing = draft != null
     val editingLayout = editing && selectedKey == null
     val panelSurface = MiuixTheme.colorScheme.surface
     val panelButton = Color(0xFFE2E2E2)
-    val liquidActions = settings.liquidGlassEnabled && !settings.solidBarEnabled
-    val actionBackdrop = rememberLayerBackdrop {
+    val liquidActions = native == null && settings.liquidGlassEnabled && !settings.solidBarEnabled
+    val actionBackdrop = if (liquidActions) rememberLayerBackdrop {
         drawRect(panelSurface)
         drawContent()
-    }
+    } else null
     val liveArrangement by rememberUpdatedState(arrangement)
     val liveDisplay by rememberUpdatedState(display)
     val liveBase by rememberUpdatedState(base)
     val liveEdit by rememberUpdatedState<(ControlCenterArrangement) -> Unit>(::edit)
     val livePersistEdit by rememberUpdatedState<(ControlCenterArrangement) -> ControlCenterArrangement?>(::persistEdit)
     LaunchedEffect(fusionHeight) { drag = null }
-    BackHandler(enabled = editing) { if (stackPage != null) stackPage = null else endEdit() }
+    if (native == null) BackHandler(enabled = editing) { if (stackPage != null) showStack(null) else endEdit() }
+    else {
+        SideEffect {
+            native.backAction = {
+                when {
+                    selectedKey != null -> { selectedKey = null; true }
+                    editSelection != null -> { editSelection = null; selectedStackMember = null; true }
+                    else -> false
+                }
+            }
+        }
+    }
+    fun tileArtwork(key: String) = if (native == null) ControlCenterBlueprint.tileIcon(key)
+        else native.icon(key)
+    val editStates = native?.chipStates
     fun stackArtwork(key: String): ControlCenterIcons.Icon? {
         ControlCenterBlueprint.stackIcon(key)?.let(icons::nativeTile)?.let { art ->
             val title = ControlCenterBlueprint.tileIcon(key)?.label?.takeIf { it.isNotBlank() }
             return art.copy(label = title ?: icons.forControl(key)?.label)
         }
-        val active = cardLabels[key]?.active == true
+        val active = editStates?.get(key)?.active ?: (cardLabels[key]?.active == true)
         return if (key == "card:wifi" || key == "card:cell") icons.cardIcon(key, active)
-        else ControlCenterBlueprint.tileIcon(key)?.let(icons::nativeTile) ?: icons.forControl(key)
+        else tileArtwork(key)?.let(icons::nativeTile) ?: icons.forControl(key)
     }
     val media = layout.controls.firstOrNull { it.key == "media" }
         ?: arrangement.board.controls.firstOrNull { it.key == "media" }
     val detailKey = draft?.stack(stackPage.orEmpty())?.key
-    AnimatedContent(detailKey, modifier = Modifier.fillMaxSize(), transitionSpec = {
+    val pages = if (native == null) Modifier.fillMaxSize() else Modifier.fillMaxSize().clipToBounds()
+    AnimatedContent(detailKey, modifier = pages, transitionSpec = {
         val direction = if (targetState != null) 1 else -1
-        (fadeIn(tween(210)) + slideInHorizontally(tween(230)) { direction * it / 5 }) togetherWith
-            (fadeOut(tween(170)) + slideOutHorizontally(tween(210)) { -direction * it / 5 })
+        if (native != null) {
+            // Adjacent panes share a seam. Alpha on an entire board creates a
+            // scrolling offscreen target containing every live backdrop lens.
+            (slideInHorizontally(tween(230)) { direction * it } togetherWith
+                slideOutHorizontally(tween(230)) { -direction * it }).using(null)
+        } else {
+            (fadeIn(tween(210)) + slideInHorizontally(tween(230)) { direction * it / 5 }) togetherWith
+                (fadeOut(tween(170)) + slideOutHorizontally(tween(210)) { -direction * it / 5 })
+        }
     }, label = "controlCenterPage") { pageKey ->
     if (pageKey != null) {
         val liveDetail = draft?.stack(pageKey)
@@ -300,6 +345,7 @@ internal fun ControlCenterOutlineEditor(
         val detailStack = liveDetail ?: retainedDetail ?: return@AnimatedContent
         val compactMedia = media ?: layout.controls.firstOrNull { it.key == detailStack.key } ?: return@AnimatedContent
         val mediaRadiusLimit = icons.mediaCardMetrics?.compactRadiusLimit(compactMedia) ?: compactMedia.limit
+        EditorDetailViewport(native) {
         ControlCenterStackEditor(detailStack, config, padding, settings, compactMedia.nativeRadius,
             mediaRadiusLimit, icons, artworkRevision, ::stackArtwork,
             label = { key -> cardLabels[key]?.title ?: if (key == "card:wifi" || key == "card:cell") {
@@ -312,22 +358,21 @@ internal fun ControlCenterOutlineEditor(
                 save(config.copy(systemUiControlRadii =
                     ControlCenterLayout.withOverride(config.systemUiControlRadii, group, value)))
             },
+            native = native,
             onUpdate = { next -> draft?.updateStack(next)?.let(::edit) },
             onRemove = { key ->
                 val updated = draft?.removeStackMember(detailStack.key, key)
                 if (updated != null) {
                     edit(updated)
-                    if (updated.stack(detailStack.key) == null) stackPage = null
+                    if (updated.stack(detailStack.key) == null) showStack(null)
                 }
             })
+        }
         return@AnimatedContent
     }
     val overrides = remember(config.systemUiControlRadii) { ControlCenterLayout.overrides(config.systemUiControlRadii) }
     val selected = layout.controls.firstOrNull { it.key == selectedKey }
     val selectedGroup = selected?.cornerGroup
-    val groupControls = remember(layout, selectedGroup) {
-        layout.controls.filter { it.cornerGroup == selectedGroup }
-    }
     fun expandedMetrics(control: ControlCenterLayout.Control) =
         icons.expandedCardMetrics.takeIf { control.cornerGroup == ControlCenterLayout.EXPANDED_CARD_RADIUS_GROUP }
     fun radiusLimit(control: ControlCenterLayout.Control): Float =
@@ -355,19 +400,21 @@ internal fun ControlCenterOutlineEditor(
         save(config.copy(systemUiControlRadii =
             ControlCenterLayout.withOverride(config.systemUiControlRadii, group, value)))
     }
-    BackHandler(enabled = selected != null) { selectedKey = null }
+    if (native == null) BackHandler(enabled = selected != null) { selectedKey = null }
     val density = LocalDensity.current
     fun OutlineDrag.dropTarget(scrollOffset: Int) = IntOffset(
         (originX + delta.x).roundToInt(),
         (originY + delta.y + scrollOffset - scrollStart).roundToInt(),
     )
     val layoutTopInset = with(density) { padding.calculateTopPadding().roundToPx() }
+    val boardOffset = native?.let { it.inset - arrangement.top }
+        ?: (layoutTopInset - arrangement.top).coerceAtLeast(0)
     fun extract(move: OutlineDrag): ControlCenterArrangement? {
         val group = move.stack ?: return null
         val source = liveDisplay.controls.firstOrNull { it.key == group } ?: return null
         val target = move.dropTarget(scroll.value)
         val x = target.x + move.grabX
-        val y = move.pointerY + move.delta.y + scroll.value - (layoutTopInset - liveArrangement.top).coerceAtLeast(0)
+        val y = move.pointerY + move.delta.y + scroll.value - boardOffset
         if (x >= source.x && x < source.x + source.width && y >= source.y && y < source.y + source.height) return null
         if (x !in 0f..liveArrangement.board.width.toFloat() || y < liveArrangement.top) return null
         return liveArrangement.dropStackMember(group, move.key, target.x, liveDisplay.gridY(target.y))
@@ -377,7 +424,7 @@ internal fun ControlCenterOutlineEditor(
         val single = ControlCenterStack.accepts(move.key)
         if (!single && liveArrangement.stack(move.key) == null) return null
         val x = move.originX + move.grabX + move.delta.x
-        val y = move.pointerY + move.delta.y + scroll.value - (layoutTopInset - liveArrangement.top).coerceAtLeast(0)
+        val y = move.pointerY + move.delta.y + scroll.value - boardOffset
         return liveDisplay.controls.firstOrNull { control ->
             control.key != move.key && control.key != move.stack &&
                 ((single && move.stack == null && ControlCenterStack.accepts(control.key)) || liveArrangement.stack(control.key) != null) &&
@@ -389,13 +436,13 @@ internal fun ControlCenterOutlineEditor(
             control.key to (central || liveArrangement.stack(control.key) != null)
         }
     }
-    val stackHover by remember(scroll, layoutTopInset) {
+    val stackHover by remember(scroll, boardOffset) {
         derivedStateOf { drag?.let(::hoverAt) }
     }
     val hoverKey = stackHover?.first
     val groupTarget = hoverKey.takeIf { stackHover?.second == true }
     val liveHover by rememberUpdatedState(hoverKey)
-    val proposed by remember(scroll, layoutTopInset) {
+    val proposed by remember(scroll, boardOffset) {
         derivedStateOf {
             drag?.takeIf { it.started }?.let { move ->
                 if (liveHover != null) return@let null
@@ -405,7 +452,9 @@ internal fun ControlCenterOutlineEditor(
             }
         }
     }
-    val proposedPositions = remember(proposed) { proposed?.alignedControls()?.associateBy { it.key }.orEmpty() }
+    val proposedPositions = remember(proposed, labelGap) {
+        proposed?.displayLayout()?.withLabels(labelGap)?.controls?.associateBy { it.key }.orEmpty()
+    }
     val accent = controlCenterAccent(dynamicColor)
     var menuHeight by remember { mutableIntStateOf(0) }
     val insetTop = with(density) { padding.calculateTopPadding().roundToPx() }
@@ -413,12 +462,30 @@ internal fun ControlCenterOutlineEditor(
     var editorHeight by remember { mutableIntStateOf(0) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = constraints.maxWidth.toFloat()
+        val hostWidth = constraints.maxWidth
+        val viewport = if (native == null) null else remember(native, arrangement.board, hostWidth, density) {
+            ControlCenterEditorViewport.fit(arrangement.board, hostWidth,
+                with(density) { 8.dp.roundToPx() }, with(density) { 14.dp.roundToPx() })
+        }
+        if (native != null && viewport != null) {
+            LaunchedEffect(viewport, draft, fusionHeight) { native.refreshSize(viewport) }
+        }
+        fun boardDelta(delta: Offset) = if (viewport == null) delta else delta / viewport.scale
+        fun hostY(y: Int) = viewport?.hostY(y.toFloat())?.roundToInt() ?: y
         val edge = with(density) { 48.dp.toPx() }
-        LaunchedEffect(drag?.takeIf { it.started }?.key) {
+        LaunchedEffect(drag?.takeIf { it.started }?.key, viewport) {
             while (drag?.started == true) {
                 withFrameNanos { }
                 val activeDrag = drag ?: break
                 val pointer = activeDrag.pointerY + activeDrag.delta.y
+                if (native != null && viewport != null) {
+                    // A stationary pointer sends no move events while the native
+                    // RecyclerView scrolls its entire holder underneath it.
+                    val consumed = native.dragScroll(viewport.hostY(pointer))
+                    if (consumed != 0 && drag === activeDrag)
+                        drag = activeDrag.copy(delta = activeDrag.delta + Offset(0f, viewport.boardDistance(consumed.toFloat())))
+                    continue
+                }
                 val bottomEdge = constraints.maxHeight - systemBottom - editorHeight - edge
                 when {
                     pointer > bottomEdge -> scroll.scrollBy(((pointer - bottomEdge) / 9f).coerceIn(0f, 26f))
@@ -430,7 +497,7 @@ internal fun ControlCenterOutlineEditor(
         val gap = with(density) { 18.dp.toPx() }
         val cardHeight = menuHeight.toFloat()
         // Keep native coordinates while allowing the outlines to scroll behind the shared top blur.
-        val topOffset = (insetTop - arrangement.top).coerceAtLeast(0)
+        val topOffset = boardOffset
         val bottom = (height - systemBottom - cardHeight - gap).coerceAtLeast(gap)
         val menuTop = (insetTop + gap).coerceAtMost(bottom)
         val selectedTop = selected?.let { it.y + topOffset - scroll.value }
@@ -440,14 +507,14 @@ internal fun ControlCenterOutlineEditor(
         val editCardHeight = if (selectedKey != null) {
             maxOf(editorHeight, menuHeight + systemBottom + with(density) { 12.dp.roundToPx() })
         } else editorHeight
-        val editTargetTop = editTarget?.let { it.y + topOffset - scroll.value }
+        val editTargetTop = editTarget?.let { hostY(it.y + topOffset - scroll.value) }
         val editCardTop = height - editCardHeight
         val editAbove = editTargetTop?.minus(gap + editCardHeight)
-        val editFitsBelow = editTargetTop == null || editTargetTop + editTarget.height + gap <= editCardTop
+        val editFitsBelow = editTargetTop == null || editTargetTop + hostY(editTarget.height) + gap <= editCardTop
         val editLift by animateIntOffsetAsState(IntOffset(0,
             if (!editFitsBelow && editAbove != null && editAbove >= insetTop) (editAbove - editCardTop).roundToInt() else 0),
             animationSpec = tween(180), label = "editorAvoidsSelection")
-        val start = (width - layout.width) / 2f
+        val start = viewport?.start?.toFloat() ?: ((width - layout.width) / 2f)
         val right = nativeLayout.controls.filterNot { it.key == "edit" }.maxOf { it.x + it.width }
         val hint = when {
             layoutError -> "当前尺寸无法放入网格，请调整位置后重试"
@@ -470,11 +537,14 @@ internal fun ControlCenterOutlineEditor(
             selected != null -> menuHeight + gap.roundToInt()
             else -> 0
         }
-        Box(Modifier.fillMaxSize().then(if (liquidActions) Modifier.layerBackdrop(actionBackdrop) else Modifier)
-            .verticalScroll(scroll).pointerInput(Unit) {
-            detectTapGestures { selectedKey = null }
+        Box(Modifier.fillMaxSize().then(if (actionBackdrop != null) Modifier.layerBackdrop(actionBackdrop) else Modifier)
+            .then(if (native == null) Modifier.verticalScroll(scroll) else Modifier).pointerInput(Unit) {
+            detectTapGestures {
+                selectedKey = null
+                if (native != null) { editSelection = null; selectedStackMember = null }
+            }
         }) {
-            Box(Modifier.fillMaxWidth().height(with(density) {
+            Box(if (viewport != null) Modifier.editorBoard(viewport).fillMaxSize() else Modifier.fillMaxWidth().height(with(density) {
                 (maxOf(layout.height, proposed?.board?.height ?: 0) + topOffset + systemBottom + menuClearance)
                     .coerceAtLeast(1).toDp()
             })) {
@@ -491,9 +561,12 @@ internal fun ControlCenterOutlineEditor(
                 val isSelected = inRadiusGroup || editSelection == control.key || groupTarget == control.key
                 val stack = arrangement.stack(control.key)
                 val previewStack = proposed?.stack(control.key) ?: stack
-                val stackIcons = remember(previewStack, artworkRevision, cardLabels, icons) {
+                val stackIcons = remember(previewStack, artworkRevision, cardLabels, icons, editStates) {
                     previewStack?.members?.map { stackArtwork(it.key) }.orEmpty()
                 }
+                val stackFills = if (editStates != null && previewStack != null) remember(previewStack, editStates) {
+                    previewStack.members.map { Color(editStates[it.key]?.color ?: 0x38ffffff) }
+                } else null
                 val lifted = drag?.takeIf { it.started && it.stack == control.key }?.key
                 val liftedIndex = previewStack?.members?.indexOfFirst { it.key == lifted } ?: -1
                 fun directMemberAt(point: Offset): Int {
@@ -516,16 +589,26 @@ internal fun ControlCenterOutlineEditor(
                 val value = if (inRadiusGroup) preview ?: percent(control) else percent(control)
                 val isNetworkCard = ControlCenterLayout.isNetworkCard(control.key)
                 val cardLabel = cardLabels[control.key]
-                val activeCard = cardLabel?.active ?: true
-                val tileArt = remember(control.key, artworkRevision) { ControlCenterBlueprint.tileIcon(control.key) }
+                val state = editStates?.get(control.key)
+                val activeCard = state?.active ?: cardLabel?.active ?: (native == null)
+                val lit = native != null && activeCard && (isNetworkCard || control.key.startsWith("tile:"))
+                val tileArt = remember(control.key, artworkRevision, blueprint) { tileArtwork(control.key) }
                 val icon = remember(icons, control.key, activeCard, tileArt) {
                     if (control.key == "fusion") null
                     else if (isNetworkCard) icons.cardIcon(control.key, activeCard)
                     else tileArt?.let(icons::nativeTile) ?: icons.forControl(control.key)
                 }
                 val nativeTitle = remember(icons, control.key) { if (isNetworkCard) icons.cardTitle(control.key) else null }
-                val name = cardLabel?.title ?: nativeTitle ?: icon?.label ?: controlName(control.key)
-                val glyphColor = if (isSelected) accent else MaterialTheme.colorScheme.onSurfaceVariant
+                val name = cardLabel?.title ?: state?.label?.takeIf { it.isNotBlank() } ?: nativeTitle ?: icon?.label ?: tileArt?.label?.takeIf { it.isNotBlank() }
+                    ?: controlName(control.key)
+                val deviceIcons = if (control.key == "fusion") native?.devices.orEmpty() else emptyList()
+                val glyphColor = when {
+                    lit -> Color(state?.color ?: 0xff3383f5.toInt())
+                    native != null -> Color.White
+                    isSelected -> accent
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                val labelColor = if (lit) Color.Black else glyphColor
                 val tile = control.key.startsWith("tile:")
                 val resizableTile = tile || isNetworkCard
                 val fusion = control.key == "fusion"
@@ -539,17 +622,20 @@ internal fun ControlCenterOutlineEditor(
                     val next = source.resizeFromHandle(control.key, width, fromLeft = side < 0) ?: return null
                     return if (fusion) withLiveFusion(next) else next
                 }
-                val resizeOptions = remember(arrangement, control, editingLayout, editSelection, fusionHeight) {
-                    if (!editingLayout || !(resizableTile || fusion || mediaCard) || editSelection != control.key) emptyMap()
-                    else listOf(-1, 1).associateWith { side ->
+                val resizeOptions = remember(arrangement, control, editingLayout, editSelection == control.key, fusionHeight) {
+                    if (!editingLayout || !(resizableTile || fusion || mediaCard) ||
+                        native == null && editSelection != control.key) emptyMap()
+                    else (if (native != null && editSelection != control.key) listOf(1) else listOf(-1, 1)).associateWith { side ->
                         val widths = if (mediaCard) listOf(2, 4) else if (fusion) listOf(2, 3, 4) else listOf(1, 2)
                         widths.filter { it != columns }.mapNotNull { width ->
-                            val next = resize(arrangement, width, side)
-                            next?.visible?.firstOrNull { it.key == control.key }?.let { (width - columns) to it }
+                            val target = if (native != null && resizableTile)
+                                arrangement.tileHandleTarget(control.key, side < 0)
+                            else resize(arrangement, width, side)?.visible?.firstOrNull { it.key == control.key }
+                            target?.let { (width - columns) to it }
                         }.toMap()
                     }.filterValues { it.isNotEmpty() }
                 }
-                val heightOption = remember(arrangement, control, fusionHeight, editingLayout, editSelection) {
+                val heightOption = remember(arrangement, control, fusionHeight, editingLayout, editSelection == control.key) {
                     if (editingLayout && editSelection == control.key && fusion && columns == 4) {
                         arrangement.lockFusionSingleRow(!control.fusionSingleRowLocked)?.let(::withLiveFusion)
                             ?.visible?.firstOrNull { it.key == control.key }
@@ -560,12 +646,20 @@ internal fun ControlCenterOutlineEditor(
                 var settleJob by remember { mutableStateOf<Job?>(null) }
                 val resizeScope = rememberCoroutineScope()
                 val progress = liveResize ?: if (settling) settle.value else 0f
-                val options = if (verticalResize) heightOption?.let { mapOf(1 to it) }.orEmpty()
-                    else resizeOptions[resizeSide].orEmpty()
+                val options = if (verticalResize) remember(heightOption) {
+                    heightOption?.let { mapOf(1 to it) }.orEmpty()
+                } else resizeOptions[resizeSide].orEmpty()
                 fun stage(index: Int) = options[index] ?: control
-                val detents = options.keys + 0
-                val lower = detents.filter { it <= progress }.maxOrNull() ?: 0
-                val upper = detents.filter { it >= progress }.minOrNull() ?: 0
+                // Zero is the original size. No collections or searches for the
+                // stationary tiles while a different tile is dragged or springing.
+                var lower = 0
+                var upper = 0
+                if (progress != 0f) {
+                    for (step in options.keys) {
+                        if (step <= progress && (step > lower || lower > progress)) lower = step
+                        if (step >= progress && (step < upper || upper < progress)) upper = step
+                    }
+                }
                 val fraction = if (upper == lower) 0f else (progress - lower) / (upper - lower)
                 val end = stage(upper)
                 val startShape = stage(lower)
@@ -582,15 +676,12 @@ internal fun ControlCenterOutlineEditor(
                 val wideFraction = if (resizableTile) interpolate(
                     if (startShape.circular) 0f else 1f, if (end.circular) 0f else 1f) else 0f
                 val curve = config.systemUiShadeContinuousCorners
-                val expandedCurve = if (fraction < .5f) startShape.expandedFusion else end.expandedFusion
-                val sliderCurve = (!expandedCurve && !isNetworkCard && ControlCenterLayout.usesSliderCurve(control.key)) ||
-                    wideFraction > 0f
-                val path = remember(w, h, radius, curve, value >= 100f, control.circular, sliderCurve, config.systemUiGlasmioCurve) {
+                val path = remember(w, h, radius, curve, value >= 100f, control.circular) {
                     when {
                         control.circular && w <= h + .5f && value >= 100f -> Path().apply {
                             addCircle(w / 2f, h / 2f, minOf(w, h) / 2f, Path.Direction.CW)
                         }
-                        curve -> SystemUiGlassCurve.contour(w, h, radius, slider = sliderCurve, glasmio = config.systemUiGlasmioCurve)
+                        curve -> SystemUiGlasmioCurve.contour(w, h, radius)
                         else -> Path().apply { addRoundRect(0f, 0f, w, h, radius, radius, Path.Direction.CW) }
                     }.asComposePath()
                 }
@@ -622,7 +713,7 @@ internal fun ControlCenterOutlineEditor(
                                 editSelection = control.key
                                 selectedStackMember = member
                             } else if (draft != null) {
-                                editSelection = control.key
+                                editSelection = control.key.takeUnless { native != null && editSelection == it }
                                 selectedStackMember = null
                             }
                             else selectedKey = control.key.takeUnless { inRadiusGroup }
@@ -635,7 +726,7 @@ internal fun ControlCenterOutlineEditor(
                         })
                         .then(if (control.key == "edit") Modifier else Modifier
                             .onGloballyPositioned { dragCoordinates = it }
-                            .pointerInput(control.key) {
+                            .pointerInput(control.key, viewport) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 val press = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
@@ -646,6 +737,7 @@ internal fun ControlCenterOutlineEditor(
                                 // resize handles appear and the board scrolls underneath it.
                                 try {
                                     val item = liveControl
+                                    native?.disallowIntercept(true)
                                     selectedKey = null
                                     if (draft == null) draft = liveBase
                                     editSelection = item.key
@@ -666,9 +758,9 @@ internal fun ControlCenterOutlineEditor(
                                         val point = dragCoordinates?.takeIf { it.isAttached }?.localToRoot(change.position)
                                             ?: return@awaitEachGesture
                                         change.consume()
-                                        val travel = point - origin
+                                        val travel = boardDelta(point - origin)
                                         drag = drag?.let {
-                                            it.copy(delta = travel, started = it.started || travel.getDistance() >= viewConfiguration.touchSlop)
+                                            it.copy(delta = travel, started = it.started || (point - origin).getDistance() >= viewConfiguration.touchSlop)
                                         }
                                         if (!change.pressed) break
                                     }
@@ -690,7 +782,8 @@ internal fun ControlCenterOutlineEditor(
                                             val group = liveArrangement.stack(move.stack)
                                             if (group?.members?.size == 2) {
                                                 val index = group.members.indexOfFirst { it.key != move.key }
-                                                val survivor = next.alignedControls().firstOrNull { it.key == group.members[index].key }
+                                                val survivor = next.displayLayout().withLabels(labelGap).controls
+                                                    .firstOrNull { it.key == group.members[index].key }
                                                 val anchor = liveDisplay.controls.firstOrNull { it.key == group.key }
                                                 if (anchor != null && survivor != null) {
                                                     dissolvingStack = StackDissolve(anchor, survivor, index,
@@ -718,24 +811,29 @@ internal fun ControlCenterOutlineEditor(
                                         }
                                     }
                                 } finally {
+                                    native?.disallowIntercept(false)
                                     drag = null
                                 }
                             }
                         }),
                     contentAlignment = Alignment.Center,
                 ) {
+                    if (native != null) SystemUiEditorPlate(Modifier.matchParentSize(), config, radius,
+                        control.circular && w <= h + .5f && value >= 100f, native.panelColors, active = lit)
                     Canvas(Modifier.matchParentSize()) {
                         if (pressed.value || isSelected) {
                             drawPath(path, accent.copy(alpha = if (pressed.value) .20f else .12f))
                         }
-                        drawPath(path, if (isSelected) accent else outline, style = Stroke(if (isSelected) 2.dp.toPx() else 1.dp.toPx()))
+                        if (native == null || isSelected)
+                            drawPath(path, if (isSelected) accent else outline, style = Stroke(if (isSelected) 2.dp.toPx() else 1.dp.toPx()))
                         if (stack != null) drawStackPreview(stackIcons, icons, glyphColor,
                             selected = previewStack?.members?.indexOfFirst { it.key == selectedStackMember } ?: -1,
-                            lifted = liftedIndex)
+                            lifted = liftedIndex, fills = stackFills)
+                        if (deviceIcons.isNotEmpty()) drawEditorDevices(deviceIcons)
                         if (control.key == "media") icons.mediaCardMetrics?.let { media ->
                             val cover = if (mediaExpansion > 0f) icons.wideMediaCoverExample else icons.mediaCoverExample
                             drawMediaCorners(media, radius, glyphColor, cover, icons.mediaDeviceExample,
-                                mediaExpansion, curve && mediaExpansion > 0f, config.systemUiGlasmioCurve)
+                                mediaExpansion, curve && mediaExpansion > 0f)
                             if (mediaExpansion > 0f) media.wideLayout(size.width.roundToInt(), size.height.roundToInt())?.let {
                                 drawWideMediaPreview(it, glyphColor.copy(alpha = mediaExpansion), icons.mediaPlaybackExamples)
                             }
@@ -770,17 +868,37 @@ internal fun ControlCenterOutlineEditor(
                             Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontSize = with(density) { metrics.titleSize.toSp() },
-                                fontWeight = FontWeight.Medium, color = glyphColor)
-                            if (isNetworkCard) Text(cardLabel?.subtitle.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                fontWeight = FontWeight.Medium, color = labelColor)
+                            if (isNetworkCard) Text(cardLabel?.subtitle?.takeIf { it.isNotBlank() } ?: state?.detail.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontSize = with(density) { metrics.subtitleSize.toSp() },
-                                color = glyphColor.copy(alpha = .70f))
+                                color = labelColor.copy(alpha = .70f))
                         }
-                    } else if (stack == null && !resizableTile && icon == null && mediaExpansion < .65f &&
+                    } else if (stack == null && deviceIcons.isEmpty() && (!resizableTile || native != null && control.circular) &&
+                        icon == null && mediaExpansion < .65f &&
                         w >= with(density) { 42.dp.toPx() } && h >= with(density) { 24.dp.toPx() }) {
-                        Text(name, Modifier.padding(horizontal = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        Text(if (control.circular) name.take(1) else name, Modifier.padding(horizontal = 6.dp),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.labelSmall,
                             color = glyphColor)
+                    }
+                }
+                if (native != null && activeDrag == null) {
+                    if (control.circular && wideFraction < .1f && !settling && liveResize == null) {
+                        Text(name, Modifier.align(Alignment.BottomCenter).offset(y = 16.dp - outset)
+                            .requiredWidth(with(density) { (w * 1.19f).toDp() }),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.White,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (control.key in native.removable && liveResize == null && !settling) {
+                        NativeRemoveBadge(name, Modifier.align(Alignment.TopEnd)
+                            .offset(x = 11.dp - outset, y = outset - 11.dp)) {
+                            if (native.remove(control.key)) {
+                                editSelection = null
+                                selectedKey = null
+                            }
+                        }
                     }
                 }
                 if (handlesVisible) for ((side, sizes) in resizeOptions) {
@@ -797,7 +915,7 @@ internal fun ControlCenterOutlineEditor(
                         .zIndex(1f).size(46.dp)
                         .onGloballyPositioned { handleCoordinates = it }
                         .semantics { contentDescription = if (side < 0) "左侧尺寸把手" else "右侧尺寸把手" }
-                        .pointerInput(control.key, columns, side, travelLimit, minStep, maxStep, heightOption, atEdge, width) {
+                        .pointerInput(control.key, columns, side, travelLimit, minStep, maxStep, heightOption, atEdge, width, viewport) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(pass = PointerEventPass.Initial)
                                 if (liveResize != null || settling) return@awaitEachGesture
@@ -807,7 +925,7 @@ internal fun ControlCenterOutlineEditor(
                                 // Use the remaining screen width for its outward expansion gesture.
                                 val outwardLimit = if (atEdge && minStep < 0 && maxStep > 0) {
                                     val remaining = if (side < 0) startInRoot.x else width - startInRoot.x
-                                    (remaining / maxStep).coerceIn(1f, travelLimit)
+                                    ((viewport?.boardDistance(remaining) ?: remaining) / maxStep).coerceIn(1f, travelLimit)
                                 } else travelLimit
                                 settleJob?.cancel()
                                 settling = false
@@ -817,14 +935,15 @@ internal fun ControlCenterOutlineEditor(
                                 down.consume()
                                 var released = false
                                 var axisChosen = false
+                                native?.disallowIntercept(true)
                                 try {
                                     while (true) {
                                         val change = awaitPointerEvent(PointerEventPass.Initial).changes
                                             .firstOrNull { it.id == down.id } ?: break
                                         val point = handleCoordinates?.takeIf { it.isAttached }?.localToRoot(change.position)
                                             ?: break
-                                        val travel = point - startInRoot
-                                        if (!axisChosen && travel.getDistance() >= viewConfiguration.touchSlop) {
+                                        val travel = boardDelta(point - startInRoot)
+                                        if (!axisChosen && (point - startInRoot).getDistance() >= viewConfiguration.touchSlop) {
                                             verticalResize = heightOption != null &&
                                                 kotlin.math.abs(travel.y) > kotlin.math.abs(travel.x)
                                             axisChosen = true
@@ -845,6 +964,7 @@ internal fun ControlCenterOutlineEditor(
                                         if (!change.pressed) { released = true; break }
                                     }
                                 } finally {
+                                    native?.disallowIntercept(false)
                                     val current = liveResize ?: 0f
                                     val steps = if (verticalResize) listOf(0, 1) else sizes.keys + 0
                                     val snapped = if (released) steps.minBy { kotlin.math.abs(it - current) } else 0
@@ -904,7 +1024,7 @@ internal fun ControlCenterOutlineEditor(
                 }.size(with(density) { w.toDp() }, with(density) { h.toDp() })
                     .alpha(((1f - fraction) / .24f).coerceIn(0f, 1f))) {
                     val r = blend(transition.groupRadius, transition.survivorRadius)
-                    val path = SystemUiGlassCurve.contour(size.width, size.height, r, slider = true, glasmio = config.systemUiGlasmioCurve).asComposePath()
+                    val path = SystemUiGlasmioCurve.contour(size.width, size.height, r).asComposePath()
                     drawPath(path, outline, style = Stroke(1.dp.toPx()))
                     art?.let {
                         val ratio = icons.stackGlyphRatio(it)
@@ -920,7 +1040,7 @@ internal fun ControlCenterOutlineEditor(
         val radiusCard: @Composable (String, Modifier) -> Unit = radiusCard@{ popupKey, placement ->
             val control = layout.controls.firstOrNull { it.key == popupKey } ?: return@radiusCard
             val group = control.cornerGroup
-            val peers = layout.controls.filter { it.cornerGroup == group }
+            val peers = remember(layout, group) { layout.controls.filter { it.cornerGroup == group } }
             val limit = peers.minOfOrNull(::maxPercent) ?: 100f
             val title = if (group.startsWith("radius:")) {
                 group.removePrefix("radius:").replace("x", " × ") + " 控件"
@@ -933,10 +1053,22 @@ internal fun ControlCenterOutlineEditor(
                     onValueChangeFinished = { preview?.let { commit(group, it) } })
             }
         }
-        AnimatedContent(if (editing) selectedKey ?: "layout-actions" else null,
-            modifier = Modifier.align(Alignment.BottomCenter).offset { editLift }, contentAlignment = Alignment.BottomCenter,
+        val showActions = native == null || editTarget != null && drag == null
+        AnimatedContent(if (editing && showActions) selectedKey ?: "layout-actions" else null,
+            modifier = Modifier.align(Alignment.BottomCenter).offset {
+                if (native == null) editLift else {
+                    val bottomY = native.homeBottom(constraints.maxHeight) - editCardHeight
+                    val aboveY = editAbove?.roundToInt()
+                    val y = if (editTarget != null && hostY(editTarget.y + topOffset + editTarget.height) > bottomY &&
+                        aboveY != null && aboveY > native.topOffset() + insetTop) aboveY else bottomY
+                    IntOffset(0, y - constraints.maxHeight + editCardHeight)
+                }
+            }, contentAlignment = Alignment.BottomCenter,
             transitionSpec = {
-                if (initialState != null && targetState != null) {
+                if (native != null) {
+                    (slideInVertically(tween(180)) { it } togetherWith
+                        slideOutVertically(tween(150)) { it }).using(null)
+                } else if (initialState != null && targetState != null) {
                     (fadeIn(tween(190)) togetherWith fadeOut(tween(150))).using(
                         SizeTransform(clip = false) { _, _ -> tween(220) })
                 } else {
@@ -954,7 +1086,7 @@ internal fun ControlCenterOutlineEditor(
             val actionHeight = 52.dp
             val shape = remember { BottomBarSquircleShape(CornerSize(actionHeight / 2 + actionInset), -1f) }
             val buttonShape = remember { BottomBarSquircleShape(CornerSize(50), -1f) }
-            val backdrop = actionBackdrop.takeIf { liquidActions }
+            val backdrop = actionBackdrop
             Column(Modifier.fillMaxWidth()
                 .padding(horizontal = 18.dp, vertical = 12.dp).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .onSizeChanged { editorHeight = it.height }
@@ -962,12 +1094,13 @@ internal fun ControlCenterOutlineEditor(
                 .then(outlineActionSurface(backdrop, panelSurface, shape, settings.glass, blurRadius = 2f))
                 .padding(actionInset)) {
                 AnimatedContent(editor.stack(editSelection.orEmpty())?.key, transitionSpec = {
-                    fadeIn(tween(150)) togetherWith fadeOut(tween(110))
+                    if (native != null) slideInVertically(tween(150)) { it } togetherWith slideOutVertically(tween(150)) { it }
+                    else fadeIn(tween(150)) togetherWith fadeOut(tween(110))
                 }, label = "stackActions") { groupKey ->
                     if (groupKey != null) Column {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(actionInset)) {
                             OutlineActionButton("编辑二级页面", Modifier.weight(1f).height(actionHeight),
-                                backdrop, buttonShape, panelButton, Color(0xFF222222), settings.glass) { stackPage = groupKey }
+                                backdrop, buttonShape, panelButton, Color(0xFF222222), settings.glass) { showStack(groupKey) }
                             OutlineActionButton("解散叠放组件", Modifier.weight(1f).height(actionHeight),
                                 backdrop, buttonShape, panelButton, Color(0xFF222222), settings.glass) {
                                 confirm(ManagerConfirmation("解散叠放组件", "将所有内部控件移回通控中心布局。") {
@@ -1004,7 +1137,7 @@ internal fun ControlCenterOutlineEditor(
                         backdrop, buttonShape, panelButton, Color(0xFF222222), settings.glass) {
                         confirm(ManagerConfirmation("重启系统界面", "米家和小米互联服务的卡片进程也会重载。系统界面会短暂隐藏。") {
                             endEdit()
-                            requestSystemUiRestart(context)
+                            if (native == null) requestSystemUiRestart(context) else native.confirmReload()
                         })
                     }
                 }
@@ -1025,6 +1158,11 @@ internal fun ControlCenterOutlineEditor(
 @Composable
 internal fun outlineActionSurface(backdrop: Backdrop?, tint: Color, shape: BottomBarSquircleShape,
     config: GlassConfig, blurRadius: Float = config.blurRadius, tintAlpha: Float? = null): Modifier {
+    val editor = LocalSystemUiEditorConfig.current
+    if (editor != null) {
+        val fill = if (tintAlpha == null) Color(0x63303034) else tint.copy(alpha = tintAlpha)
+        return systemUiEditorSurface(shape, editor, fill, button = tintAlpha != null)
+    }
     if (backdrop == null) return Modifier.background(tint.copy(alpha = tintAlpha ?: 1f), shape).clip(shape)
     val edge = remember { ManagerGlassEdge() }
     val dark = LocalIosDark.current
@@ -1116,8 +1254,11 @@ internal fun ControlCenterRadiusPopup(
                 try { drawContent() } finally { capture.recording = false }
             }
         }
+        val editor = LocalSystemUiEditorConfig.current
+        val panel = if (editor != null) systemUiEditorSurface(shape, editor, Color(0x80303034))
+            else Modifier.clip(shape).background(surface)
         Box(modifier.fillMaxWidth().padding(horizontal = 22.dp)
-            .shadow(16.dp, shape, clip = false).clip(shape).background(surface)) {
+            .shadow(16.dp, shape, clip = false).then(panel)) {
             CompositionLocalProvider(
                 LocalIosCardBackdrop provides backdrop.takeIf { ios },
                 LocalIosCaptureState provides capture.takeIf { ios },
@@ -1150,13 +1291,13 @@ internal fun ControlCenterRadiusPopup(
 
 
 private fun DrawScope.drawMediaCorners(metrics: ControlCenterMediaCardMetrics, radius: Float, color: Color,
-    cover: Drawable?, device: Drawable?, expansion: Float, continuous: Boolean, glasmio: Boolean) {
+    cover: Drawable?, device: Drawable?, expansion: Float, continuous: Boolean) {
     val rtl = layoutDirection == LayoutDirection.Rtl
     val inset = metrics.coverInset.toFloat()
     val coverSize = metrics.coverSize + (size.height - 2 * inset - metrics.coverSize) * expansion
     val coverStart = if (rtl) size.width - inset - coverSize else inset
     val coverRadius = metrics.coverRadius(radius, coverSize.roundToInt())
-    val clip = if (continuous) SystemUiGlassCurve.contour(coverSize, coverSize, coverRadius, slider = true, glasmio = glasmio)
+    val clip = if (continuous) SystemUiGlasmioCurve.contour(coverSize, coverSize, coverRadius)
         else Path().apply { addRoundRect(0f, 0f, coverSize, coverSize, coverRadius, coverRadius, Path.Direction.CW) }
     translate(coverStart, inset) {
         val path = clip.asComposePath()
@@ -1235,6 +1376,23 @@ private fun DrawScope.drawWideMediaPreview(g: ControlCenterMediaCardMetrics.Wide
             glyph?.setBounds(x, y, x + side, y + side)
             glyph?.setTint(color.toArgb())
             glyph?.draw(native)
+        }
+    }
+}
+
+private fun DrawScope.drawEditorDevices(devices: List<io.github.offlineglass.hook.adapters.systemui.SystemUiFusionLayout.EditorIcon>) {
+    for (device in devices) {
+        val center = Offset(size.width * device.x, size.height * device.y)
+        val radius = minOf(device.diameter * .5f, center.x, center.y, size.width - center.x, size.height - center.y)
+        if (radius < 1f) continue
+        drawCircle(Color.White.copy(alpha = .14f), radius, center)
+        if (device.more) {
+            for (i in -1..1) drawCircle(Color.White, radius * .085f, center + Offset(i * radius * .35f, 0f))
+        } else device.glyph?.let { icon ->
+            val half = radius * .52f
+            icon.setBounds((center.x - half).roundToInt(), (center.y - half).roundToInt(),
+                (center.x + half).roundToInt(), (center.y + half).roundToInt())
+            drawIntoCanvas { icon.draw(it.nativeCanvas) }
         }
     }
 }

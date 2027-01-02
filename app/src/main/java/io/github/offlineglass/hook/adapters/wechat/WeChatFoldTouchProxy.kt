@@ -29,7 +29,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
     private val rect = RectF()
     private val shape = Path()
     private val node = RenderNode("WeChatFoldButton")
-    private val lens = PostureGlass.shader(KYANT_LENS_SHADER, flowing = false)
+    private val lens by lazy(LazyThreadSafetyMode.NONE) { PostureGlass.shader(KYANT_LENS_SHADER, flowing = false) }
     private val backdropPosition = IntArray(2)
     private val backdropOrigin = IntArray(2)
     private val backdropInputs = io.github.offlineglass.rendering.ExactRenderInputs(5)
@@ -38,63 +38,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
     private val sourceScroll = ViewTreeObserver.OnScrollChangedListener { invalidateBackdrop() }
     private val sourceLayout = OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> invalidateBackdrop() }
     private val effectInputs = io.github.offlineglass.rendering.ExactRenderInputs(6)
-    private var arrowRotation = 0f
-    private var arrowTarget = 0f
-    private var collapsed: Boolean? = null
-    private var arrowAnimation: android.animation.ValueAnimator? = null
-    var togglePinnedChats: (() -> Boolean)? = null
-    var returnToTop: (() -> Boolean)? = null
-    private var pressedPlanB = false
-
-    fun setFoldState(next: Boolean?) {
-        if (next == collapsed) return
-        val hadState = collapsed != null
-        collapsed = next
-        contentDescription = if (next == true) "展开置顶聊天" else "收起置顶聊天"
-        if (next == null) return
-        arrowAnimation?.cancel()
-        if (!hadState || !visibilityTarget) {
-            arrowTarget = if (next) 0f else 180f
-            arrowRotation = arrowTarget
-            invalidate()
-            return
-        }
-        val start = arrowRotation
-        arrowTarget += 180f
-        arrowAnimation = android.animation.ValueAnimator.ofFloat(start, arrowTarget).apply {
-            duration = 220L
-            addUpdateListener {
-                arrowRotation = it.animatedValue as Float
-                invalidate()
-            }
-            start()
-        }
-    }
-
     private var visibilityTarget = false
-    var planB = false
-        private set
-
-    fun setPlanB(enabled: Boolean) {
-        if (planB == enabled) return
-        planB = enabled
-        arrowAnimation?.cancel()
-        collapsed = null
-        if (enabled) {
-            contentDescription = "返回顶部"
-            arrowRotation = 0f
-            arrowTarget = 0f
-        }
-        animate().cancel()
-        visibilityTarget = false
-        alpha = 0f
-        scaleX = 1f
-        scaleY = 1f
-        visibility = INVISIBLE
-        stopWatchingBackdrop()
-        effectInputs.clear()
-        invalidate()
-    }
 
     fun showAnimated() {
         isEnabled = true
@@ -103,29 +47,22 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
         animate().cancel()
         if (visibility != VISIBLE) {
             alpha = 0f
-            if (planB) {
-                scaleX = 0f
-                scaleY = 0f
-            }
         }
         visibility = VISIBLE
         watchBackdrop()
         invalidateBackdrop()
         animate().alpha(1f).scaleX(1f).scaleY(1f)
-            .setInterpolator(if (planB) detachedInterpolator else android.view.animation.AccelerateDecelerateInterpolator())
-            .setDuration(if (planB) DETACHED_DURATION_MS else 180L).withEndAction(null).start()
+            .setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
+            .setDuration(180L).withEndAction(null).start()
     }
 
     fun stopInteraction() {
         isEnabled = false
         isPressed = false
-        pressedPlanB = false
         activeClickTarget = null
         activeBeforeClick = null
         clickTarget = null
         beforeClick = null
-        togglePinnedChats = null
-        returnToTop = null
     }
 
     fun hideWithHost() {
@@ -150,10 +87,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
         visibilityTarget = false
         animate().cancel()
         // View alpha includes the shadow padding and highlight, not just fill.
-        val exit = animate().alpha(0f).setDuration(if (planB) DETACHED_DURATION_MS else 160L)
-        if (planB) {
-            exit.scaleX(0f).scaleY(0f).setInterpolator(detachedInterpolator)
-        }
+        val exit = animate().alpha(0f).setDuration(160L)
         exit.withEndAction {
             if (!visibilityTarget) finishHide()
         }.start()
@@ -161,7 +95,6 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         animate().cancel()
-        arrowAnimation?.cancel()
         stopWatchingBackdrop()
         backdropInputs.clear()
         node.discardDisplayList()
@@ -260,7 +193,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
         if (!control.draw(this, canvas, cfg, dark, input,
                 (backdropOrigin[0] - backdropPosition[0] - inset - (source?.left ?: 0)).toFloat(),
                 (backdropOrigin[1] - backdropPosition[1] - inset - (source?.top ?: 0)).toFloat(),
-                width, height, tint = if (planB) 0xff07c160.toInt() else null, signature = backdropRevision)) {
+                width, height, tint = null, signature = backdropRevision) && cfg.activeGlasmioFace == null) {
         ink.style = Paint.Style.FILL
         ink.color = Color.TRANSPARENT
         ink.setShadowLayer(8f * d, 0f, 2f * d, Color.argb(if (dark) 40 else 48, 0, 0, 0))
@@ -307,18 +240,20 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
                 effectInputs.set(4, cfg.refractionStrength)
                 effectInputs.set(5, d)
                 if (!effectInputs.matches(node)) {
-                    lens.setFloatUniform("size", width.toFloat(), height.toFloat())
-                    lens.setFloatUniform("offset", -pad, -pad)
-                    lens.setFloatUniform("cornerRadii", FloatArray(4) { height / 2f })
-                    lens.setFloatUniform("refractionHeight", 12f * d)
-                    lens.setFloatUniform("refractionAmount", -24f * d * cfg.refractionScale)
-                    lens.setFloatUniform("depthEffect", 0f)
+                    if (cfg.liquidGlassEnabled) {
+                        lens.setFloatUniform("size", width.toFloat(), height.toFloat())
+                        lens.setFloatUniform("offset", -pad, -pad)
+                        lens.setFloatUniform("cornerRadii", FloatArray(4) { height / 2f })
+                        lens.setFloatUniform("refractionHeight", 12f * d)
+                        lens.setFloatUniform("refractionAmount", -24f * d * cfg.refractionScale)
+                        lens.setFloatUniform("depthEffect", 0f)
+                    }
                     val blurEffect = NativeBackdropBlur.effect(blur)
                     node.setRenderEffect(if (cfg.liquidGlassEnabled) RenderEffect.createChainEffect(
                         RenderEffect.createRuntimeShaderEffect(lens, "content"), blurEffect) else blurEffect)
                     effectInputs.commit(node)
                 }
-                PostureGlass.sync(lens, this, posture, cfg.liquidViscosity,
+                if (cfg.liquidGlassEnabled) PostureGlass.sync(lens, this, posture, cfg.liquidViscosity,
                     cfg.flowHorizontalStrength, cfg.flowVerticalStrength)
                 val sample = canvas.save()
                 canvas.translate(-pad, -pad)
@@ -327,35 +262,12 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
             }
         }
         ink.style = Paint.Style.FILL
-        val tint = if (planB) 0xff07c160.toInt() else if (dark) 0xff1c1c1e.toInt() else Color.WHITE
+        val tint = if (dark) 0xff1c1c1e.toInt() else Color.WHITE
         ink.color = cfg.withSurfaceOpacity(tint)
-        if (planB) ink.alpha = ink.alpha.coerceAtLeast(DETACHED_MIN_TINT_ALPHA)
         canvas.drawPath(shape, ink)
         if (isPressed) { ink.color = Color.argb(24, 127, 127, 127); canvas.drawPath(shape, ink) }
         canvas.restoreToCount(save)
         if (cfg.outlineEnabled) host.drawAccessoryPanelHighlight(canvas, rect, height / 2f, shape)
-        }
-        if (planB) {
-            ink.style = Paint.Style.STROKE
-            ink.color = Color.WHITE
-            ink.strokeWidth = 2.8f * d
-            ink.strokeCap = Paint.Cap.ROUND
-            ink.strokeJoin = Paint.Join.ROUND
-            val cx = width / 2f
-            val cy = height / 2f
-            arrow.apply {
-                rewind()
-                moveTo(cx - 7f * d, cy + 3f * d)
-                lineTo(cx, cy - 4f * d)
-                lineTo(cx + 7f * d, cy + 3f * d)
-            }
-            val arrowSave = canvas.save()
-            canvas.rotate(arrowRotation, cx, cy)
-            canvas.drawPath(arrow, ink)
-            canvas.restoreToCount(arrowSave)
-            ink.style = Paint.Style.FILL
-            canvas.restoreToCount(frameSave)
-            return
         }
         ink.style = Paint.Style.FILL
         ink.color = if (dark) Color.WHITE else Color.rgb(36, 36, 36)
@@ -385,11 +297,6 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
 
     override fun performClick(): Boolean {
         if (!isEnabled) return false
-        if (planB) {
-            if (returnToTop?.invoke() != true) return false
-            super.performClick()
-            return true
-        }
         val target = clickTarget?.takeIf { it.isAttachedToWindow && it.isEnabled } ?: return false
         super.performClick()
         beforeClick?.invoke()
@@ -397,8 +304,6 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
     }
 
     companion object {
-        // Round up to the first 8-bit alpha that keeps transparency at or below 50%.
-        private const val DETACHED_MIN_TINT_ALPHA = 128
         const val DETACHED_DURATION_MS = 240L
         val detachedInterpolator = android.view.animation.PathInterpolator(0.4f, 0f, 0.6f, 1f)
 
@@ -480,15 +385,6 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
                 if (event.x < inset || event.y < inset ||
                     event.x >= width - inset || event.y >= height - inset) return false
 
-                if (planB) {
-                    pressedPlanB = isEnabled && returnToTop != null
-                    downX = event.x
-                    downY = event.y
-                    moved = false
-                    isPressed = pressedPlanB
-                    return pressedPlanB
-                }
-
                 activeClickTarget = clickTarget?.takeIf {
 
                     it.isAttachedToWindow && it.visibility == View.VISIBLE && it.isEnabled
@@ -519,17 +415,11 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
 
                 }
 
-                return pressedPlanB || activeClickTarget != null
+                return activeClickTarget != null
 
             }
 
             MotionEvent.ACTION_UP -> {
-                if (pressedPlanB) {
-                    pressedPlanB = false
-                    isPressed = false
-                    if (!moved) performClick()
-                    return true
-                }
 
                 val target = activeClickTarget
 
@@ -559,8 +449,7 @@ internal class WeChatFoldTouchProxy(context: Context) : View(context) {
 
             MotionEvent.ACTION_CANCEL -> {
 
-                val handled = pressedPlanB || activeClickTarget != null
-                pressedPlanB = false
+                val handled = activeClickTarget != null
 
                 isPressed = false
 

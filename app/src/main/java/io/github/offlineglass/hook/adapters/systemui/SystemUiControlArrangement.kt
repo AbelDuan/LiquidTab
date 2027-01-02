@@ -30,6 +30,33 @@ import kotlin.math.roundToInt
 internal object SystemUiControlArrangement {
     private var raw = ""
     private var arrangement: ControlCenterArrangement? = null
+    private var stackPlugins = 0
+    private var stackTouch: XC_MethodHook.Unhook? = null
+    val usesStacks get() = stackTouch != null
+
+    // dispatchTouchEvent is shared with every SystemUI window, including
+    // navigation gestures. Only custom stacks need to redirect a native holder.
+    private fun syncStackTouch() {
+        val needed = stackPlugins > 0 && !arrangement?.stacks.isNullOrEmpty()
+        if (!needed) {
+            stackTouch?.unhook()
+            stackTouch = null
+            return
+        }
+        if (stackTouch != null) return
+        runCatching {
+            val touch = SystemUiMemberContract.unique(ViewGroup::class.java, "dispatchTouchEvent",
+                Boolean::class.javaPrimitiveType, MotionEvent::class.java)
+            val handle = XposedBridge.framework().hook(touch)
+                .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH).intercept { chain ->
+                    if (Looper.myLooper() !== main.looper || !SystemUiControlStacks.hasMountedStacks)
+                        return@intercept chain.proceed()
+                    val event = chain.getArg(0) as? MotionEvent ?: return@intercept chain.proceed()
+                    SystemUiControlStacks.stackTouch(chain.thisObject, event) ?: chain.proceed()
+                }
+            stackTouch = XC_MethodHook.Unhook { handle.unhook() }
+        }.onFailure { SystemUiGlass.diagnostic("stack input unavailable: ${it.message}") }
+    }
     private val panels = WeakHashMap<Any, Panel>()
     private val stockWorker by lazy { Executors.newSingleThreadExecutor { task ->
         Thread(task, "LiquidTab-ControlStock").apply { isDaemon = true }
@@ -37,11 +64,12 @@ internal object SystemUiControlArrangement {
     private var checkedStock = ""
     private val main = Handler(Looper.getMainLooper())
     private var trial: Trial? = null
-    private var hostContext: Context? = null
+    internal var hostContext: Context? = null
+        private set
     @Volatile private var guardState = "idle"
 
     fun connect(context: Context) {
-        hostContext = context.applicationContext ?: context
+        hostContext = context as? android.app.Application ?: context.applicationContext ?: context
     }
 
     private class Trial(val layout: String) {
@@ -59,6 +87,7 @@ internal object SystemUiControlArrangement {
         if (raw == value) return
         raw = value
         arrangement = ControlCenterArrangement.decode(value)
+        syncStackTouch()
         trial = null
         guardState = "idle"
         panels.values.toList().forEach { panel ->
@@ -228,7 +257,7 @@ internal object SystemUiControlArrangement {
         init { require(item.isAssignableFrom(record) && ViewGroup::class.java.isAssignableFrom(panelView)) }
 
         fun normal(adapter: Any) = (currentMode.get(adapter) as? Enum<*>)?.name == "NORMAL"
-        fun records(adapter: Any): Any = records.get(adapter)
+        fun records(adapter: Any): Any = requireNotNull(records.get(adapter))
 
         fun needsRebind(parent: ViewGroup, view: View): Boolean {
             val holder = viewHolder.invoke(parent, view) ?: return true
@@ -446,13 +475,12 @@ internal object SystemUiControlArrangement {
                     .intercept(block)
                 hooks += XC_MethodHook.Unhook { handle.unhook() }
             }
-            val touch = SystemUiMemberContract.unique(ViewGroup::class.java, "dispatchTouchEvent",
-                Boolean::class.javaPrimitiveType, MotionEvent::class.java)
-            hook(touch) { chain ->
-                val event = chain.args[0] as? MotionEvent ?: return@hook chain.proceed()
-                SystemUiControlStacks.stackTouch(chain.thisObject, event) ?: chain.proceed()
-            }
             api.stacks?.installTileDetails(loader, hooks)
+            if (api.stacks != null) {
+                stackPlugins++
+                hooks += XC_MethodHook.Unhook { stackPlugins--; syncStackTouch() }
+                syncStackTouch()
+            }
             hook(api.attached) { chain ->
                 val result = chain.proceed()
                 val view = chain.args[0] as? ViewGroup
@@ -479,6 +507,8 @@ internal object SystemUiControlArrangement {
             }
             hook(api.layout) { chain ->
                 val manager = chain.thisObject!!
+                // Give the first native pass a chance to release a prior custom grid.
+                if (arrangement == null && panels[manager]?.children.isNullOrEmpty()) return@hook chain.proceed()
                 // The plugin can attach its adapter before the module sees the window callback.
                 val panel = panels[manager] ?: runCatching { api.findPanel(manager) }.getOrNull()
                     ?.also { panels[manager] = it } ?: return@hook chain.proceed()
@@ -601,19 +631,18 @@ internal object SystemUiControlArrangement {
     }
 
     private fun plan(api: Api, panel: Panel, manager: Any, recycler: Any?, count: Int): Plan? {
-        val stored = arrangement ?: return null
+        val saved = arrangement ?: return null
         val view = panel.view.get() ?: return null
         val adapter = panel.adapter.get() ?: return null
         if (count !in 1..160 || view.width <= 0 || view.height <= 0 || view.rootView.width <= 0 ||
-            kotlin.math.abs(view.rootView.width - stored.board.width) > 2) {
-            panel.stage = "viewport-${view.width}x${view.height}-${view.rootView.width}-${stored.board.width}-$count"
+            kotlin.math.abs(view.rootView.width - saved.board.width) > 2) {
+            panel.stage = "viewport-${view.width}x${view.height}-${view.rootView.width}-${saved.board.width}-$count"
             return null
         }
         val entries = api.entries(adapter)
         if (entries.size != count) { panel.stage = "count-${entries.size}-$count"; return null }
         val nativeKeys = entries.mapNotNull { it.first }
         if (nativeKeys.distinct().size != nativeKeys.size) { panel.stage = "duplicate-roles"; return null }
-        val saved = if ("fusion" in nativeKeys) stored else stored.withoutDeviceCenter() ?: return null
         val fusion = saved.visible.firstOrNull { it.key == "fusion" }
         var supported = if (fusion?.fixedFusionColumns != null && !SystemUiFusionLayout.available(view.javaClass.classLoader)) {
             val full = saved.resizeFusion(4, fromLeft = false) ?: saved.resizeFusion(4, fromLeft = true) ?: return null
@@ -636,7 +665,7 @@ internal object SystemUiControlArrangement {
         if ("fusion" in nativeKeys && supported.visible.any { it.key == "fusion" && it.fixedFusionColumns == null }) {
             SystemUiFusionLayout.previewHeight(view)?.let { supported = supported.previewFusionTwoRows(it) ?: supported }
         }
-        val stackTiles = if (supported.stacks.isNotEmpty() && api.stacks?.parent(view) != null)
+        val stackTiles = if (supported.stacks.isNotEmpty() && stackTouch != null && api.stacks?.parent(view) != null)
             api.stackTiles(adapter, supported.stackedKeys) else emptyMap()
         val unavailable = supported.stacks.filter { group -> group.members.any { it.key !in stackTiles } }
             .mapTo(HashSet()) { it.key }

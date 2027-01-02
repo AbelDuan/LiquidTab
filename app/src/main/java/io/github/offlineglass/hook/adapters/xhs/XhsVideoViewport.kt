@@ -1,5 +1,6 @@
 package io.github.offlineglass.hook.adapters.xhs
 
+import io.github.offlineglass.hook.adapters.shortfeed.TallVideoFill
 import android.app.Activity
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -19,9 +20,9 @@ import java.util.WeakHashMap
  * guideline/control siblings. Keep native aspect-ratio/render measurement.
  */
 internal object XhsVideoViewport {
-    private const val ACTIVITY = "com.xingin.matrix.detail.activity.DetailFeedActivity"
+    const val ACTIVITY = "com.xingin.matrix.detail.activity.DetailFeedActivity"
     private const val ITEM = "com.xingin.matrix.detail.item.video.VideoFeedItemView"
-    private const val PLAYER = "com.xingin.matrix.detail.item.video.player.VideoItemPlayerView"
+    const val PLAYER = "com.xingin.matrix.detail.item.video.player.VideoItemPlayerView"
     private const val BAR = "com.xingin.videofeed.container.bottombar.BottomBarContainerView"
     private val sessions = WeakHashMap<Activity, Session>()
     fun install() {
@@ -59,6 +60,9 @@ internal object XhsVideoViewport {
         private var structureDirty = true
         private var listening = false
         private val visible = Rect()
+        private val videoFill = TallVideoFill()
+        private val centered = WeakHashMap<View, ViewGroup>()
+        private val clipOwners = WeakHashMap<ViewGroup, Boolean>()
         private val buttons = XhsVideoButtons()
         private val constraints = mapOf("topToTop" to 0, "topToBottom" to -1,
             "bottomToTop" to -1, "bottomToBottom" to 0,
@@ -106,6 +110,9 @@ internal object XhsVideoViewport {
                 visit(root)
             }
             val enabled = buttons.isEnabled(root)
+            val fill = enabled && buttons.tallVideoFill
+            if (!fill && originals.isNotEmpty()) restorePlayerBounds()
+            if ((fill || !enabled) && centered.isNotEmpty()) restoreCentering()
             if (enabled) {
                 for (scrim in scrims) {
                     val background = scrim.background as? GradientDrawable ?: continue
@@ -141,12 +148,24 @@ internal object XhsVideoViewport {
                         }
                         row = found
                     }
-                    if (!row.sync()) {
+                    if (!row.sync(fill)) {
                         unmatched.add(player)
                         continue
                     }
                     visibleRows.add(row)
-                } else if (!extend(layer, item.height) || !extend(player, 0)) continue
+                } else if (fill && (!extend(layer, item.height) || !extend(player, 0))) continue
+                if (enabled && !fill && player.height in 1..item.height) {
+                    // Center relative to this pager item, never the scrolling window.
+                    val y = (item.height - player.height) / 2 - layer.top - if (nested) parent.top else 0
+                    if (player.top != y) {
+                        if (!nested && y + player.height > layer.height && layer.clipChildren) {
+                            clipOwners[layer] = true
+                            layer.clipChildren = false
+                        }
+                        centered[player] = layer
+                        player.offsetTopAndBottom(y - player.top)
+                    }
+                }
                 visiblePlayers.add(player)
                 val area = visible.width().toLong() * visible.height()
                 if (area > activeArea) {
@@ -159,6 +178,18 @@ internal object XhsVideoViewport {
                 if (!backgrounds.containsKey(bar)) backgrounds[bar] = bar.background
                 if (bar.background != null) bar.background = null
             }
+            if (centered.isNotEmpty() && scan) {
+                val iterator = centered.entries.iterator()
+                while (iterator.hasNext()) {
+                    val (view, layer) = iterator.next()
+                    if (view !in visiblePlayers || view.parent !== layer) {
+                        iterator.remove()
+                        view.requestLayout()
+                        if (clipOwners.remove(layer) == true) layer.clipChildren = true
+                    }
+                }
+            }
+            videoFill.sync(activePlayer, root, fill)
             buttons.update(root, bars, activePlayer, visiblePlayers, visibleRows)
             if (actionRows.size != visibleRows.size) {
                 val iterator = actionRows.values.iterator()
@@ -201,6 +232,8 @@ internal object XhsVideoViewport {
             }.onFailure { android.util.Log.w("LiquidTabInject", "XHS video viewport unavailable", it) }.getOrDefault(false)
         }
         private fun restore() {
+            videoFill.clear()
+            restoreCentering()
             buttons.restore()
             actionRows.values.forEach { it.release() }
             actionRows.clear()
@@ -208,10 +241,19 @@ internal object XhsVideoViewport {
             visibleRows.clear()
             lastScan = 0L
             restoreScrims()
-            originals.forEach { (view, params) -> view.layoutParams = params }
-            originals.clear()
+            restorePlayerBounds()
             backgrounds.forEach { (view, background) -> if (view.background == null) view.background = background }
             backgrounds.clear()
+        }
+        private fun restoreCentering() {
+            centered.keys.forEach { it.requestLayout() }
+            centered.clear()
+            clipOwners.keys.forEach { it.clipChildren = true }
+            clipOwners.clear()
+        }
+        private fun restorePlayerBounds() {
+            originals.forEach { (view, params) -> view.layoutParams = params }
+            originals.clear()
         }
         private fun restoreScrims() {
             scrimBackgrounds.forEach { (view, background) -> if (view.background == null) view.background = background }

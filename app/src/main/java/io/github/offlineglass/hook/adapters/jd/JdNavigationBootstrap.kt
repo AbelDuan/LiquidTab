@@ -38,24 +38,36 @@ internal object JdNavigationBootstrap {
                 if (JdNavigationBinding.resolve(row) == null || pending.put(row, true) != null) return
                 fun arm() {
                     val observer = row.viewTreeObserver
-                    val listener = object : ViewTreeObserver.OnPreDrawListener {
-                        override fun onPreDraw(): Boolean {
+                    val listener = object : ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
+                        private fun release() {
                             if (observer.isAlive) observer.removeOnPreDrawListener(this)
+                            row.removeOnAttachStateChangeListener(this)
                             pending.remove(row)
+                        }
+                        override fun onViewAttachedToWindow(v: View) = Unit
+                        override fun onViewDetachedFromWindow(v: View) = release()
+                        override fun onPreDraw(): Boolean {
+                            // A hidden or unmeasured row does not consume the one-shot takeover.
+                            if (row.width <= 0 || row.height <= 0 || !row.isShown) return true
+                            release()
                             var context: Context? = row.context
-                            repeat(12) { if (context is ContextWrapper && context !is Activity)
-                                context = (context as ContextWrapper).baseContext }
+                            for (depth in 0 until 12) {
+                                if (context is Activity || context !is ContextWrapper) break
+                                context = context.baseContext
+                            }
                             val activity = context as? Activity ?: return true
                             val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return true
                             val binding = JdNavigationBinding.find(content)?.takeIf { it.view === row } ?: return true
                             if (GlassInstaller.hasActiveNavigationBinding(activity, row)) return true
                             val config = HookConfigReader.read(activity, spec.packageName)
                             if (!config.enabled) return true
-                            val installed = GlassInstaller.install(activity, row, binding.slots.size, config, spec)
-                            if (installed) row.rootView.postInvalidateOnAnimation()
-                            return !installed
+                            // The shared installer lays out the new glass child in this pass.
+                            // Do not discard the app's entire frame to measure a single child.
+                            GlassInstaller.install(activity, row, binding.slots.size, config, spec)
+                            return true
                         }
                     }
+                    row.addOnAttachStateChangeListener(listener)
                     observer.addOnPreDrawListener(listener)
                 }
                 if (row.isAttachedToWindow) arm() else row.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {

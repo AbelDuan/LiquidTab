@@ -60,20 +60,27 @@ internal object WeChatChatComposerGlass {
     private val masked = WeakHashMap<View, NativeBackground>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private class NativeBackground(var drawable: Drawable?)
+    private class NativeBackground(var drawable: Drawable?, val layoutPadding: Rect?)
 
     // Keep layout padding and intrinsic dimensions from the original drawable.
-    private class UnpaintedBackground(drawable: Drawable) : DrawableWrapper(drawable) {
+    private class UnpaintedBackground(drawable: Drawable, private val layoutPadding: Rect?) : DrawableWrapper(drawable) {
         override fun draw(canvas: Canvas) = Unit
+        override fun getPadding(padding: Rect): Boolean {
+            val fixed = layoutPadding ?: return super.getPadding(padding)
+            padding.set(fixed)
+            return true
+        }
         @Suppress("DEPRECATION")
         override fun getOpacity(): Int = PixelFormat.TRANSPARENT
     }
 
-    fun maskBackground(view: View) {
+    fun maskBackground(view: View) = maskBackground(view, null)
+
+    fun maskBackground(view: View, layoutPadding: Rect?) {
         if (masked.containsKey(view)) return
         val background = view.background
-        masked[view] = NativeBackground(background)
-        if (background != null) view.background = UnpaintedBackground(background)
+        masked[view] = NativeBackground(background, layoutPadding)
+        if (background != null) view.background = UnpaintedBackground(background, layoutPadding)
     }
 
     fun refreshBackgroundMask(view: View) {
@@ -123,15 +130,12 @@ internal object WeChatChatComposerGlass {
                 }
             })
         } else android.util.Log.w("LiquidTabWeChat", "Chat footer touch contract unavailable")
-        WeChatUiHooks.hookAllMethods(View::class.java, "setBackgroundDrawable", object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                val state = masked[param.thisObject] ?: return
-                val drawable = param.args[0] as? Drawable
-                if (drawable is UnpaintedBackground) return
-                state.drawable = drawable
-                param.args[0] = drawable?.let(::UnpaintedBackground)
-            }
-        })
+        WeChatViewHooks.background({ masked[it] }) { _, state, args ->
+            val drawable = args[0] as? Drawable
+            if (drawable is UnpaintedBackground) return@background
+            state.drawable = drawable
+            args[0] = drawable?.let { UnpaintedBackground(it, state.layoutPadding) }
+        }
         WeChatUiHooks.hookAllConstructors(type, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val footer = param.thisObject as? FrameLayout ?: return
@@ -151,6 +155,7 @@ internal object WeChatChatComposerGlass {
         val controls: ComposerControls,
         val surfaces: List<View>,
     ) {
+        val emoji = (panel as? ViewGroup)?.let { WeChatEmojiSheet(it, scene) }
         var attachment: WeChatChatAttachmentCard? = null
         var compactHeight = 0
         val parent = row.parent as ViewGroup
@@ -229,16 +234,11 @@ internal object WeChatChatComposerGlass {
                 return true
             }
             if (!footer.isShown) {
-                menu.dismiss()
-                binding?.attachment?.hide()
-                layer?.visibility = View.INVISIBLE
-                moveFooter(0)
-                binding?.header?.release()
-                binding?.feed?.setGestureEdge(false)
-                binding?.feed?.update(0)
-                binding?.feed?.wallpaper?.restoreNative()
+                if (binding != null) release()
+                updateReadOnly(settings, now)
                 return true
             }
+            clearReadOnly()
             val active = binding?.takeIf { it.valid(footer) } ?: run {
                 if (now < nextDiscovery) return true
                 nextDiscovery = now + 300L
@@ -248,6 +248,7 @@ internal object WeChatChatComposerGlass {
             if (!settings.wechatRebuildMenu || !active.row.isShown || active.controls.sending) menu.dismiss()
             else menu.validate(active.controls.plus)
             if (!active.row.isShown || active.row.height <= 0 || active.center.height <= 0) {
+                active.emoji?.hide()
                 active.attachment?.hide()
                 layer?.visibility = View.INVISIBLE
                 moveFooter(0)
@@ -318,6 +319,8 @@ internal object WeChatChatComposerGlass {
             val attachmentAtGestureEdge = visibleAttachment != null && !imeVisible && gestureEdgeEnabled
             active.feed?.setGestureEdge(gestureEdgeEnabled)
             if (visibleAttachment == null) attachment?.hide()
+            val emojiGlass = if (visibleAttachment == null) active.emoji?.update(footer, settings) == true
+                else { active.emoji?.hide(); false }
             val offset = if (resting || visibleAttachment != null || quoteHeight > 0) {
                 val bottom = screenBottom(root, insets)
                 val room = offsetToRestingPosition(root, y + height, bottom, insets, settings)
@@ -372,14 +375,14 @@ internal object WeChatChatComposerGlass {
                 } else glassBottom
                 // A moving panel must not extend the sampling area past the chat window.
                 val scrollBottom = scroll.height.toFloat()
-                val sampleBottom = if (resting || attachmentAtGestureEdge) scrollBottom
+                val sampleBottom = if (resting || attachmentAtGestureEdge || emojiGlass) scrollBottom
                     else minOf(cardBottom, scrollBottom)
-                val maxExtension = if (menuGlass || attachmentAtGestureEdge) scroll.height else height * 3
+                val maxExtension = if (menuGlass || attachmentAtGestureEdge || emojiGlass) scroll.height else height * 3
                 (sampleBottom - viewportBottom).roundToInt().coerceIn(0, maxExtension)
             } else 0
             val restingFooter = if (resting && !imeVisible) footer else null
             active.feed?.update(extension, topExtension, imeVisible, restingFooter, y,
-                reachBottom = !imeVisible && gestureEdgeEnabled && (resting || attachmentAtGestureEdge))
+                reachBottom = !imeVisible && gestureEdgeEnabled && (resting || attachmentAtGestureEdge || emojiGlass))
             active.feed?.wallpaper?.let { wallpaper ->
                 wallpaper.update(resting, imeVisible, if (imeVisible) screenBottom(root, insets) else 0)
             }
@@ -457,7 +460,55 @@ internal object WeChatChatComposerGlass {
             }
         }
 
+        // Service conversations retain a GONE ChatFooter. Bind only the message
+        // scene, independently of editor measurement and native input state.
+        private class ReadOnly(val scene: View, val feed: Feed) {
+            val header = WeChatChatConversationHeader(scene)
+            val actions = WeChatCustomActions()
+        }
+        private var readOnly: ReadOnly? = null
+        private var nextSceneProbe = 0L
+
+        private fun clearReadOnly() {
+            val current = readOnly ?: return
+            readOnly = null
+            current.header.release()
+            current.actions.clear()
+            current.feed.setGestureEdge(false)
+            current.feed.update(0)
+            current.feed.wallpaper?.restoreNative()
+        }
+
+        private fun updateReadOnly(settings: GlassConfig, now: Long) {
+            val scroll = footer.parent as? ViewGroup
+            if (footer.visibility != View.GONE || scroll == null || !scroll.isShown) {
+                clearReadOnly()
+                return
+            }
+            val current = readOnly?.takeIf { it.scene.parent === scroll && it.feed.hasViewport() } ?: run {
+                clearReadOnly()
+                if (now < nextSceneProbe) return
+                nextSceneProbe = now + 300L
+                val scene = chatScene(scroll) ?: return
+                val feed = Feed.bind(scene) ?: return
+                ReadOnly(scene, feed).also { readOnly = it }
+            }
+            val scene = current.scene
+            if (!scene.isShown || scene.height <= 0) return clearReadOnly()
+            val root = scene.rootView
+            val width = glassHostWidthPx(root, 5, settings, scene.resources.displayMetrics.density)
+                .coerceAtMost(scroll.width)
+            val top = current.header.update(settings, width, current.feed.nativeTop())
+            val insets = root.rootWindowInsets
+            val ime = insets?.isVisible(WindowInsets.Type.ime()) == true
+            val edge = !ime && insets?.getInsetsIgnoringVisibility(WindowInsets.Type.tappableElement())?.bottom == 0
+            current.feed.setGestureEdge(edge)
+            val actions = current.actions.update(scroll, scene, current.feed.messageBranch, settings, width, ime, now)
+            current.feed.update(actions?.height ?: 0, top, ime, restingFooter = actions, reachBottom = edge)
+        }
+
         private fun release() {
+            clearReadOnly()
             menu.dismiss()
             val active = binding ?: return
             moveFooter(0)
@@ -466,6 +517,7 @@ internal object WeChatChatComposerGlass {
             active.feed?.update(0)
             active.feed?.wallpaper?.restoreNative()
             active.controls.restore()
+            active.emoji?.dispose()
             active.attachment?.clear()
             imeGate?.dispose()
             imeGate = null
@@ -485,11 +537,14 @@ internal object WeChatChatComposerGlass {
             binding = null
         }
 
+        private fun chatScene(scroll: ViewGroup): View? {
+            if (scroll.javaClass.name != CHAT_SCROLL) return null
+            return (0 until scroll.childCount).map(scroll::getChildAt).singleOrNull { it.javaClass.name == CHAT_CONTENT }
+        }
+
         private fun discover(): Binding? {
             val scroll = footer.parent as? ViewGroup ?: return null
-            if (scroll.javaClass.name != CHAT_SCROLL) return null
-            val scene = (0 until scroll.childCount).map(scroll::getChildAt).singleOrNull { it.javaClass.name == CHAT_CONTENT }
-                ?: return null
+            val scene = chatScene(scroll) ?: return null
             val editorView = editor.invoke(footer) as? View ?: return null
             val voiceView = voice.invoke(footer) as? View ?: return null
             val bottomPanel = panel.invoke(footer) as? View ?: return null
@@ -691,10 +746,12 @@ internal object WeChatChatComposerGlass {
     ) {
         private val openedClips = ArrayList<ViewGroup>()
         private var drawingOutside = false
+        // A direct sibling of the action panel, never the scene containing it.
+        val messageBranch = drawingParents.getOrNull(drawingParents.lastIndex - 1)
         private val tail = TailClearance.bind(drawingParents.first())
         private val drawEdge = WeChatChatDrawEdge(scene, drawingParents.first())
 
-        fun hasViewport(): Boolean = drawingParents.first().isAttachedToWindow
+        fun hasViewport(): Boolean = drawingParents.first().isAttachedToWindow && messageBranch?.parent === scene
 
         fun setGestureEdge(active: Boolean) = WeChatChatInsets.setGestureFeed(chat, active)
 

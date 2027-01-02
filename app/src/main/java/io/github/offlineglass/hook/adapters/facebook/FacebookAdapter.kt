@@ -121,16 +121,13 @@ internal class FacebookTabs private constructor(
 
     fun selected(): Int? = cells.indices.singleOrNull { cells[it].isSelected }
 
-    fun mainPageVisible(): Boolean {
+    fun mainPageVisible(requireNativeBar: Boolean = false): Boolean {
         if (!row.isShown || !pager.isShown || pager.alpha <= .01f) return false
         stage.getLocationInWindow(point)
-        return abs(point[0]) < stage.width / 2 && stage.width > 0 && stage.height > 0
-    }
-
-    // Scrolling translates the bottom chrome without changing the row's layout bounds.
-    fun nativeBarVisible(): Boolean {
+        if (abs(point[0]) >= stage.width / 2 || stage.width <= 0 || stage.height <= 0) return false
+        if (!requireNativeBar) return true
+        // Reuse this call's stage coordinates. A scrolling row translates independently.
         if (row.alpha <= .01f || strip.alpha <= .01f || shell.alpha <= .01f) return false
-        stage.getLocationInWindow(point)
         val bottom = point[1] + stage.height
         row.getLocationInWindow(point)
         return point[1] < bottom - row.height / 2

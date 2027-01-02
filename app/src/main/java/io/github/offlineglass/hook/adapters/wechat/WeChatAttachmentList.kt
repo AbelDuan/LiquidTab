@@ -39,7 +39,8 @@ internal class WeChatAttachmentList {
         }
         private var last = 0L
         private var action: (() -> Unit)? = null
-        private var closing = false
+        var closing = false
+            private set
 
         fun open() {
             card.pivotX = card.paddingLeft.toFloat()
@@ -277,6 +278,7 @@ internal class WeChatAttachmentList {
             val grid = pager.getChildAt(page) as? GridView ?: return false
             val adapter = grid.adapter ?: return false
             val listener = grid.onItemClickListener ?: return false
+            val longListener = grid.onItemLongClickListener
             val count = adapter.count
             if (count !in 1..64 || rows.childCount + count > 64) return false
             for (index in 0 until count) {
@@ -316,16 +318,24 @@ internal class WeChatAttachmentList {
                     typeface = Typeface.DEFAULT_BOLD
                     setPadding(dp(13), 0, 0, 0)
                 }, LinearLayout.LayoutParams(0, -2, 1f))
+                fun stillBound() = anchor.isShown && anchor.isEnabled && anchor.rootView === root &&
+                    pager.rootView === root && pager.getChildAt(page) === grid && grid.adapter === adapter &&
+                    grid.onItemClickListener === listener && adapter.count == count && adapter.isEnabled(index)
+
                 row.setOnClickListener {
                     val current = transition ?: return@setOnClickListener
                     row.select()
                     current.exit {
-                        if (anchor.isShown && anchor.rootView === root && pager.rootView === root &&
-                        pager.getChildAt(page) === grid && grid.adapter === adapter && adapter.count == count &&
-                        grid.onItemClickListener === listener && adapter.isEnabled(index)) {
-                            grid.performItemClick(cell, index, adapter.getItemId(index))
-                        }
+                        if (stillBound()) grid.performItemClick(cell, index, adapter.getItemId(index))
                     }
+                }
+                // AppGrid resolves the page-local position to an action. Only WeChat
+                // knows which item is Album and owns the camera permission flow.
+                // Preserve its consumed result so lifting the finger cannot also tap.
+                if (longListener != null) row.setOnLongClickListener {
+                    if (transition?.closing != false || source !== anchor || !stillBound() ||
+                        grid.onItemLongClickListener !== longListener) return@setOnLongClickListener true
+                    longListener.onItemLongClick(grid, cell, index, adapter.getItemId(index))
                 }
                 row.isEnabled = adapter.isEnabled(index)
                 rows.addView(row, -1, -2)

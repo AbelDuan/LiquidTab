@@ -3,7 +3,6 @@ package io.github.offlineglass.hook.adapters.x
 import android.content.Context
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
-import io.github.offlineglass.hook.HookConfigReader
 
 /** Remove only the border constructed by the semantic reply surface for its own
  * native shape. Returning the incoming Modifier omits the border element entirely;
@@ -21,6 +20,21 @@ internal object XReplyNativeBorder {
         val shapeField=bindings.fields["replyBorderShape"]?.takeIf { shapeType.isAssignableFrom(it.type) }
         require(shapeIndex!=null || shapeField!=null) { "reply border shape ownership missing" }
         require(factory.returnType==factory.parameterTypes[0])
+        if(bindings.methods["replyBorderOnly"]==surface && surface.returnType==factory.returnType &&
+            surface.parameterTypes.firstOrNull()==surface.returnType && shapeField!=null) {
+            // Run Compose's groups normally. Avoid intercepting every Foundation
+            // border in the app when the editor has an exclusive wrapper.
+            hook(surface,object: XC_MethodHook() {
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    if(p.hasThrowable() || p.result==null || p.result===p.args[0]) return
+                    val config=XReplyComposerGlass.snapshot(context)
+                    if(!config.enabled || !config.backdropCapture) return
+                    p.setResult(p.args[0])
+                    removed++
+                }
+            })
+            return
+        }
         data class Scope(val parameter: XC_MethodHook.MethodHookParam,val shape: Any?)
         val stack=ThreadLocal.withInitial { ArrayDeque<Scope>() }
         hook(surface,object: XC_MethodHook() {
@@ -37,7 +51,7 @@ internal object XReplyNativeBorder {
             override fun beforeHookedMethod(p: MethodHookParam) {
                 val scope=stack.get()?.lastOrNull() ?: return
                 if(scope.shape==null || p.args[3]!==scope.shape) return
-                val config=HookConfigReader.read(context,XAdapter.PACKAGE_NAME)
+                val config=XReplyComposerGlass.snapshot(context)
                 if(!config.enabled || !config.backdropCapture) return
                 p.setResult(p.args[0])
                 removed++

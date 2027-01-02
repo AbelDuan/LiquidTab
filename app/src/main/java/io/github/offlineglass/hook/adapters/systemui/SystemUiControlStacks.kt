@@ -41,6 +41,7 @@ import kotlin.math.roundToInt
 
 /** Supplies real tile actions and callbacks to the two presentations of a stack. */
 internal object SystemUiControlStacks {
+    private const val DETAIL_TINT = 0x4a283445
     data class Member(val record: Any, val tile: Any, val openFusion: (() -> Unit)? = null)
     interface Subscription {
         fun bind(button: TileButton)
@@ -581,6 +582,7 @@ internal object SystemUiControlStacks {
     }
 
     private val mounted = WeakHashMap<View, WeakReference<Host.Card>>()
+    val hasMountedStacks get() = mounted.isNotEmpty()
 
     private fun verifyDetailLayers(context: Context): Int {
         val root = FrameLayout(context)
@@ -1201,7 +1203,7 @@ internal object SystemUiControlStacks {
                 SystemUiControlGeometry.setStackDetailRadius(tile, radius,
                     if (wide) Float.POSITIVE_INFINITY else card.group.maxRadius)
                 plate(tile, radius, ControlCenterStack.detailCornerGroup(wide))
-                tile.background = DetailFill(tile, 0x4a283445)
+                tile.background = DetailFill(tile, DETAIL_TINT)
                 card.details += tile
                 card.connections.getOrNull(index)?.bind(tile)
                 tile.bindMemberActions(card.group.model.members[index].key, false,

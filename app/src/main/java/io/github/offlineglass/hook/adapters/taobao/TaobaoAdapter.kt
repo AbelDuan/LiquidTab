@@ -90,8 +90,24 @@ internal object TaobaoAdapter : TargetAdapter {
         suppressChrome(navigation, extendContent = false)
     }
 
+    private fun suppressDecor(view: View, ids: ChromeIds, depth: Int, budget: Int): Int {
+        if ((ids.background != 0 && view.id == ids.background) ||
+            (ids.divider != 0 && view.id == ids.divider)) {
+            clearBackground(view)
+            if (view.alpha != 0f) view.alpha = 0f
+        }
+        var left = budget - 1
+        if (view is ViewGroup && depth < 4) for (index in 0 until view.childCount) {
+            if (left <= 0) break
+            left = suppressDecor(view.getChildAt(index), ids, depth + 1, left)
+        }
+        return left
+    }
+
     private fun suppressChrome(navigation: ViewGroup, extendContent: Boolean) {
-        clearBackground(navigation)
+        // The shared redraw pass ends the same traversal with a null row
+        // background. Never install a transparent drawable just to remove it.
+        clearBackground(navigation, remove = true)
         val rowParent = navigation.parent as? ViewGroup ?: return
         clearBackground(rowParent)
         if (rowParent.clipChildren) rowParent.clipChildren = false
@@ -100,34 +116,22 @@ internal object TaobaoAdapter : TargetAdapter {
             ChromeIds(navigation.resources.getIdentifier("uik_navigation_tab_background","id",navigation.context.packageName),
                 navigation.resources.getIdentifier("uik_navigation_tab_divide","id",navigation.context.packageName))
         }
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += rowParent to 0
-        while (stack.isNotEmpty()) {
-            val (view, depth) = stack.removeLast()
-            if ((ids.background!=0&&view.id==ids.background) || (ids.divider!=0&&view.id==ids.divider)) {
-                clearBackground(view)
-                if (view.alpha != 0f) view.alpha = 0f
-            }
-            if (view is ViewGroup && depth < 4) {
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
-            }
-        }
+        suppressDecor(rowParent, ids, 0, 96)
         val tabHost = rowParent.parent as? ViewGroup
-        if (tabHost?.background != null) tabHost.background = null
-        if (tabHost?.backgroundTintList != null) tabHost.backgroundTintList = null
+        if (tabHost != null) clearBackground(tabHost, remove = true)
         if (tabHost?.foreground != null) tabHost.foreground = null
         if (tabHost != null && tabHost.alpha != 0f) tabHost.alpha = 0f
         if (extendContent) extendContentThroughNativeInset(navigation)
     }
 
-    /** Replacing an already transparent drawable on every preDraw dirties the
-     * entire page again and defeats the compositor's idle-frame backoff. Still
-     * inspect every frame so a native tab background change is cleared before
-     * it can become visible. Android's changed setters perform invalidation. */
-    private fun clearBackground(view: View) {
+    /** Inspect live backgrounds and tints on every pass, including after rebinding. */
+    private fun clearBackground(view: View, remove: Boolean = false) {
         val background = view.background
-        if (background !is ColorDrawable || Color.alpha(background.color) != 0 || background.alpha != 0) {
-            view.background = ColorDrawable(Color.TRANSPARENT)
+        if (background != null) {
+            if (remove) view.background = null
+            else if (background !is ColorDrawable || Color.alpha(background.color) != 0 || background.alpha != 0) {
+                view.background = ColorDrawable(Color.TRANSPARENT)
+            }
         }
         if (view.backgroundTintList != null) view.backgroundTintList = null
     }

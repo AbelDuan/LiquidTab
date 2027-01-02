@@ -33,6 +33,8 @@ internal class TiebaBottomArtwork {
     private var lastMissingArtwork: ViewGroup? = null
     private var resolveAt = 0L
     private var retryArtworkAt = 0L
+    private var resourceRevision = 0L
+    private val indicators = arrayOfNulls<View>(5)
     private var colorSkin: Int? = null
     private var iconColor: Int? = null
     private var idleTextColor: Int? = null
@@ -43,8 +45,13 @@ internal class TiebaBottomArtwork {
     fun prepareOptical(row: ViewGroup?) {
         if (row == null) { opticalReady = false; return }
         val now = SystemClock.uptimeMillis()
-        if (!opticalReady && source === row && now < retryArtworkAt) return
         val bound = resolve(row)
+        if (bound.isEmpty()) { opticalReady = false; return }
+        val revision = TiebaNativeTabAnimation.resourceRevision
+        // resolve() resets readiness on row/child replacement. The native resource
+        // hook advances the revision when a bound tab publishes a new glyph pair.
+        if (revision == resourceRevision && (opticalReady || now < retryArtworkAt)) return
+        resourceRevision = revision
         opticalReady = bound.isNotEmpty() && bound.all { slot ->
             val resources = TiebaNativeTabAnimation.resourcesFor(slot.indicator) ?: return@all false
             if (resources.idle <= 0 || resources.selected <= 0) return@all false
@@ -182,6 +189,7 @@ internal class TiebaBottomArtwork {
 
     fun clear() {
         source = null
+        indicators.fill(null)
         slots = emptyList()
         lastReportedSource = null
         lastMissingArtwork = null
@@ -193,18 +201,25 @@ internal class TiebaBottomArtwork {
     }
 
     private fun resolve(row: ViewGroup): List<Slot> {
+        if (row.childCount != indicators.size || row.width <= 0 || row.height <= 0) {
+            if (source != null) clear()
+            return emptyList()
+        }
         val now = SystemClock.uptimeMillis()
-        if (source === row) {
+        if (source === row && indicators.indices.all { indicators[it] === row.getChildAt(it) }) {
             if (slots.isEmpty() && now < resolveAt) return slots
             if (slots.isNotEmpty() && slots.all { slot ->
-                    row.getChildAt(slot.index) === slot.indicator &&
-                        slot.label.parent === slot.iconFrame.parent && slot.label.parent?.parent === slot.indicator
+                    slot.label.parent === slot.iconFrame.parent && slot.label.parent?.parent === slot.indicator
                 }) return slots
         }
+        // A replaced row must not inherit the previous row's icon retry deadline.
+        retryArtworkAt = 0L
+        opticalReady = false
+        for (i in indicators.indices) indicators[i] = row.getChildAt(i)
         resolveAt = now + 240L
         source = row
         iconCenters.fill(Float.NaN)
-        slots = if (row.childCount != 5) emptyList() else {
+        slots = run {
             val indicators = (0 until row.childCount).mapNotNull { index ->
                 val view = row.getChildAt(index) as? ViewGroup ?: return@mapNotNull null
                 if (generateSequence<Class<*>>(view.javaClass) { it.superclass }.none {

@@ -28,7 +28,11 @@ internal object XPageSemantics {
             override fun afterHookedMethod(p: MethodHookParam) { sessions[p.thisObject]?.stop() }
         })
         XposedBridge.hookAllMethods(Activity::class.java,"onDestroy",object: XC_MethodHook() {
-            override fun afterHookedMethod(p: MethodHookParam) { sessions.remove(p.thisObject)?.close() }
+            override fun afterHookedMethod(p: MethodHookParam) {
+                val activity=p.thisObject as? Activity ?: return
+                sessions.remove(activity)?.close()
+                XReplyComposerGlass.onHostDestroyed(activity)
+            }
         })
     }
     fun onHostReady(activity: Activity) {
@@ -36,7 +40,10 @@ internal object XPageSemantics {
         sessions.getOrPut(activity) { Session(activity) }.resume()
         XReplyComposerGlass.onHostReady(activity)
     }
-    fun request(anchor: View) { sessions.values.filter { it.root.get()===anchor.rootView }.forEach { it.request() } }
+    fun request(anchor: View) {
+        val root=anchor.rootView
+        sessions.values.forEach { if(it.root.get()===root) it.request() }
+    }
     fun onTabChanged(anchor: View) {
         sessions.values.firstOrNull { it.root.get() === anchor.rootView }?.onTabChanged()
     }
@@ -83,23 +90,27 @@ internal object XPageSemantics {
         private val preDraw=ViewTreeObserver.OnPreDrawListener {
             // Refresh only the two already verified semantic IDs. RenderNode
             // translations/keyboard animations need not dispatch global layout.
-            if(resumed) targets.entries.toList().forEach { (host,handle) ->
-                val provider=host.accessibilityNodeProvider
-                val editor=provider?.createAccessibilityNodeInfo(handle.editorId)
-                val parent=provider?.createAccessibilityNodeInfo(handle.parentId)
-                val current=try {
-                    if(editor!=null && parent!=null && host.isShown) replyBounds(host,editor,parent) else null
-                } finally {
-                    @Suppress("DEPRECATION")
-                    editor?.recycle()
-                    @Suppress("DEPRECATION")
-                    parent?.recycle()
-                }
-                if(current==null) {
-                    targets.remove(host);XReplyComposerGlass.onSemantics(host,null);request()
-                } else if(current!=handle.bounds) {
-                    handle.bounds=current
-                    XReplyComposerGlass.onSemantics(host,current)
+            if(resumed && targets.isNotEmpty()) {
+                val iterator=targets.entries.iterator()
+                while(iterator.hasNext()) {
+                    val (host,handle)=iterator.next()
+                    val provider=host.accessibilityNodeProvider
+                    val editor=provider?.createAccessibilityNodeInfo(handle.editorId)
+                    val parent=provider?.createAccessibilityNodeInfo(handle.parentId)
+                    val current=try {
+                        if(editor!=null && parent!=null && host.isShown) replyBounds(host,editor,parent) else null
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        editor?.recycle()
+                        @Suppress("DEPRECATION")
+                        parent?.recycle()
+                    }
+                    if(current==null) {
+                        iterator.remove();XReplyComposerGlass.onSemantics(host,null);request()
+                    } else if(current!=handle.bounds) {
+                        handle.bounds=current
+                        XReplyComposerGlass.onSemantics(host,current)
+                    }
                 }
             }
             true
@@ -162,7 +173,11 @@ internal object XPageSemantics {
                 if(v is ViewGroup) for(i in 0 until v.childCount) walk(v.getChildAt(i),depth+1)
             }
             runCatching { walk(view,0) }.onFailure {
-                activityRef.get()?.let { a -> java.io.File(a.getExternalFilesDir(null),"liquidtab-x-pages.txt").writeText("semantic contract failure: ${it.javaClass.simpleName}: ${it.message}") }
+                val error = "semantic contract failure: ${it.javaClass.simpleName}: ${it.message}"
+                if (error != lastReport) {
+                    lastReport = error
+                    activityRef.get()?.let { a -> XBottomBarHooks.writePageReport(a, "liquidtab-x-pages.txt", error) }
+                }
                 return
             }
             (hosts.toSet()-seen).forEach {
@@ -181,9 +196,7 @@ internal object XPageSemantics {
             val report="gallery=$gallery; immersiveVideo=$immersiveVideo; reply=$reply; composer=$composer; hosts=${hosts.size}; resumed=$resumed; grokGap=$grokGap"
             if(report!=lastReport) {
                 lastReport=report
-                activityRef.get()?.let { a -> runCatching {
-                    java.io.File(a.getExternalFilesDir(null),"liquidtab-x-pages.txt").writeText(report)
-                } }
+                activityRef.get()?.let { a -> XBottomBarHooks.writePageReport(a, "liquidtab-x-pages.txt", report) }
             }
         }
         private fun isReplyField(node: AccessibilityNodeInfo): Boolean =

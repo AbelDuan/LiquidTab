@@ -274,9 +274,9 @@ internal object BilibiliInHotListPadding {
 
     private fun note(view: View, stage: String) {
         if (!io.github.offlineglass.BuildConfig.DEBUG || diagnosticStages.size >= 12 || !diagnosticStages.add(stage)) return
-        runCatching {
-            java.io.File(view.context.getExternalFilesDir(null), "liquidtab-intl-native-hot-padding.txt")
-                .appendText("$stage\n")
+        val app = view.context.applicationContext ?: return
+        io.github.offlineglass.hook.HookConfigReader.onStartupWorker {
+            app.getExternalFilesDir(null)?.resolve("liquidtab-intl-native-hot-padding.txt")?.appendText("$stage\n")
         }
     }
 

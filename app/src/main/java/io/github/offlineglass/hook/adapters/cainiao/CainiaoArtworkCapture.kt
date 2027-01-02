@@ -20,7 +20,7 @@ internal object CainiaoArtworkCapture {
         "home_page_nav_nav_tab_icon", "nav_tab_icon")
     private val badgeIds = setOf("number_red_dots_textView", "redpoint_imageView")
 
-    private data class Tab(val icon: View, val label: TextView, val badges: List<View>)
+    private data class Tab(val icon: View, val label: TextView, val badges: List<View>, val labelOrigin: IntArray)
 
     private fun descendants(root: View): List<View> {
         val result = ArrayList<View>()
@@ -42,18 +42,28 @@ internal object CainiaoArtworkCapture {
             var tab: Tab? = null
             while (parent != null && parent !== source) {
                 val children = descendants(parent)
-                if (children.count { it is TextView && it.resourceName() in labelIds } != 1) break
-                val icon = iconIds.firstNotNullOfOrNull { id -> children.firstOrNull {
-                    it.resourceName() == id && it.width > 0 && it.height > 0
-                } }
+                var labelsSeen = 0
+                var bestRank = iconIds.size
+                var icon: View? = null
+                val badges = ArrayList<View>()
+                for (child in children) {
+                    val name = child.resourceName() ?: continue
+                    if (child is TextView && name in labelIds && ++labelsSeen > 1) break
+                    if (name in badgeIds) badges += child
+                    if (bestRank > 0 && child.width > 0 && child.height > 0) {
+                        val rank = iconIds.indexOf(name)
+                        if (rank in 0 until bestRank) { bestRank = rank; icon = child }
+                    }
+                }
+                if (labelsSeen != 1) break
                 if (icon != null) {
-                    tab = Tab(icon, label, children.filter { it.resourceName() in badgeIds })
+                    tab = Tab(icon, label, badges, label.screenPosition())
                     break
                 }
                 parent = parent.parent as? ViewGroup
             }
             tab ?: return false
-        }.sortedBy { it.label.screenPosition()[0] }
+        }.sortedBy { it.labelOrigin[0] }
         if (tabs.any { it.label.width <= 0 || it.label.height <= 0 }) return false
         val canvas = Canvas(target)
         canvas.drawColor(android.graphics.Color.TRANSPARENT, BlendMode.CLEAR)
@@ -64,7 +74,7 @@ internal object CainiaoArtworkCapture {
             val icon = tab.icon
             val label = tab.label
             val oldIcon = icon.screenPosition()
-            val oldLabel = label.screenPosition()
+            val oldLabel = tab.labelOrigin
             val baseIconHeight = icon.height * icon.scaleY
             val baseLabelHeight = label.height * label.scaleY
             val gap = (oldLabel[1] - oldIcon[1] - baseIconHeight).coerceAtLeast(0f)

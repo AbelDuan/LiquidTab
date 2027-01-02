@@ -157,7 +157,7 @@ internal object WeChatChatToolbarGradient {
         }
         val page = if (state.config?.topGradientBlurEnabled == true && !state.pullMaterial.isHidden)
             state.pager.get() else null
-        WeChatStatusGradientSurface.show(container, state.statusGradient, status, page, state.config?.topGradientBlurEnabled == true)
+        WeChatStatusGradientSurface.show(container, state.statusGradient, Color.luminance(state.baseColor) < 0.4f, status, page, state.config?.topGradientBlurEnabled == true)
     }
 
     private fun updatePullMaterial(state: State) {
@@ -207,12 +207,10 @@ internal object WeChatChatToolbarGradient {
         val containerType = WeChatUiHooks.findClass(CONTAINER, loader)
         WeChatUiHooks.findClass(TOOLBAR, loader).asSubclass(ViewGroup::class.java)
         registeredContainer = containerType
-        WeChatUiHooks.hookAllMethods(View::class.java, "setTranslationY", object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val state = containers[param.thisObject] ?: return
-                if (state.enabled) updatePullMaterial(state)
-            }
-        })
+        WeChatViewHooks.afterTranslation(ViewGroup::class.java) { view ->
+            val state = containers[view] ?: return@afterTranslation
+            if (state.enabled) updatePullMaterial(state)
+        }
         // The launcher owns one AppCompat container paired with the main pager.
         var containerOwner: Class<*>? = containerType
         while (containerOwner != null && containerOwner.declaredMethods.none {
@@ -240,42 +238,31 @@ internal object WeChatChatToolbarGradient {
                 (native as? ColorDrawable)?.let { state.updateColor(it.color) }
             }
         })
-        WeChatUiHooks.hookAllMethods(View::class.java, "setBackgroundDrawable", object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                if (applying) return
-                val view = param.thisObject as? View ?: return
-                containers[view]?.let { state ->
-                    if (state.enabled) {
-                        val native = param.args.firstOrNull() as? Drawable
-                        if (native !== state.transparentHeader) {
-                            state.originalContainerBackground = native
-                            (native as? ColorDrawable)?.let { state.updateColor(it.color) }
-                            param.args[0] = state.transparentHeader
-                        }
-                    }
-                    return
-                }
-                val state = layers[view] ?: return
-                if (!state.enabled) return
-                val native = param.args.firstOrNull() as? Drawable
+        WeChatViewHooks.background({ view ->
+            if (applying) null else (containers[view] ?: layers[view])?.takeIf { it.enabled }
+        }) { view, state, args ->
+            val native = args[0] as? Drawable
+            if (containers[view] === state) {
+                if (native === state.transparentHeader) return@background
+                state.originalContainerBackground = native
+                (native as? ColorDrawable)?.let { state.updateColor(it.color) }
+                args[0] = state.transparentHeader
+            } else {
                 state.originals[view] = native
                 (native as? ColorDrawable)?.let { state.updateColor(it.color) }
-                param.args[0] = null
+                args[0] = null
             }
-        })
+        }
         for (method in listOf("setClipToPadding", "setClipChildren")) {
-            WeChatUiHooks.hookAllMethods(ViewGroup::class.java, method, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (applying) return
-                    val group = param.thisObject as? ViewGroup ?: return
-                    val state = clippingOwners[group]?.takeIf { it.enabled } ?: return
-                    val native = param.args.firstOrNull() as? Boolean ?: return
-                    val original = state.originalClips[group] ?: return
-                    state.originalClips[group] = if (method == "setClipChildren") native to original.second
-                        else original.first to native
-                    param.args[0] = false
-                }
-            })
+            WeChatViewHooks.clipping(method, { group ->
+                if (applying) null else clippingOwners[group]?.takeIf { it.enabled }
+            }) { group, state, args ->
+                val native = args[0] as? Boolean ?: return@clipping
+                val original = state.originalClips[group] ?: return@clipping
+                state.originalClips[group] = if (method == "setClipChildren") native to original.second
+                    else original.first to native
+                args[0] = false
+            }
         }
     }
 
@@ -444,6 +431,10 @@ internal object WeChatChatToolbarGradient {
             if (view is ViewGroup && depth < 14) for (i in 0 until view.childCount) pending += view.getChildAt(i) to depth + 1
         }
     }
+
+    internal fun currentButton(window: View, shortcut: Int): View? =
+        states.values.singleOrNull { it.pager.get()?.rootView === window && it.container.get()?.isShown == true }
+            ?.actions?.currentButton(shortcut)
 
     internal fun visibleHeaderForPager(pager: View): View? {
         val state = states.values.singleOrNull { it.enabled && it.pager.get() === pager } ?: return null

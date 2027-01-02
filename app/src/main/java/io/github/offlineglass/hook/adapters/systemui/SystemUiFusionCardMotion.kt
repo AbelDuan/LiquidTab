@@ -107,7 +107,7 @@ internal object SystemUiFusionCardMotion {
         val expire = Runnable { source = null; device = null; relay = null }
         hooks += XposedBridge.hookMethod(click, object : XC_MethodHook() {
             override fun beforeHookedMethod(p: MethodHookParam) = protectedCall {
-                if (SystemUiGlass.config?.enabled != true) return@protectedCall
+                if (SystemUiGlass.config?.controlsShade != true) return@protectedCall
                 val view = p.args[1] as View
                 if (SystemUiFusionLayout.circleForClick(view) !== view) {
                     // A row created before the layout hooks attached still has its native holder.
@@ -774,7 +774,7 @@ internal object SystemUiFusionCardMotion {
         override fun draw(canvas: Canvas) {
             if (alpha == 0) return
             val radius = corner.coerceAtMost(minOf(frame.width(), frame.height()) * .5f)
-            val contour = SystemUiGlassCurve.contour(frame.width(), frame.height(), radius, slider = true)
+            val contour = SystemUiGlasmioCurve.contour(frame.width(), frame.height(), radius)
             val save = canvas.save()
             try {
                 canvas.translate(frame.left, frame.top)

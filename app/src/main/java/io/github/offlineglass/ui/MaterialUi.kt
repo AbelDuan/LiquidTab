@@ -125,9 +125,6 @@ fun MaterialManager(
     }
     var entryTargetKey by rememberSaveable { mutableStateOf<String?>(null) }
     val detailRoute = entryTargetKey?.removePrefix("${HyperOsApps.route}/")
-    val outlineToolbar = LocalOutlineToolbar.current?.value
-    val stackPage = LocalControlCenterStackPage.current
-    val editingStack = detailRoute == SystemUiSection.SHADE.route && stackPage?.value != null
     val entryTarget = detailRoute?.let(HyperOsApps::targetForRoute)
     val surfaceColor = MaterialTheme.colorScheme.surfaceContainer
     // Both liquid modes share the page. Only the bottom bar chooses a renderer.
@@ -162,7 +159,6 @@ fun MaterialManager(
                     versionWarning = appDetail?.let { settings.mismatchedVersion(it.packageName) },
                     title = when {
                         page == ManagerPage.HOME && homeSubpage != ManagerHomeSubpage.NONE -> homeSubpage.title
-                        page == ManagerPage.APPS && editingStack -> "叠放组件"
                         page == ManagerPage.APPS && detailRoute == "mi_home/shortcut-menu" -> "长按菜单"
                         page == ManagerPage.APPS && entryTargetKey in setOf(DouyinTopChannels.SETTINGS_ROUTE, TikTokTopChannels.ROUTE) -> "选择常驻顶栏页面"
                         page == ManagerPage.APPS -> HomeParameterSection.forRoute(detailRoute)?.title
@@ -172,22 +168,18 @@ fun MaterialManager(
                     },
                     onBack = when {
                         page == ManagerPage.HOME && homeSubpage != ManagerHomeSubpage.NONE -> ({ homeSubpageName = ManagerHomeSubpage.NONE.name })
-                        page == ManagerPage.APPS && editingStack -> ({ stackPage?.value = null })
                         page == ManagerPage.APPS && entryTarget != null -> ({
                             entryTargetKey = SystemUiSection.parentRoute(entryTargetKey)
                         })
                         else -> null
                     },
-                    hint = outlineToolbar?.hint.takeIf { page == ManagerPage.APPS && detailRoute == SystemUiSection.SHADE.route && !editingStack },
-                    endPadding = if (page == ManagerPage.APPS && detailRoute == SystemUiSection.SHADE.route && !editingStack)
-                        outlineToolbar?.end ?: 16.dp else 16.dp,
                     trailingAction = {
                         if (page == ManagerPage.SETTINGS) {
                             RestoreParametersButton { restoreSettingsSliders(settings, previewActions) }
-                        } else if (page == ManagerPage.APPS && !editingStack) {
-                            if (detailRoute == SystemUiSection.SHADE.route || detailRoute == SystemUiSection.LOCKSCREEN.route) ShadeMaterialAction {
+                        } else if (page == ManagerPage.APPS) {
+                            if (detailRoute == SystemUiSection.LOCKSCREEN.route) ShadeMaterialAction {
                                 entryTargetKey = entryTargetKey?.let { "$it/material" }
-                            } else if (detailRoute == SystemUiSection.SHADE_MATERIAL.route && entryTarget != null) {
+                            } else if (detailRoute == SystemUiSection.SHADE.route && entryTarget != null) {
                                 RestoreShadeMaterialAction(entryTarget.packageName, settings, actions)
                             } else if (detailRoute == ASSISTANT_TARGET_KEY) {
                                 RestoreParametersButton(actions.restoreAssistant)
@@ -524,6 +516,17 @@ private fun MaterialApps(
                         }, insideHyperOs = true)
                     }
                 }
+            } else if (key == HyperOsApps.dialogRoute) {
+                LazyColumn(
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
+                        top = padding.calculateTopPadding() + 12.dp, bottom = padding.calculateBottomPadding() + 16.dp),
+                ) {
+                    item {
+                        Card(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
+                            SystemDialogRows(settings, actions, miuix = false)
+                        }
+                    }
+                }
             } else {
                 val target = AppCatalog.uiTargets.firstOrNull { it.key == key.substringBefore('/') }
                 val homeSection = HomeParameterSection.forRoute(key)
@@ -532,6 +535,18 @@ private fun MaterialApps(
                     else if (key == TikTokTopChannels.ROUTE) MaterialTikTokTopChannels(target, settings, padding, actions)
                     else if (key == "mi_home/shortcut-menu") MaterialHomeMenuSettings(target, settings, padding, actions)
                     else if (homeSection != null) MaterialHomeParameters(homeSection, target, settings, padding, actions)
+                    else if (target.hyperOsSwitch != null) LazyColumn(
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
+                            top = padding.calculateTopPadding() + 12.dp, bottom = padding.calculateBottomPadding() + 16.dp),
+                    ) {
+                        item {
+                            val option = checkNotNull(target.hyperOsSwitch)
+                            MaterialSwitchCard(option.title, option.summary,
+                                HyperOsApps.isEnabled(target, settings)) { enabled ->
+                                HyperOsApps.setEnabled(target, enabled, settings, actions)
+                            }
+                        }
+                    }
                     else if (key == SECURITY_KEY) LazyColumn(
                         userScrollEnabled = LocalManagerSliderGesture.current?.active != true,
                         contentPadding = padding) {
@@ -605,10 +620,12 @@ private fun MaterialAppList(
         ),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (insideHyperOs) item(key = "hyperos-scope") { HyperOsScopeRow(settings, miuix = false) }
         for (section in sections) {
             items(section.apps, key = { it.packageName }) { target ->
                 val version = settings.displayVersion(target.packageName)
                 val subtitle = when {
+                    target.key == HyperOsApps.dialogRoute -> "双开选择与权限申请"
                     target.key == HyperOsApps.route -> version ?: "版本未知"
                     version != null -> version
                     target.packageName in settings.installedPackages -> "版本未知"
@@ -627,9 +644,10 @@ private fun MaterialAppList(
                             Column(
                                 Modifier.weight(1f).clickable { onEntryTargetChange(target.key) },
                             ) {
-                                Text(target.displayName, style = MaterialTheme.typography.titleMediumEmphasized)
+                                Text(target.managerListTitle, style = MaterialTheme.typography.titleMediumEmphasized)
                                 Text(
-                                    subtitle,
+                                    if (target.managerListTitle == target.displayName) subtitle
+                                    else managerText(target.displayName) + " · " + managerText(subtitle),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (mismatch) VersionRed else MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -638,7 +656,7 @@ private fun MaterialAppList(
                             }
                             Icon(
                                 Icons.Filled.ChevronRight,
-                                when (target.key) {
+                                target.hyperOsSwitch?.let { managerText(it.title) } ?: when (target.key) {
                                     HyperOsApps.route -> "打开 HyperOS 设置"
                                     SECURITY_KEY -> "打开手机管家设置"
                                     ASSISTANT_TARGET_KEY -> "打开智能助理设置"
@@ -793,6 +811,10 @@ private fun MaterialSystemUiSettings(
 ) {
     val config = settings.appConfigs[target.packageName] ?: settings.glass
     fun save(value: GlassConfig) = actions.setAppConfig(target.packageName, value)
+    if (section == SystemUiSection.VOLUME) {
+        SystemUiVolumePage(config, padding, miuix = false, save = ::save)
+        return
+    }
     if (section == SystemUiSection.LOCKSCREEN) {
         LockScreenEditor(config, padding, miuix = false, settings = settings, save = ::save)
         return
@@ -804,9 +826,9 @@ private fun MaterialSystemUiSettings(
     if (section == SystemUiSection.GESTURE_HINT) {
         LazyColumn(contentPadding = padding) {
             item {
-                Card { MaterialSwitchRow("自动隐藏", "关闭后在应用内持续显示，桌面和最近任务仍隐藏。", config.gestureHintAutoHide) { save(config.copy(gestureHintAutoHide = it)) } }
+                Card { GestureHintModeRow(settings, config, MaterialTheme.colorScheme.onSurface, ::save) }
             }
-            item {
+            if (config.gestureHintMode.supportsWindowFollow) item {
                 Card { MaterialSwitchRow("跟随窗口", "提示线随应用窗口移动，关闭后使用系统原生动效",
                     config.gestureHintFollowWindow) { save(config.copy(gestureHintFollowWindow = it)) } }
             }
@@ -821,34 +843,10 @@ private fun MaterialSystemUiSettings(
             verticalArrangement = Arrangement.spacedBy(if (LocalDemoScene.current != null) 20.dp else 12.dp),
         ) {
             if (section == null) {
-                items(SystemUiSection.entries.filter { SystemUiSection.parentRoute(it.route) == "systemui" }, key = { it.route }) { feature ->
+                item {
                     Card(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Row(
-                                Modifier.weight(1f).clickable { onNavigate(feature.route) },
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(feature.title, style = MaterialTheme.typography.titleMediumEmphasized)
-                                    Text(feature.summary, style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                Icon(Icons.Filled.ChevronRight, null)
-                            }
-                            if (feature.hasSwitch) Switch(
-                                checked = feature.enabled(config),
-                                onCheckedChange = { save(feature.update(config, it)) },
-                            )
-                        }
+                        SystemUiFeatureRows(config, ::save, onNavigate, miuix = false)
                     }
-                }
-                item(key = "systemui_glasmio_curve") {
-                    Card { MaterialSwitchRow("glasmio连续曲线", "统一锁屏、侧边音量条、控制中心和通知中心的圆角",
-                        config.systemUiGlasmioCurve) { save(config.copy(systemUiGlasmioCurve = it)) } }
                 }
                 if (io.github.offlineglass.BuildConfig.DEBUG_FUSION_TWO_ROWS) item {
                     Card {
@@ -877,84 +875,61 @@ private fun MaterialSystemUiSettings(
         return
     }
     if (section == SystemUiSection.SHADE) {
-        ControlCenterOutlineEditor(config, padding, settings, ::save)
-        return
-    }
-    if (section == SystemUiSection.SHADE_MATERIAL) {
+        val maximum = if (config.usesShadeLiquidGlass)
+            io.github.offlineglass.hook.adapters.systemui.rememberSystemUiNativeBlurMaximum() else 0
         LazyColumn(
             userScrollEnabled = LocalManagerSliderGesture.current?.active != true,
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
             top = padding.calculateTopPadding() + 12.dp, bottom = padding.calculateBottomPadding() + 16.dp),
             verticalArrangement = Arrangement.spacedBy(if (LocalDemoScene.current != null) 20.dp else 12.dp)) {
+            item { ShadeEditorNotice() }
             item {
-                Card {
-                    Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f).clickable { onNavigate(SystemUiSection.SHADE_LIQUID.route) }.padding(16.dp)) {
-                            Text("液态玻璃")
-                            Text("调节模糊与折射", style = MaterialTheme.typography.bodySmall)
-                        }
-                        Icon(Icons.Filled.ChevronRight, null)
-                        Switch(checked = config.usesShadeLiquidGlass,
-                            onCheckedChange = { save(config.copy(systemUiShadeEnabled = it, systemUiShadeSoftGlass = !it)) })
-                    }
-                    MaterialSwitchRow("原生材质", "使用系统原生材质。", !config.usesShadeLiquidGlass) { save(config.copy(systemUiShadeSoftGlass = it, systemUiShadeEnabled = !it)) }
+                ShadeMaterialMenu(settings, config, ::save) { selected, open ->
+                    Card(onClick = open, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
+                        ListItem(headlineContent = { Text("材质") }, supportingContent = { Text(selected) },
+                            trailingContent = { Icon(Icons.Filled.ChevronRight, null) })
                     }
                 }
             }
             item {
-                Card {
-                    MaterialEffectSlider("通知卡片圆角大小", config.systemUiNotificationCornerPercent, 0f..200f,
-                        detents = listOf(SliderDetent(120f, "120%")), valueSuffix = "%") {
-                        save(config.copy(systemUiNotificationCornerPercent = it))
-                    }
+                ManagerGroupHeading("材质") {
+                    Text("材质", Modifier.padding(start = 16.dp, top = 2.dp), style = MaterialTheme.typography.titleMedium)
                 }
-            }
-        }
-        return
-    }
-    if (section == SystemUiSection.SHADE_LIQUID) {
-        val maximum = io.github.offlineglass.hook.adapters.systemui.rememberSystemUiNativeBlurMaximum()
-        LazyColumn(
-            userScrollEnabled = LocalManagerSliderGesture.current?.active != true,
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
-            top = padding.calculateTopPadding() + 12.dp, bottom = padding.calculateBottomPadding() + 16.dp),
-            verticalArrangement = Arrangement.spacedBy(if (LocalDemoScene.current != null) 20.dp else 12.dp)) {
-            if (!config.usesShadeLiquidGlass) {
-                item { Text("开启液态玻璃后可调节模糊与折射。", Modifier.padding(16.dp)) }
-                return@LazyColumn
-            }
-            item {
                 Card(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
                     Column(Modifier.padding(16.dp)) {
-                        if (maximum > 0) {
-                            MaterialEffectSlider("背景模糊半径", maximum * config.systemUiBlurFraction,
-                                0f..maximum.toFloat(), detents = listOf(SliderDetent(minOf(30, maximum).toFloat(), "${minOf(30, maximum)} px")), valueFormatter = ::formatSystemUiButtonBlurPx) {
-                                actions.setAppConfig(target.packageName, config.copy(systemUiBlurFraction =
-                                    io.github.offlineglass.hook.adapters.systemui.systemUiBlurFractionAtRadius(it, maximum)))
+                        MaterialEffectSlider("通知卡片圆角大小", config.systemUiNotificationCornerPercent, 0f..200f,
+                            detents = listOf(SliderDetent(120f, "120%")), valueSuffix = "%") {
+                            save(config.copy(systemUiNotificationCornerPercent = it))
+                        }
+                        MaterialEffectSlider("高光强度", config.systemUiShadeHighlight.toFloat(),
+                            0f..100f, detents = listOf(SliderDetent(50f, "50%")), valueFormatter = { "${it.roundToInt()}%" }) {
+                            save(config.copy(systemUiShadeHighlight = it.roundToInt()))
+                        }
+                        if (config.usesShadeLiquidGlass) {
+                            if (maximum > 0) {
+                                MaterialEffectSlider("背景模糊半径", maximum * config.systemUiBlurFraction,
+                                    0f..maximum.toFloat(), detents = listOf(SliderDetent(minOf(30, maximum).toFloat(), "${minOf(30, maximum)} px")), valueFormatter = ::formatSystemUiButtonBlurPx) {
+                                    save(config.copy(systemUiBlurFraction =
+                                        io.github.offlineglass.hook.adapters.systemui.systemUiBlurFractionAtRadius(it, maximum)))
+                                }
+                            } else {
+                                Text("等待系统报告原生模糊上限，请先展开一次通知或控制中心。", Modifier.padding(16.dp))
                             }
-                            Text("0 关闭模糊；原生上限 $maximum px。松手后自动保存并生效。")
-                        } else Text("等待系统报告原生模糊上限，请先展开一次通知或控制中心。")
-                    }
-                }
-            }
-            item {
-                Card(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-                    Column(Modifier.padding(16.dp)) {
-                        MaterialEffectSlider("背景缩放幅度", config.systemUiShadeBackgroundScalePercent.toFloat(),
-                            0f..100f, detents = listOf(SliderDetent(15f, "15%")), valueFormatter = { "${it.roundToInt()}%" }) {
-                            save(config.copy(systemUiShadeBackgroundScalePercent = it.roundToInt()))
-                        }
-                        MaterialEffectSlider("背景混色强度", config.systemUiShadeBackgroundBlendPercent.toFloat(),
-                            0f..100f, detents = listOf(SliderDetent(100f, "100%")), valueFormatter = { "${it.roundToInt()}%" }) {
-                            save(config.copy(systemUiShadeBackgroundBlendPercent = it.roundToInt()))
-                        }
-                        MaterialEffectSlider("液态玻璃折射强度", config.systemUiShadeGlassStrength * 100f, 0f..(GlassConfig.MAX_SHADE_STRENGTH * 100f), detents = listOf(SliderDetent(300f, "300%")), valueSuffix = "%") {
-                            actions.setAppConfig(target.packageName, config.copy(systemUiShadeGlassStrength = it / 100f))
-                        }
-                        MaterialEffectSlider("液态玻璃折射范围", config.systemUiShadeRefractionRange * 100f,
-                            0f..(GlassConfig.MAX_SHADE_RANGE * 100f), detents = listOf(SliderDetent(170f, "170%")), valueSuffix = "%") {
-                            save(config.copy(systemUiShadeRefractionRange = it / 100f))
+                            MaterialEffectSlider("背景缩放幅度", config.systemUiShadeBackgroundScalePercent.toFloat(),
+                                0f..100f, detents = listOf(SliderDetent(15f, "15%")), valueFormatter = { "${it.roundToInt()}%" }) {
+                                save(config.copy(systemUiShadeBackgroundScalePercent = it.roundToInt()))
+                            }
+                            MaterialEffectSlider("背景混色强度", config.systemUiShadeBackgroundBlendPercent.toFloat(),
+                                0f..100f, detents = listOf(SliderDetent(100f, "100%")), valueFormatter = { "${it.roundToInt()}%" }) {
+                                save(config.copy(systemUiShadeBackgroundBlendPercent = it.roundToInt()))
+                            }
+                            MaterialEffectSlider("液态玻璃折射强度", config.systemUiShadeGlassStrength * 100f, 0f..(GlassConfig.MAX_SHADE_STRENGTH * 100f), detents = listOf(SliderDetent(300f, "300%")), valueSuffix = "%") {
+                                save(config.copy(systemUiShadeGlassStrength = it / 100f))
+                            }
+                            MaterialEffectSlider("液态玻璃折射范围", config.systemUiShadeRefractionRange * 100f,
+                                0f..(GlassConfig.MAX_SHADE_RANGE * 100f), detents = listOf(SliderDetent(170f, "170%")), valueSuffix = "%") {
+                                save(config.copy(systemUiShadeRefractionRange = it / 100f))
+                            }
                         }
                     }
                 }
@@ -1039,17 +1014,23 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
         ),
         verticalArrangement = Arrangement.spacedBy(if (LocalDemoScene.current != null) 20.dp else 12.dp),
     ) {
+        @Composable
+        fun VideoFillSwitch() {
+            MaterialSwitchRow("拉伸填充全屏", "将 9:16 及更修长的竖屏视频等比放大至全屏，左右可能裁切。重新进入视频后生效。", config.tallVideoFill) {
+                actions.setAppConfig(target.packageName, config.copy(tallVideoFill = it))
+            }
+        }
         if (isXhs) {
             item {
                 ManagerGroupHeading("拓展功能") {
                     Text("拓展功能", Modifier.padding(start = 16.dp, top = 2.dp), style = MaterialTheme.typography.titleMedium)
                 }
-                ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->
-                    Card(onClick = openMenu, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-                        ListItem(headlineContent = { Text("独立快捷键") },
-                            supportingContent = { Text(selected) },
-                            trailingContent = { Icon(Icons.Filled.ChevronRight, null) })
+                Card(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
+                    ManagerShortcutMenu(settings, target, config, actions) { selected, openMenu ->
+                        ListItem(headlineContent = { Text("独立快捷键") }, supportingContent = { Text(selected) },
+                            trailingContent = { Icon(Icons.Filled.ChevronRight, null) }, modifier = Modifier.clickable(onClick = openMenu))
                     }
+                    VideoFillSwitch()
                 }
             }
         }
@@ -1064,6 +1045,7 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
                             trailingContent = { Icon(Icons.Filled.ChevronRight, null) }, modifier = Modifier.clickable(onClick = openMenu))
                     }
                     val international = target.key == "bilibili_in"
+                    if (!international) VideoFillSwitch()
                     val ambient = if (international) config.bilibiliInVideoAmbient else config.bilibiliVideoAmbient
                     val summary = if (international) "实验性：以低频画面取样生成柔和模糊背景，保留系统状态栏图标；默认关闭。"
                         else "以低频画面取样生成柔和模糊背景，保留系统状态栏图标；默认关闭。"
@@ -1078,41 +1060,7 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
         if (target.key == "mi_home") {
             item {
                 Card(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-                    ListItem(
-                        headlineContent = { Text("长按菜单") },
-                        supportingContent = { Text("菜单模糊、底色与桌面背景效果") },
-                        trailingContent = { Text("›") },
-                        modifier = Modifier.clickable { onNavigate("mi_home/shortcut-menu") },
-                    )
-                }
-            }
-            item {
-                HomeMaterialMenu(settings, config, actions) { selected, open ->
-                    Card(onClick = open, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-                        ListItem(headlineContent = { Text("材质") }, supportingContent = { Text(selected) },
-                            trailingContent = { Icon(Icons.Filled.ChevronRight, null) })
-                    }
-                }
-            }
-            for (section in HomeParameterSection.entries) {
-                if (section == HomeParameterSection.MATERIAL && !config.homeLiquidGlassEnabled) continue
-                item(key = section.route) {
-                    Card(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            ListItem(
-                                headlineContent = { Text(section.title) },
-                                trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
-                                modifier = Modifier.weight(1f).clickable { onNavigate(section.route) },
-                            )
-                            if (section == HomeParameterSection.DOCK) {
-                                Switch(checked = config.homeDockEnabled,
-                                    onCheckedChange = {
-                                        actions.setAppConfig(target.packageName, config.copy(homeDockEnabled = it))
-                                    })
-                                Spacer(Modifier.width(16.dp))
-                            }
-                        }
-                    }
+                    LauncherFeatureRows(settings, config, actions, onNavigate, miuix = false)
                 }
             }
         }
@@ -1149,9 +1097,10 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
                             trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
                             modifier = Modifier.clickable(onClick = openMenu))
                     }
-                    MaterialSwitchRow("竖屏视频上下铺满（实验）", "对 9:16 及更修长的视频等比缩放至屏幕上下边界，可能裁切左右；关闭恢复完整居中。切换后重新进入视频生效。", config.tiktokTallVideoFill) {
-                        actions.setAppConfig(target.packageName, config.copy(tiktokTallVideoFill = it))
+                    MaterialSwitchRow("按键横向布局", "将视频右侧按键横排到底栏上方，随底栏一起折叠", config.horizontalFeedActions) {
+                        actions.setAppConfig(target.packageName, config.copy(horizontalFeedActions = it))
                     }
+                    VideoFillSwitch()
                     ManagerSliderGroup {
                         if (config.feedScrollCollapse) {
                             MaterialEffectSlider("底栏折叠等待时长", config.douyinCollapseSeconds.toFloat(),
@@ -1177,6 +1126,9 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
                             supportingContent = { Text(selected) },
                             trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
                             modifier = Modifier.clickable(onClick = openMenu))
+                    }
+                    MaterialSwitchRow("按键横向布局", "将视频右侧按键横排到底栏上方，随底栏一起折叠", config.horizontalFeedActions) {
+                        actions.setAppConfig(target.packageName, config.copy(horizontalFeedActions = it))
                     }
                     ManagerSliderGroup {
                         if (config.feedScrollCollapse) {
@@ -1205,6 +1157,10 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
                             trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
                             modifier = Modifier.clickable(onClick = openMenu))
                     }
+                    VideoFillSwitch()
+                    MaterialSwitchRow("按键横向布局", "将视频右侧按键横排到底栏上方，随底栏一起折叠", config.horizontalFeedActions) {
+                        actions.setAppConfig(target.packageName, config.copy(horizontalFeedActions = it))
+                    }
                     ManagerSliderGroup {
                         if (config.feedScrollCollapse) {
                             MaterialEffectSlider("底栏折叠等待时长", config.douyinCollapseSeconds.toFloat(),
@@ -1221,7 +1177,7 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
         }
         if (target.key in shortcutMenuTargets) {
             item {
-                if (target.key in setOf("xianyu", "wechat")) {
+                if (target.key in setOf("xianyu", "wechat", "reddit")) {
                     ManagerGroupHeading("拓展功能") {
                         Text("拓展功能", Modifier.padding(start = 16.dp, top = 2.dp), style = MaterialTheme.typography.titleMedium)
                     }
@@ -1310,7 +1266,7 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
             item {
                 Text("请先打开知乎主页，读取实际底栏后再设置入口开关。", modifier = Modifier.padding(20.dp))
             }
-        } else if ((labels.isNotEmpty() || target.key in setOf("hongguo", "weread", "fanqie")) && target.key != "meituan_main") {
+        } else if ((labels.isNotEmpty() || target.key in setOf("hongguo", "weread", "fanqie", "reddit")) && target.key != "meituan_main") {
             item {
                 ManagerGroupHeading("页面开关") { Text("页面开关", Modifier.padding(start = 16.dp, top = 2.dp), style = MaterialTheme.typography.titleMedium) }
                 if (toggleIndices.isEmpty()) {
@@ -1627,6 +1583,7 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
                         onChecked = { actions.setGlassConfig(settings.glass.copy(bottomBarIconOnly = it)) },
                     )
                     MaterialSwitchRow("动态配色", "从系统壁纸提取颜色。", settings.dynamicColor, onChecked = actions.setDynamicColor)
+                    LauncherIconSwitch(miuix = false)
                     if (LocalDemoScene.current != null) Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(24.dp)) { MaterialBottomBarGeometrySliders(settings, actions) }
                     else MaterialBottomBarGeometrySliders(settings, actions)

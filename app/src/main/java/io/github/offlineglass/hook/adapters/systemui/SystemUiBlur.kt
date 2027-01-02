@@ -131,7 +131,7 @@ internal object SystemUiBlur {
                 val original = IntArray(3) { (p.args[it] as Int).coerceAtLeast(0) }
                 states[p.thisObject] = State(p.thisObject, view, update, original)
                 val fraction = fraction(SystemUiGlass.config)
-                repeat(3) { p.args[it] = SystemUiBlurPolicy.scaledRadius(original[it], fraction) }
+                if (fraction != 1f) repeat(3) { p.args[it] = SystemUiBlurPolicy.scaledRadius(original[it], fraction) }
                 if (original[0] > 0 && original[0] != reported) {
                     reported = original[0]
                     SystemUiGlass.nativeBlurMaximumChanged()
@@ -155,7 +155,7 @@ internal object SystemUiBlur {
                     val original = p.args[0] as Float
                     nativeScales[view] = original
                     val config = SystemUiGlass.config
-                    if (config?.enabled != true || !config.usesShadeLiquidGlass) return
+                    if (config?.rendersShadeGlass != true) return
                     val modal = if (modalInputs.isEmpty()) null else modalInputs[view]
                     val requested = modal?.input?.scale(original, modal.initialScale) ?: original
                     val percent = scalePercent(config)
@@ -194,10 +194,10 @@ internal object SystemUiBlur {
     }.onFailure { SystemUiGlass.diagnostic("brightness mirror provider contract: ${it.message}") }
 
     fun fraction(config: GlassConfig?): Float =
-        config?.takeIf { it.enabled && it.usesShadeLiquidGlass }?.systemUiBlurFraction ?: 1f
+        config?.takeIf { it.rendersShadeGlass }?.systemUiBlurFraction ?: 1f
 
     fun scalePercent(config: GlassConfig?): Int =
-        config?.takeIf { it.enabled && it.usesShadeLiquidGlass }?.systemUiShadeBackgroundScalePercent ?: 100
+        config?.takeIf { it.rendersShadeGlass }?.systemUiShadeBackgroundScalePercent ?: 100
 
     private val scaleGetter by lazy {
         SystemUiMemberContract.unique(View::class.java, "getMiBackgroundBlurScaleRatio", Float::class.javaPrimitiveType)
@@ -210,7 +210,7 @@ internal object SystemUiBlur {
         val effective = IntArray(3)
 
         fun adjust(args: Array<Any?>, settings: GlassConfig?) {
-            val enabled = settings?.enabled == true && settings.usesShadeLiquidGlass
+            val enabled = settings?.rendersShadeGlass == true
             val fraction = fraction(settings)
             for (i in args.indices) {
                 val channel = if (args.size == 1) 0 else i + 1
@@ -245,6 +245,7 @@ internal object SystemUiBlur {
     }
 
     fun beginNotificationModal(root: View, row: View, progress: Float) {
+        if (SystemUiGlass.config?.controlsShade != true) return
         if (!root.isAttachedToWindow || !row.isAttachedToWindow || row.rootView === root.rootView ||
             row.display?.displayId != root.display?.displayId || !progress.isFinite() || progress <= 0f) return
         val previous = modalInputs[root]

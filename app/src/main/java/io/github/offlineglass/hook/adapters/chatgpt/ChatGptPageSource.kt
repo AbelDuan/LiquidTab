@@ -4,6 +4,7 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RenderNode
+import android.os.SystemClock
 import android.view.View
 import io.github.offlineglass.hook.adapters.RetainedNavigationBackdrop
 import io.github.offlineglass.hook.compat.XC_MethodHook
@@ -20,7 +21,11 @@ internal object ChatGptPageSource {
         val toScreen=Matrix()
         val backdrop = RetainedNavigationBackdrop(node, toScreen)
         val matrixValues=FloatArray(9);var recording=false;var ready=false;var dirty=true;var pending=false
-        var requestedAt=android.os.SystemClock.uptimeMillis()
+        var requestedAt = SystemClock.uptimeMillis()
+        var revision = 0L
+        var publishNext = true
+        var notifyPosted = false
+        var checkedAt = 0L
         var wrapper: Any? = null
     }
     private data class Frame(val source:Source,val original:Any,val canvas:Canvas)
@@ -28,24 +33,77 @@ internal object ChatGptPageSource {
     private val owners=WeakHashMap<Any,WeakReference<View>>()
     private val consumers=WeakHashMap<Any,Source>()
     private val navigationDecor = WeakHashMap<Any, List<Any>>()
+    private val settling = WeakHashMap<Any, Runnable>()
+    private data class Content(val scroll: List<Int>, val text: List<Int>)
+    private val content = WeakHashMap<View, Content>()
+    private class Miss(val owners: Set<Int>, val attempts: Int, val until: Long)
+    private val misses = WeakHashMap<View, Miss>()
+    private fun backingOff(anchor: View) = (misses[anchor]?.until ?: 0L) > SystemClock.uptimeMillis()
+    private var actualSearches = 0L
+
+    fun observeContent(view: View, scroll: List<Int>, text: List<Int>) {
+        val next = Content(scroll, text)
+        if (content.put(view, next) != next) misses.remove(view)
+    }
     private fun layoutFor(key: Any): Any? = if (navigationDecor.containsKey(key)) key else b.layout(key)
     private fun isPlaced(key: Any): Boolean = if (navigationDecor.containsKey(key)) b.placed(key) else b.attached(key)
 
     fun bindNavigation(row: Any, anchor: View, decor: List<Any>) {
+        val same = navigationDecor[row] == decor && owners[row]?.get() === anchor
+        if (same && consumers[row] == null && backingOff(anchor)) return
         navigationDecor[row] = decor
         owners[row] = WeakReference(anchor)
         bindAll(emptySet(), anchor)
+        if (!same) settle(row, anchor)
     }
 
-    fun navigationBackdrop(row: Any): RetainedNavigationBackdrop? =
-        consumers[row]?.takeIf(::ready)?.backdrop
+    fun navigationBackdrop(row: Any): RetainedNavigationBackdrop? {
+        val source = consumers[row] ?: return null
+        val view = owners[row]?.get() ?: return null
+        if (source.view.get() !== view || !ready(source)) return null
+        // Tabs without an editor have no Controller to check layout ownership.
+        // Keep reflection out of the hot path when the host samples every frame.
+        val now = SystemClock.uptimeMillis()
+        if (now - source.checkedAt >= 200L) {
+            if (!usable(source, view)) return null
+            source.checkedAt = now
+        }
+        return source.backdrop
+    }
 
     fun onPageChanged(row: Any, anchor: View) {
+        if (!navigationDecor.containsKey(row)) return
+        misses.remove(anchor)
+        owners[row] = WeakReference(anchor)
         bindAll(emptySet(), anchor)
-        consumers[row]?.let(::request)
+        consumers[row]?.let { it.publishNext = true; request(it) }
+        settle(row, anchor)
+    }
+
+    private fun settle(row: Any, anchor: View, attempt: Int = 0) {
+        // The fast tab scan intentionally skips most of the content tree. Refresh
+        // its evidence after the page settles, including on a replaced row.
+        settling.remove(row)?.let { anchor.removeCallbacks(it) }
+        val task = Runnable {
+            settling.remove(row)
+            if (anchor.isAttachedToWindow && anchor.isShown && navigationDecor.containsKey(row) &&
+                b.placed(row) && b.read("layout.owner", row) === anchor) {
+                val activity = ChatGptWindows.activity(anchor.context) ?: return@Runnable
+                if (activity.isFinishing || activity.isDestroyed) return@Runnable
+                ChatGptComposerGlass.scan(activity)
+                if (!navigationDecor.containsKey(row) || !b.placed(row) || owners[row]?.get() !== anchor)
+                    return@Runnable
+                resolveBindings(emptySet(), anchor, rescan = true)
+                if (consumers[row] == null && attempt < 2 && settling[row] == null)
+                    settle(row, anchor, attempt + 1)
+            }
+        }
+        if (anchor.postDelayed(task, 360L shl attempt)) settling[row] = task
     }
     private class Sampling {
         var source:Source?=null;var revision=0L
+        var sourceRevision = 0L
+        var waiting = false
         val consumer=Matrix();val inverse=Matrix();val transform=Matrix()
         val values=FloatArray(9);val previous=FloatArray(9){Float.NaN}
         var translatedSource: RenderNode? = null
@@ -56,25 +114,42 @@ internal object ChatGptPageSource {
     private data class NavigationFrame(val original: Any, val draw: ChatGptBottomBar.NativeDraw)
     private val navigationFrames = WeakHashMap<XC_MethodHook.MethodHookParam, NavigationFrame>()
     private var passes=0
-    private fun parentCoordinate(source:Source):Any?=source.parent.get()?.let {b.read("chain.inner",b.read("layout.chain",it)!!)}
+    private fun parentCoordinate(source:Source):Any?=source.parent.get()?.let(b::inner)
     private fun retire(source: Source) {
         source.layout.get()?.let { if (sources[it] === source) sources.remove(it) }
         source.ready = false
         // The native parent's current display list may still reference this
         // node. Let it replay until the parent replaces that list.
-        parentCoordinate(source)?.let { b.call("coordinate.invalidate", it) }
+        if (source.view.get()?.isAttachedToWindow == true && b.placed(source.parent.get()))
+            parentCoordinate(source)?.let { b.call("coordinate.invalidate", it) }
     }
 
     private fun request(source:Source){
         source.dirty=true
         if(source.pending)return
         val view=source.view.get()?:return
-        source.pending=true
-        view.post {
+        if (!view.isAttachedToWindow) return
+        source.pending = view.post {
             source.pending=false
-            if(consumers.values.none {it===source})return@post
+            if(!view.isAttachedToWindow || consumers.values.none {it===source})return@post
+            val parent = source.parent.get() ?: return@post
+            if (!b.placed(parent) || b.read("layout.owner", parent) !== view) return@post
             parentCoordinate(source)?.let {b.call("coordinate.invalidate",it)}
             view.invalidate()
+        }
+    }
+
+    private fun publish(source: Source) {
+        // Live RenderNode children already propagate normal redraws. Wake the
+        // cached Compose layers only on a new scene or a missed recording.
+        source.publishNext = false
+        source.revision++
+        if (source.notifyPosted) return
+        val view = source.view.get() ?: return
+        source.notifyPosted = view.post {
+            source.notifyPosted = false
+            if (view.isAttachedToWindow && ready(source))
+                invalidateConsumers(consumers.filterValues { it === source }.keys)
         }
     }
     fun installResolved(){
@@ -129,6 +204,7 @@ internal object ChatGptPageSource {
                     val height = maxOf(view.height, packedSize.toInt(), 1)
                     val replacement = source.wrapper ?: wrapper.newInstance().also { source.wrapper = it }
                     if (!source.node.hasDisplayList()) source.ready = false
+                    if (source.node.width != width || source.node.height != height) source.publishNext = true
                     // A parent can redraw this branch without invalidating its own
                     // coordinator. Substitute the recording on every actual draw
                     // of the selected branch so the page and glass share its list.
@@ -161,40 +237,89 @@ internal object ChatGptPageSource {
                             return
                         }
                         frame.canvas.drawRenderNode(frame.source.node)
-                        if(!frame.source.ready){frame.source.ready=true;frame.source.view.get()?.post {
-                            invalidateConsumers(consumers.entries.filter {it.value===frame.source}.map {it.key}.toSet())
-                        }}
+                        val source = frame.source
+                        if (!source.ready || source.publishNext) {
+                            source.ready = true
+                            publish(source)
+                        }
                     }finally{frame.source.recording=false}
                 }
                 param.args.firstOrNull()?.let {ChatGptControlShadow.drawForLayout(param.thisObject,it)}
             }
         })
     }
-    private fun usable(source:Source,anchor:View):Boolean {
-        val layout=source.layout.get();val parent=source.parent.get()
-        return b.placed(layout)&&b.placed(parent)&&b.parent(layout!!)===parent&&ChatGptWindows.sameActivity(source.view.get(),anchor)&&
-            (!source.ready||source.node.hasDisplayList())&&(source.ready||android.os.SystemClock.uptimeMillis()-source.requestedAt<250L)
+    private fun usable(source: Source, anchor: View): Boolean {
+        val owner = source.view.get() ?: return false
+        if (!owner.isAttachedToWindow || !owner.isShown || !anchor.isAttachedToWindow) return false
+        val decor = ChatGptWindows.activity(anchor.context)?.window?.decorView ?: return false
+        if (owner.rootView !== decor) return false
+        if (owner !== anchor && (anchor.rootView === decor || !ChatGptWindows.sameActivity(owner, anchor))) return false
+        val layout = source.layout.get() ?: return false
+        val parent = source.parent.get() ?: return false
+        if (!b.placed(layout) || !b.placed(parent) || b.parent(layout) !== parent ||
+            b.read("layout.owner", layout) !== owner || b.read("layout.owner", parent) !== owner) return false
+        // Give a dropped GPU display list the same opportunity to be re-recorded
+        // as a newly mounted one, without throwing away verified ownership.
+        return ready(source) || source.recording || SystemClock.uptimeMillis() - source.requestedAt < 250L
     }
-    fun bindingsHealthy(nodes:Set<Any>,anchor:View)=nodes.all {node->consumers[node]?.let {usable(it,anchor)}==true}
-    fun bindAll(nodes:Set<Any>,anchor:View):Boolean {
+
+    fun bindingsHealthy(nodes: Set<Any>, anchor: View): Boolean = nodes.all { node ->
+        val source = consumers[node]
+        owners[node]?.get() === anchor && (if (source != null) usable(source, anchor) else backingOff(anchor))
+    }
+
+    fun bindAll(nodes: Set<Any>, anchor: View): Boolean = resolveBindings(nodes, anchor, rescan = false)
+
+    private fun resolveBindings(nodes: Set<Any>, anchor: View, rescan: Boolean): Boolean {
+        val decor = ChatGptWindows.activity(anchor.context)?.window?.decorView ?: return false
         passes++
         val previous=consumers.toMap();nodes.forEach {owners[it]=WeakReference(anchor)}
         val live=owners.entries.toList().mapNotNull {(node,ref)->val view=ref.get()
-            if(view==null||!view.isAttachedToWindow||!isPlaced(node)){owners.remove(node);consumers.remove(node);transforms.remove(node);null}
+            if(view==null||!view.isAttachedToWindow||!isPlaced(node)||
+                layoutFor(node)?.let { b.read("layout.owner", it) } !== view){
+                owners.remove(node);consumers.remove(node);transforms.remove(node);null
+            }
             else if(ChatGptWindows.sameActivity(view,anchor))node to view else null
         }
-        val forbidden = live.flatMap { (key, _) -> listOfNotNull(layoutFor(key)) + navigationDecor[key].orEmpty() }
-        sources.values.toList().forEach {source->
-            if(ChatGptWindows.sameActivity(source.view.get(),anchor)&&(!usable(source,anchor)||source.layout.get()?.let {p->forbidden.any {b.contains(p,it)}}==true)){
-                consumers.entries.filter {it.value===source}.map {it.key}.forEach {consumers.remove(it);transforms.remove(it)}
-                retire(source)
+        val groups = live.groupBy({ it.second }, { it.first })
+        val main = linkedMapOf<View, Source>()
+        for ((view, keys) in groups) {
+            if (view.rootView !== decor || !view.isShown) continue
+            val forbidden = keys.flatMap { listOfNotNull(layoutFor(it)) + navigationDecor[it].orEmpty() }
+            val old = keys.mapNotNull { previous[it] }.distinct().singleOrNull()?.takeIf { source ->
+                usable(source, view) && source.layout.get()?.let { layout ->
+                    forbidden.none { b.contains(layout, it) }
+                } == true
             }
+            val inspect = old == null || (rescan && view === anchor) || keys.any { previous[it] !== old }
+            val source = if (inspect) {
+                val fingerprint = forbidden.mapTo(mutableSetOf(), System::identityHashCode)
+                val miss = misses[view]?.takeIf { it.owners == fingerprint }
+                val now = SystemClock.uptimeMillis()
+                if (!rescan && old == null && miss != null && now < miss.until) null
+                else findSource(keys, view, forbidden, old).also { resolved ->
+                    if (resolved != null) misses.remove(view) else {
+                        val attempts = (miss?.attempts ?: 0).coerceAtMost(5)
+                        misses[view] = Miss(fingerprint, attempts + 1, now + (120L shl attempts))
+                    }
+                }
+            } else old
+            if (source != null) main[view] = source
         }
-        live.sortedByDescending {it.second.width.toLong()*it.second.height}.forEach {(node,view)->bind(node,view,forbidden)}
+        // A popup has its own Compose tree. Never sample its own content or an
+        // arbitrary same-activity view when more than one owner is present.
+        val popupSource = main.values.singleOrNull() ?: main.entries.singleOrNull { (view, _) ->
+            groups[view].orEmpty().any(navigationDecor::containsKey)
+        }?.value
+        for ((node, view) in live) {
+            val source = if (view.rootView === decor) main[view] else popupSource
+            if (source == null) consumers.remove(node) else consumers[node] = source
+            if (previous[node] !== source) transforms.remove(node)
+        }
         sources.values.toList().filter { source -> consumers.values.none { it === source } }.forEach(::retire)
         val changed=live.map {it.first}.filter {previous[it]!==consumers[it]}.toSet()
         invalidateConsumers(changed)
-        ChatGptDiagnostics.report(anchor.context,"sourceLifecycle","bindingPasses=$passes; sources=${sources.size}; consumers=${consumers.size}")
+        ChatGptDiagnostics.report(anchor.context,"sourceLifecycle","bindingPasses=$passes; searches=$actualSearches; sources=${sources.size}; consumers=${consumers.size}")
         return changed.isNotEmpty()
     }
     private fun invalidateConsumers(keys: Set<Any>) {
@@ -203,28 +328,66 @@ internal object ChatGptPageSource {
         keys.filter(navigationDecor::containsKey).forEach(ChatGptBottomBar::onBackdropReady)
     }
 
-    private fun bind(consumer:Any,anchor:View,forbidden:List<Any>){
-        consumers[consumer]?.let {if(usable(it,anchor))return else consumers.remove(consumer)}
-        sources.values.firstOrNull {usable(it,anchor)&&it.layout.get()?.let {p->forbidden.none {b.contains(p,it)}}==true}?.let {consumers[consumer]=it;return}
-        var branch=layoutFor(consumer)?:return
-        var best:Triple<Any,Any,Long>?=null
-        repeat(24){
-            val parent=b.parent(branch)?:return@repeat
-            for(sibling in b.children(parent)){
-                if(sibling===branch||!b.placed(sibling)||forbidden.any {b.contains(sibling,it)})continue
-                val rect=ChatGptComposeBackground.coordinateBounds(b.outer(sibling),anchor)?:continue
-                if(rect.width()<anchor.width*.7f||rect.height()<1)continue
-                val area=rect.width().toLong()*rect.height()
-                if(area>(best?.third?:0))best=Triple(sibling,parent,area)
+    private fun findSource(keys: List<Any>, anchor: View, forbidden: List<Any>, old: Source?): Source? {
+        actualSearches++
+        val location = IntArray(2)
+        anchor.getLocationOnScreen(location)
+        val viewport = Rect(location[0], location[1], location[0] + anchor.width, location[1] + anchor.height)
+        val visited = hashSetOf<Any>()
+        val candidates = ArrayList<Pair<Any, Any>>()
+        var bestArea = 0L
+        for (key in keys) {
+            var branch = layoutFor(key) ?: continue
+            for (depth in 0 until 24) {
+                val parent = b.parent(branch) ?: break
+                if (!visited.add(parent) || !b.placed(parent) || b.read("layout.owner", parent) !== anchor) break
+                val siblings = b.children(parent)
+                if (siblings.size <= 96) for (sibling in siblings) {
+                    if (sibling === branch || !b.placed(sibling) || b.read("layout.owner", sibling) !== anchor ||
+                        forbidden.any { b.contains(sibling, it) }) continue
+                    val rect = ChatGptComposeBackground.coordinateBounds(b.outer(sibling), anchor) ?: continue
+                    if (rect.width() < anchor.width * .7f || !rect.intersect(viewport)) continue
+                    val area = rect.width().toLong() * rect.height()
+                    if (area > bestArea) {
+                        bestArea = area
+                        candidates.clear()
+                    }
+                    if (area == bestArea) candidates.add(sibling to parent)
+                }
+                branch = parent
             }
-            branch=parent
         }
-        val selected=best?:return
-        val source=sources.getOrPut(selected.first){Source(selected.first,selected.second,anchor)}
-        consumers[consumer]=source;source.requestedAt=android.os.SystemClock.uptimeMillis();request(source)
-        ChatGptDiagnostics.report(anchor.context,"pageSource","disjoint semantic branch; area=${selected.third}")
+        if (candidates.isEmpty()) return null
+        val selected = candidates.singleOrNull() ?: run {
+            val evidence = content[anchor]
+            fun matches(ids: List<Int>): List<Pair<Any, Any>> {
+                val nodes = ids.mapNotNull { b.semanticLayout(anchor, it) }.filter {
+                    b.placed(it) && b.read("layout.owner", it) === anchor
+                }
+                return candidates.filter { (branch, _) ->
+                    nodes.any { b.contains(branch, it, onLimit = false) }
+                }
+            }
+            val scroll = matches(evidence?.scroll.orEmpty())
+            val texts = matches(evidence?.text.orEmpty())
+            val verified = if (texts.isNotEmpty() && scroll.isNotEmpty()) scroll.filter(texts::contains)
+                else scroll.ifEmpty { texts }
+            ChatGptDiagnostics.report(anchor.context, "pageOwnership",
+                "branches=${candidates.size}; scroll=${scroll.size}; text=${texts.size}; verified=${verified.size}")
+            verified.singleOrNull() ?: run {
+                ChatGptDiagnostics.report(anchor.context, "pageSource", "ambiguous visible branches; area=$bestArea")
+                return old.takeIf { prior -> candidates.any { it.first === prior?.layout?.get() } }
+            }
+        }
+        if (selected.first === old?.layout?.get()) return old
+        val source = Source(selected.first, selected.second, anchor)
+        sources.put(selected.first, source)?.let(::retire)
+        request(source)
+        ChatGptDiagnostics.report(anchor.context,"pageSource","disjoint semantic branch; area=$bestArea; candidates=${candidates.size}")
+        return source
     }
     fun unbind(consumer:Any){
+        settling.remove(consumer)?.let { owners[consumer]?.get()?.removeCallbacks(it) }
         navigationDecor.remove(consumer)
         owners.remove(consumer);transforms.remove(consumer)
         val source=consumers.remove(consumer)?:return
@@ -233,16 +396,39 @@ internal object ChatGptPageSource {
     fun hasBackdrop(consumer: Any): Boolean =
         consumers[consumer]?.let(::ready) == true
 
-    private fun ready(source: Source) =
-        source.ready && !source.recording && source.node.hasDisplayList()
+    private fun ready(source: Source): Boolean {
+        if (!source.ready || source.recording || source.view.get()?.isAttachedToWindow != true) return false
+        if (source.node.hasDisplayList()) return true
+        // GPU resource eviction doesn't require replacing the native layout.
+        // Request once, then let the existing binding timeout govern recovery.
+        source.ready = false
+        source.requestedAt = SystemClock.uptimeMillis()
+        request(source)
+        return false
+    }
+
+    fun sceneCurrent(consumer: Any, key: Long): Boolean {
+        val state = transforms[consumer] ?: return false
+        val source = consumers[consumer] ?: return false
+        return state.revision == key && state.source === source && state.sourceRevision == source.revision &&
+            ready(source) && state.translatedSource?.hasDisplayList() != false
+    }
 
     fun recordingKey(consumer:Any, retainTranslation: Boolean = false):Long? {
         val source=consumers[consumer]?:return null
-        if (!ready(source)) return null
-        val coordinate=b.read("node.coordinate",consumer)?:return null
         val state=transforms.getOrPut(consumer){Sampling()}
+        if (!ready(source)) {
+            if (!state.waiting) {
+                state.waiting = true
+                source.publishNext = true
+                if (!source.recording) request(source)
+            }
+            return null
+        }
+        val coordinate=b.read("node.coordinate",consumer)?:return null
         ChatGptComposeBackground.coordinateMatrix(coordinate,output=state.consumer,values=state.values)
         if(!state.consumer.invert(state.inverse))return null
+        state.waiting = false
         state.transform.setConcat(state.inverse,source.toScreen);state.transform.getValues(state.values)
         val affine = retainTranslation && state.transform.isAffine
         val translationX = state.values[Matrix.MTRANS_X]
@@ -252,9 +438,14 @@ internal object ChatGptPageSource {
             state.values[Matrix.MTRANS_Y] = 0f
         }
         val previousNode = state.translatedSource
-        if (state.source !== source || !state.values.contentEquals(state.previous) || affine != (previousNode != null)) {
+        val rebuild = state.source !== source || !state.values.contentEquals(state.previous) ||
+            affine != (previousNode != null) || (previousNode != null &&
+                (!previousNode.hasDisplayList() || previousNode.width != source.node.width ||
+                    previousNode.height != source.node.height))
+        if (rebuild) {
             if (affine) {
-                val node = RenderNode("ChatGPT-composer-source-transform").apply { setClipToBounds(false) }
+                val node = previousNode?.takeIf { state.source === source && it.hasDisplayList() }
+                    ?: RenderNode("ChatGPT-composer-source-transform").apply { setClipToBounds(false) }
                 node.setPosition(0, 0, source.node.width, source.node.height)
                 val recording = node.beginRecording()
                 try {
@@ -267,8 +458,11 @@ internal object ChatGptPageSource {
                 state.translatedSource = node
             } else state.translatedSource = null
             state.source = source
-            state.revision = ++samplingRevision
             state.values.copyInto(state.previous)
+        }
+        if (rebuild || state.sourceRevision != source.revision) {
+            state.sourceRevision = source.revision
+            state.revision = ++samplingRevision
         }
         state.translatedSource?.let {
             // The sampled scene follows IME translation through RenderNode
@@ -281,17 +475,16 @@ internal object ChatGptPageSource {
     // Already in consumer coordinates. Glasmio owns the destination bounds.
     fun canReplay(consumer: Any, scene: RenderNode?): Boolean {
         val state = transforms[consumer] ?: return false
-        val source = consumers[consumer] ?: return false
-        return state.source === source && state.translatedSource === scene &&
-            !source.recording && source.node.hasDisplayList() && b.attached(consumer)
+        return scene != null && state.translatedSource === scene &&
+            sceneCurrent(consumer, state.revision) && b.attached(consumer)
     }
 
     fun localScene(consumer: Any): RenderNode? = transforms[consumer]?.translatedSource
 
     fun draw(canvas:Canvas,consumer:Any,screen:Rect,width:Float,height:Float,pad:Int):Int {
         val source=consumers[consumer]?:return 0
-        if (!ready(source)) return 0
         val sampling = transforms[consumer] ?: return 0
+        if (!sceneCurrent(consumer, sampling.revision)) return 0
         val save = canvas.save()
         try {
             canvas.translate(pad.toFloat(), pad.toFloat())

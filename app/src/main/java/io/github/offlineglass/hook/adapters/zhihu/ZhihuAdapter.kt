@@ -64,6 +64,12 @@ internal object ZhihuAdapter : TargetAdapter {
         ZhihuMessageContent.install(lpparam.classLoader)
         ZhihuSettingsVisibility.install(lpparam.classLoader)
         ZhihuKanshanContent.install(lpparam.classLoader)
+        ZhihuSearchPage.install()
+    }
+
+    override fun acceptPushedConfig(config: io.github.offlineglass.config.GlassConfig): Boolean {
+        ZhihuSearchPage.configChanged(config)
+        return false
     }
 
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {

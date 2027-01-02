@@ -8,8 +8,6 @@ import android.graphics.drawable.Drawable
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
-import io.github.offlineglass.hook.compat.XC_MethodHook
-import io.github.offlineglass.hook.compat.XposedBridge
 import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.hook.setBottomBarSquircle
 import io.github.offlineglass.rendering.KYANT_LENS_SHADER
@@ -18,7 +16,7 @@ import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 
 /** Skin the native MotionLayout background; retain every native player control. */
-internal class SpotifyMiniPlayerGlass {
+internal class SpotifyMiniPlayerGlass(private val windowViews: SpotifyWindowViews) {
     companion object {
         private val owned = java.util.WeakHashMap<View, Drawable>()
         private val hiddenProgress = java.util.WeakHashMap<View, Float>()
@@ -26,26 +24,13 @@ internal class SpotifyMiniPlayerGlass {
         private var guardInstalled = false
         private fun guard() {
             if (guardInstalled) return
-            XposedBridge.hookAllMethods(View::class.java, "setBackgroundDrawable", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val replacement = owned[param.thisObject] ?: return
-                    param.args[0] = replacement
-                }
-            })
-            XposedBridge.hookAllMethods(View::class.java, "setAlpha", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (hiddenProgress.containsKey(param.thisObject)) param.args[0] = 0f
-                }
-            })
-            XposedBridge.hookAllMethods(ViewGroup::class.java, "dispatchTouchEvent", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val width = dockWidths[param.thisObject] ?: return
-                    val event = param.args.firstOrNull() as? android.view.MotionEvent ?: return
-                    if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN && event.x >= width) {
-                        param.result = false
-                    }
-                }
-            })
+            SpotifyViewHooks.setter("setBackgroundDrawable", Drawable::class.java) { view, _ ->
+                owned[view]?.let { arrayOf(it) }
+            }
+            SpotifyViewHooks.setter("setAlpha", java.lang.Float.TYPE) { view, _ ->
+                if (hiddenProgress.containsKey(view)) arrayOf(0f) else null
+            }
+            SpotifyViewHooks.dockTouches { view -> dockWidths[view] }
             guardInstalled = true
         }
     }
@@ -164,7 +149,7 @@ internal class SpotifyMiniPlayerGlass {
         hasDockGeometry = false
         val id = resourceId(host, "now_playing_view_container")
         val shell = geometryShell.get()?.takeIf { it.isAttachedToWindow && it.rootView === host.rootView && it.id == id }
-            ?: host.rootView.findViewById<ViewGroup>(id) ?: return
+            ?: (windowViews.find(host.rootView, id) as? ViewGroup) ?: return
         val params = shell.layoutParams as? ViewGroup.MarginLayoutParams ?: return
         if (geometryShell.get() != null && geometryShell.get() !== shell) restoreShellGeometry()
         if (originalMargins == null) {
@@ -321,8 +306,8 @@ internal class SpotifyMiniPlayerGlass {
     fun update(host: io.github.offlineglass.hook.GlassHostLayout, scene: View?, dock: SpotifyPlayerDock?): View? {
         val root = host.rootView
         val id = resourceId(root, "now_playing_bar_layout")
-        val candidate = player.get()?.takeIf { it.isAttachedToWindow && it.rootView === root }
-            ?: if (id != 0) root.findViewById<View>(id) else null
+        val candidate = player.get()?.takeIf { it.isAttachedToWindow && it.rootView === root && it.id == id }
+            ?: windowViews.find(root, id)
         val config = host.config
         val enabled = config.enabled && scene != null &&
             root.resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE
@@ -430,8 +415,8 @@ internal class SpotifyMiniPlayerGlass {
         private var scene = WeakReference<View>(null)
         private var config = GlassConfig()
         private val node = RenderNode("SpotifyMiniPlayerBackdrop")
-        private val shader = io.github.offlineglass.rendering.PostureGlass.shader(
-            io.github.offlineglass.rendering.FlowingLiquid.kyantLensSource(KYANT_LENS_SHADER))
+        private val shader by lazy(LazyThreadSafetyMode.NONE) { io.github.offlineglass.rendering.PostureGlass.shader(
+            io.github.offlineglass.rendering.FlowingLiquid.kyantLensSource(KYANT_LENS_SHADER)) }
         private val nodeField = View::class.java.getDeclaredField("mRenderNode").apply { isAccessible = true }
         private val path = Path()
         private val rect = RectF()
@@ -485,7 +470,7 @@ internal class SpotifyMiniPlayerGlass {
             val player = target.get() ?: return
             if (changed) invalidateSelf()
             if (glass.update(player, view, options, host.get()?.isDarkGlass() ?: true, dockWidth)) return
-            if (options.solidBarEnabled || !player.isShown || !player.hasWindowFocus()) return
+            if (options.activeGlasmioFace != null || options.solidBarEnabled || !player.isShown || !player.hasWindowFocus()) return
             val sourceNode = nodeField.get(view) as? RenderNode
             val ready = view.isShown && sourceNode?.hasDisplayList() == true
             if (ready != sourceReady) {
@@ -525,7 +510,8 @@ internal class SpotifyMiniPlayerGlass {
                 path.setBottomBarSquircle(rect, radius, config.cornerSmoothing)
                 pathKey = newPathKey
             }
-            if (glass.paint(canvas)) {
+            if (config.activeGlasmioFace != null) {
+                glass.paint(canvas)
                 progressFill.draw(canvas, rect, path, opacity, density)
                 return
             }

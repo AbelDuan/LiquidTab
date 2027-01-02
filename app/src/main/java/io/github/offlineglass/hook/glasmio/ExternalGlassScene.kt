@@ -3,6 +3,16 @@ package io.github.offlineglass.hook.glasmio
 /** Set once, before building any panels in a dedicated window process. */
 internal object ExternalGlassScene {
     @Volatile var external = false
+    // Process-scoped opt-in before Glasmio constructs its cached shader programs.
+    @Volatile var insetHairline = false
+    @Volatile var angularHairline = false
+    @JvmStatic fun hairline(regular: String, inset: String, angular: String) = when {
+        insetHairline -> inset
+        angularHairline -> angular
+        else -> regular
+    }
+    @JvmStatic fun hairlineCoverage(program: String) = if (!insetHairline) program else program.replace(
+        "coverage < 1.0 && nativeEdgeAlpha > 0.0", "coverage > 0.0 && nativeEdgeAlpha > 0.0")
     // Photos are on a different surface. Treating transparent atlas pixels
     // as opaque black makes a vibrant highlight darken bright photos. Use
     // Glasmio's neutral highlight gain as premultiplied white coverage.

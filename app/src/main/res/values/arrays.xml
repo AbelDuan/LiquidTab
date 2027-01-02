@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <array name="xposedscope">
+        <item>com.android.settings</item>
+        <item>com.miui.securitycore</item>
+        <item>com.android.permissioncontroller</item>
         <item>tv.danmaku.bili</item>
         <item>com.bilibili.app.in</item>
         <item>com.sankuai.meituan.takeoutnew</item>
@@ -27,9 +30,9 @@
         <item>com.jingyao.easybike</item>
         <item>com.jingdong.app.mall</item>
         <item>com.autonavi.minimap</item>
-        <item>com.supwisdom.xjtu</item>
         <item>com.zhihu.android</item>
         <item>com.openai.chatgpt</item>
+        <item>com.larus.nova</item>
         <item>com.instagram.android</item>
         <item>com.facebook.katana</item>
         <item>com.reddit.frontpage</item>

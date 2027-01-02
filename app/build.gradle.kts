@@ -1,5 +1,6 @@
 import com.android.build.api.instrumentation.*
 import org.objectweb.asm.*
+import java.util.Properties
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -11,11 +12,44 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val releaseAssistant = providers.provider { true }
-val debugAssistant = releaseAssistant
-val releaseIncludesSystemUi = true
+val distribution = Properties().apply {
+    file("distribution.properties").inputStream().use { load(it) }
+}
+fun distributionValue(key: String) = distribution.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }
+    ?: error("Missing distribution property: $key")
+val channel = providers.gradleProperty("liquidtabChannel").orElse(distributionValue("channel")).get()
+val appVersion = providers.gradleProperty("liquidtabVersion").orElse(distributionValue("version")).get()
+val appCode = providers.gradleProperty("liquidtabVersionCode").orElse(distributionValue("versionCode")).get().toInt()
+val publishedCode = distributionValue("lastPublishedCode").toInt()
+require(channel == "beta" || channel == "stable") { "Use beta or stable" }
+require(appVersion.matches(Regex("""\d+\.\d+\.\d+"""))) { "Expected a numeric x.y.z version" }
+require(appCode in 1..2100000000 && (if (channel == "stable") appCode > publishedCode else appCode >= publishedCode)) {
+    "Invalid or reused release versionCode"
+}
+require(!providers.gradleProperty("liquidtabVersionName").isPresent) {
+    "Use liquidtabVersion, liquidtabVersionCode and liquidtabChannel together"
+}
+// Only an explicit option on this Gradle invocation may omit SystemUI from a release.
+val releaseIncludesSystemUi = gradle.startParameter.projectProperties["liquidtabExcludeSystemUiFromRelease"]
+    ?.toBooleanStrict() != true
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) file.inputStream().use(::load)
+}
+val assistantOverride = providers.gradleProperty("liquidtabAssistant").map(String::toBooleanStrict)
+val debugAssistant = assistantOverride.orElse(localProperties.getProperty("liquidtab.debugAssistant", "true").toBooleanStrict())
+val releaseAssistant = assistantOverride.orElse(true)
+val assistantScopes = setOf("android", "com.miui.personalassistant")
+val inactiveScopes = (distributionValue("pausedPackages") + "," + distributionValue("retiredPackages")).split(',').toSet()
+val sidebarScope = "com.miui.securitycenter"
+// Static recommendations are platform independent. The manager requests
+// the device-specific subset through libxposed only on a verified HyperOS host.
+val hyperOsScopes = distributionValue("hyperOsScopes").split(',').toSet()
+check("com.miui.gallery" in hyperOsScopes && hyperOsScopes.intersect(inactiveScopes).isEmpty())
 val scopeTemplate = layout.projectDirectory.file("xposed-scope.list")
 val scopeTasks = listOf("debug", "release").map { variant ->
+    val assistant = if (variant == "debug") debugAssistant else releaseAssistant
+    val includeSystemUi = variant == "debug" || releaseIncludesSystemUi
     val output = layout.buildDirectory.dir("generated/liquidtabScope/$variant")
     android.sourceSets.getByName(variant).apply {
         resources.srcDir(output.get().dir("resources").asFile)
@@ -23,11 +57,33 @@ val scopeTasks = listOf("debug", "release").map { variant ->
     }
     tasks.register("generate${variant.replaceFirstChar(Char::uppercaseChar)}LiquidTabScope") {
         inputs.file(scopeTemplate)
+        inputs.property("hyperOsScopes", hyperOsScopes)
+        inputs.property("includeSystemUi", includeSystemUi)
+        inputs.property("includeAssistant", assistant)
+        inputs.property("assistantScopes", assistantScopes)
+        inputs.property("inactiveScopes", inactiveScopes)
         outputs.dir(output)
         doLast {
-            val entries = scopeTemplate.asFile.readLines()
-            check(entries.distinct().size == entries.size && entries.all { it.isNotBlank() })
-            val text = entries.joinToString(separator = "\n", postfix = "\n")
+            val source = scopeTemplate.asFile.readLines().map(String::trim).filter(String::isNotEmpty)
+            check(source.distinct().size == source.size && source.none(inactiveScopes::contains))
+            check(source.containsAll(hyperOsScopes))
+            val entries = source.filter { entry ->
+                when (entry) {
+                    "com.android.systemui", "com.milink.service" -> includeSystemUi
+                    in assistantScopes -> assistant.get()
+                    else -> true
+                }
+            }
+            check(assistantScopes.all { (it in entries) == assistant.get() })
+            check(!assistant.get() || listOf("com.mi.health", "com.miui.home").all(entries::contains))
+            check(("com.android.systemui" in entries) == includeSystemUi)
+            check(sidebarScope in entries)
+            val (conditional, common) = entries.partition { it in hyperOsScopes }
+            output.get().file("assets/liquidtab_hyperos_scope").asFile.apply {
+                parentFile.mkdirs()
+                writeText(conditional.joinToString(separator = "\n", postfix = "\n"))
+            }
+            val text = common.joinToString(separator = "\n", postfix = "\n")
             for (file in listOf("resources/META-INF/xposed/scope.list", "assets/xposed_scope")) {
                 output.get().file(file).asFile.apply { parentFile.mkdirs(); writeText(text) }
             }
@@ -43,9 +99,8 @@ android {
         applicationId = "io.github.offlineglass"
         minSdk = 35
         targetSdk = 37
-        versionCode = 230
-        versionName = "3.0.2"
-        buildConfigField("Boolean", "BETA_BUILD", "false")
+        versionCode = appCode
+        versionName = appVersion + if (channel == "beta") "beta" else ""
         buildConfigField("boolean", "INCLUDE_SYSTEM_UI", "true")
         buildConfigField("boolean", "DEBUG_FUSION_TWO_ROWS", "false")
         buildConfigField("boolean", "INCLUDE_ASSISTANT", releaseAssistant.get().toString())
@@ -93,7 +148,7 @@ android {
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
-                "proguard-systemui.pro",
+                if (releaseIncludesSystemUi) "proguard-systemui.pro" else "proguard-exclude-systemui.pro",
             )
         }
     }
@@ -110,6 +165,88 @@ val buildHomeLspNative by tasks.registering(Exec::class) {
     outputs.dir(file("src/main/jniLibs/arm64-v8a"))
 }
 tasks.named("preBuild").configure { dependsOn(buildHomeLspNative, scopeTasks) }
+
+// Read-only checks on the existing transform pass, before D8/R8. No runtime
+// instrumentation, separate source scan or app/version list to maintain.
+abstract class StartupGuardFactory : AsmClassVisitorFactory<InstrumentationParameters.None> {
+    private fun dialogCode(name: String) = name.contains(".hook.adapters.dialogs.") ||
+        name.contains(".hook.adapters.permissiondialog.")
+
+    override fun isInstrumentable(classData: ClassData): Boolean {
+        val name = classData.className
+        if (!name.startsWith("io.github.offlineglass.")) return false
+        if (dialogCode(name)) return true
+        return when (name.substringAfterLast('.')) {
+            "ScannerSession", "HookCoordinator", "HookEntry", "ModernHookEntry", "TargetAdapterRegistry",
+            "AppCatalog", "TargetSpecRegistry", "GlassInstaller", "TargetHooks",
+            "NavigationFinder", "GlassHostLayout", "GlasmioPanel", "StartupScanPolicy" -> true
+            else -> name.contains(".hook.adapters.") && classData.interfaces.any {
+                it == "io.github.offlineglass.hook.adapters.TargetAdapter" ||
+                    it == "io.github.offlineglass.hook.adapters.AppNavigationState" ||
+                    it == "android.view.ViewTreeObserver\$OnPreDrawListener"
+            }
+        }
+    }
+
+    override fun createClassVisitor(classContext: ClassContext, nextClassVisitor: ClassVisitor): ClassVisitor {
+        val type = classContext.currentClassData.className
+        return object : ClassVisitor(Opcodes.ASM9, nextClassVisitor) {
+            private var measured = false
+            private var beforeDraw = false
+            private var bounded = false
+            private var placed = false
+            override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?,
+                                     exceptions: Array<out String>?): MethodVisitor? {
+                val next = super.visitMethod(access, name, descriptor, signature, exceptions)
+                when (name.substringBefore('-').substringBefore('$')) {
+                    "<clinit>", "handleLoadPackage", "onModuleLoaded", "forPackage", "forSpec", "forKey",
+                    "onConfigurationReady", "installBootstrapHooks", "installHooks",
+                    "findNavigation", "beforeNavigationScan", "onHostPreDraw", "onPreDraw",
+                    "onHostFrame", "scheduleScans", "scan", "install", "onActivityResumed",
+                    "onNavigationView", "find", "installEnabledHooks", "layoutFirstNavigationFrame",
+                    "admit", "nextDelay", "onDraw", "dispatchDraw", "prepareMaterial",
+                    "updateSharedGlass", "installCaptureLoop", "onActivityPaused", "onActivityStopped",
+                    "onWindowVisibilityChanged", "onHostAttached", "onHostDetached" -> Unit
+                    else -> if (!dialogCode(type)) return next
+                }
+                return object : MethodVisitor(Opcodes.ASM9, next) {
+                    override fun visitMethodInsn(op: Int, owner: String, method: String, desc: String, itf: Boolean) {
+                        val forbidden = when (owner) {
+                            "java/lang/Thread" -> method == "sleep" || method == "join"
+                            "java/lang/ProcessBuilder" -> method == "start"
+                            "java/lang/Runtime" -> method == "exec"
+                            "java/lang/Process" -> method == "waitFor"
+                            "android/app/ActivityManager" -> method == "getRunningAppProcesses"
+                            "android/os/SystemClock" -> method == "sleep"
+                            "java/util/concurrent/CountDownLatch" -> method == "await"
+                            "java/util/concurrent/Future", "java/util/concurrent/FutureTask" -> method == "get"
+                            "kotlinx/coroutines/BuildersKt" -> method.startsWith("runBlocking")
+                            "io/github/offlineglass/targets/AppCatalog" -> method == "getTargets" || method == "getUiTargets"
+                            "io/github/offlineglass/targets/TargetSpecRegistry" -> method == "getAll"
+                            else -> false
+                        }
+                        check(!forbidden) { "LiquidTab cold start: $type.$name calls $owner.$method. See design/冷启动与首帧接管规范.md" }
+                        when (method) {
+                            "addOnGlobalLayoutListener" -> measured = true
+                            "add" -> if (owner == "androidx/core/view/OneShotPreDrawListener") beforeDraw = true
+                            "admit" -> if (owner.endsWith("/StartupScanPolicy")) bounded = true
+                            "layoutFirstNavigationFrame" -> placed = true
+                        }
+                        super.visitMethodInsn(op, owner, method, desc, itf)
+                    }
+                }
+            }
+
+            override fun visitEnd() {
+                if (type == "io.github.offlineglass.hook.ScannerSession")
+                    check(measured && beforeDraw && bounded) { "Missing first-layout, pre-draw or bounded scan path" }
+                if (type == "io.github.offlineglass.hook.GlassInstaller")
+                    check(placed) { "Missing first-frame glass placement" }
+                super.visitEnd()
+            }
+        }
+    }
+}
 
 // Glasmio 0.1.6 has no public face-fill override for Navigation buttons.
 // Adapt the regular face color and dark backing before the renderer caches its recipe.
@@ -308,12 +445,33 @@ abstract class GlasmioHairlineFactory : AsmClassVisitorFactory<InstrumentationPa
     override fun createClassVisitor(classContext: ClassContext, nextClassVisitor: ClassVisitor): ClassVisitor =
         object : ClassVisitor(Opcodes.ASM9, nextClassVisitor) {
             private var prefixes = 0
+            private var shaderFactories = 0
 
             override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?,
                                      exceptions: Array<out String>?): MethodVisitor {
                 val next = super.visitMethod(access, name, descriptor, signature, exceptions)
-                if (name != "<clinit>") return next
                 return object : MethodVisitor(Opcodes.ASM9, next) {
+                    private fun emitProgram(regular: String, inset: String, angular: String) {
+                        super.visitLdcInsn(regular)
+                        super.visitLdcInsn(inset)
+                        super.visitLdcInsn(angular)
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC,
+                            "io/github/offlineglass/hook/glasmio/ExternalGlassScene", "hairline",
+                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false)
+                    }
+                    override fun visitMaxs(stack: Int, locals: Int) = super.visitMaxs(stack + 2, locals)
+                    // The filtered variant assembles its coverage gate through
+                    // invokedynamic. Apply the gate once to the finished program.
+                    override fun visitInsn(op: Int) {
+                        if (op == Opcodes.ARETURN && name == "nativeGlassCompletionShader" &&
+                            descriptor.endsWith(")Ljava/lang/String;")) {
+                            shaderFactories++
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC,
+                                "io/github/offlineglass/hook/glasmio/ExternalGlassScene", "hairlineCoverage",
+                                "(Ljava/lang/String;)Ljava/lang/String;", false)
+                        }
+                        super.visitInsn(op)
+                    }
                     override fun visitLdcInsn(value: Any) {
                         if (value !is String || "float nativeGlassStrokeKeyFill(" !in value) {
                             super.visitLdcInsn(value)
@@ -344,15 +502,35 @@ abstract class GlasmioHairlineFactory : AsmClassVisitorFactory<InstrumentationPa
                             }
                             return src.replaceRange(open + 1, close + 1, body)
                         }
-                        val shader = replaceBody(value, "float nativeGlassStrokeKeyFill(",
-                            "nativeHighlightAngular(field.y, threshold)", band)
-                        super.visitLdcInsn(replaceBody(shader, "float4 nativeGlassBackgroundCompletion(",
-                            "float extendedAlpha", compose))
+                        // A host clipped at the lens boundary has no outside pixels.
+                        // Normalize by covered area for a black stroke INSIDE the face.
+                        val insetBand = """
+    float aa = max(abs(field.y) + abs(field.z), .0001);
+    float coverage = nativeGlassShapeCoverage(field, shapeAlpha);
+    float inner = clamp(.5 - (.30 * density + field.x) / aa, 0.0, 1.0) * shapeAlpha;
+    float opacity = (threshold > 0.0 ? 78.0 : 70.0) / 255.0;
+    return opacity * clamp((coverage - inner) / max(coverage, .000001), 0.0, 1.0);
+"""
+                        val insetCompose = """
+    return float4(coveredFace.rgb * (1.0 - keyFill), coveredFace.a);
+"""
+                        fun program(line: String, finish: String) = replaceBody(
+                            replaceBody(value, "float nativeGlassStrokeKeyFill(",
+                                "nativeHighlightAngular(field.y, threshold)", line),
+                            "float4 nativeGlassBackgroundCompletion(", "float extendedAlpha", finish)
+                        // Use Glasmio's horizontal normal for width, never for opacity:
+                        // keep a continuous .25dp line at the poles and .48dp on the sides.
+                        val angularBand = band.replace(".30 * density",
+                            "mix(.25, .48, nativeHighlightAngular(abs(field.y), 0.0)) * density")
+                        check(angularBand != band)
+                        emitProgram(program(band, compose), program(insetBand, insetCompose),
+                            program(angularBand, compose))
                     }
                 }
             }
             override fun visitEnd() {
                 check(prefixes == 1) { "Review Glasmio completion shader prefix" }
+                check(shaderFactories > 0) { "Review Glasmio stroke gates" }
                 super.visitEnd()
             }
         }
@@ -375,6 +553,7 @@ abstract class CompactGlasmioAssets : DefaultTask() {
             from(sourceAssets)
             into(packedAssets)
             exclude("$icons/**")
+            exclude("mi_home_bridge/**") // superseded by mi_home_inprocess
         }
         runner.exec {
             val launcher =
@@ -388,6 +567,7 @@ abstract class CompactGlasmioAssets : DefaultTask() {
 }
 
 androidComponents.onVariants { variant ->
+    variant.instrumentation.transformClassesWith(StartupGuardFactory::class.java, InstrumentationScope.PROJECT) {}
     if (variant.buildType == "debug") variant.packaging.dex.useLegacyPackaging.set(true)
     val compact = tasks.register<CompactGlasmioAssets>(
         "compact" + variant.name.replaceFirstChar(Char::uppercaseChar) + "GlasmioAssets"

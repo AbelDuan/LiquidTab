@@ -96,9 +96,10 @@ internal object QqMusicPlayerGlass {
         }
     }
 
-    fun parameters(player: View): FrameLayout.LayoutParams {
+    fun parameters(player: View): FrameLayout.LayoutParams = parameters(QqMusicBinding.plateMetrics(player))
+
+    private fun parameters(metrics: QqMusicBinding.PlateMetrics): FrameLayout.LayoutParams {
         // Match the extracted skin plate geometry (height and bottom offset).
-        val metrics = QqMusicBinding.plateMetrics(player)
         return FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, metrics.heightPx).apply {
             gravity = Gravity.BOTTOM
             bottomMargin = metrics.bottomMarginPx
@@ -115,11 +116,11 @@ internal object QqMusicPlayerGlass {
         } else if (panel.visibility == View.INVISIBLE) {
             panel.visibility = View.VISIBLE
         }
-        val expected = parameters(player)
         val actual = panel.layoutParams as? FrameLayout.LayoutParams ?: return
-        if (actual.width != expected.width || actual.height != expected.height ||
-            actual.bottomMargin != expected.bottomMargin || actual.gravity != expected.gravity) {
-            panel.layoutParams = expected
+        val metrics = QqMusicBinding.plateMetrics(player)
+        if (actual.width != ViewGroup.LayoutParams.MATCH_PARENT || actual.height != metrics.heightPx ||
+            actual.bottomMargin != metrics.bottomMarginPx || actual.gravity != Gravity.BOTTOM) {
+            panel.layoutParams = parameters(metrics)
         }
     }
 }

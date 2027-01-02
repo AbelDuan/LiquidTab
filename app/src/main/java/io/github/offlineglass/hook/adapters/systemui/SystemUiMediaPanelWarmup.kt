@@ -20,7 +20,7 @@ internal object SystemUiMediaPanelWarmup {
     private val pending = WeakHashMap<ClassLoader, Plan>()
 
     fun schedule(loader: ClassLoader, panel: View, handles: MutableList<XC_MethodHook.Unhook>) {
-        if (pending.containsKey(loader) || SystemUiGlass.config?.enabled != true ||
+        if (pending.containsKey(loader) || SystemUiGlass.config?.controlsShade != true ||
             !Looper.getMainLooper().isCurrentThread) return
         runCatching {
             val context = panel.context
@@ -58,7 +58,7 @@ internal object SystemUiMediaPanelWarmup {
                         if (done || inflating || p.thisObject !== controller || !Looper.getMainLooper().isCurrentThread) return
                         val view = prepared?.get()
                         val matches = factory == method && view != null && view.parent == null &&
-                            !view.isAttachedToWindow && SystemUiGlass.config?.enabled == true &&
+                            !view.isAttachedToWindow && SystemUiGlass.config?.controlsShade == true &&
                             runCatching {
                                 val current = context.invoke(controller) as Context
                                 origin?.get() === current && configuration == current.resources.configuration
@@ -74,7 +74,7 @@ internal object SystemUiMediaPanelWarmup {
         }
 
         override fun queueIdle(): Boolean {
-            if (done || SystemUiGlass.config?.enabled != true) return false
+            if (done || SystemUiGlass.config?.controlsShade != true) return false
             runCatching {
                 val ctx = context.invoke(controller) as Context
                 val power = ctx.getSystemService(PowerManager::class.java) ?: return false

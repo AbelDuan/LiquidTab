@@ -35,14 +35,59 @@ public final class RedditExpansion {
         }
         return found.size()==1?found.get(0):null;
     }
-    public static RedditExpansion bind(Object screen) throws ReflectiveOperationException {
-        List<RedditExpansion> matches=new ArrayList<>();
-        for(Field field:screen.getClass().getDeclaredFields()) {
-            if(Modifier.isStatic(field.getModifiers()) || !field.getType().getName().startsWith("androidx.compose.animation.core."))continue;
-            field.setAccessible(true);
-            Object animator=field.get(screen);
-            if(animator!=null) { RedditExpansion state=stateIn(animator);if(state!=null)matches.add(state); }
+    private static boolean composeAnimation(Object value) {
+        return value != null && value.getClass().getName().startsWith("androidx.compose.animation.core.");
+    }
+
+    // During a tab transition Reddit freezes the animator and queues the latest
+    // requested fraction. Both references may be erased to Object. Check live
+    // values too: the same merged holder class also stores unrelated flows.
+    private static Object animationInController(Object controller) throws IllegalAccessException {
+        Field[] fields = controller.getClass().getDeclaredFields();
+        if (fields.length > 12) return null;
+        Field animator = null, pending = null;
+        int flags = 0;
+        for (Field field : fields) {
+            int modifiers = field.getModifiers();
+            if (Modifier.isStatic(modifiers)) continue;
+            if (field.getType().isPrimitive()) {
+                if (field.getType() == boolean.class && !Modifier.isFinal(modifiers)) flags++;
+                continue;
+            }
+            if (Modifier.isFinal(modifiers)) {
+                if (animator != null) return null;
+                animator = field;
+            } else {
+                if (pending != null || !field.getType().isAssignableFrom(Float.class)) return null;
+                pending = field;
+            }
         }
-        return matches.size()==1?matches.get(0):null;
+        if (flags != 1 || pending == null || animator == null) return null;
+        animator.setAccessible(true);
+        Object value = animator.get(controller);
+        if (!composeAnimation(value)) return null;
+        pending.setAccessible(true);
+        Object queued = pending.get(controller);
+        return queued == null || queued instanceof Float ? value : null;
+    }
+
+    public static RedditExpansion bind(Object screen) throws ReflectiveOperationException {
+        Field[] fields = screen.getClass().getDeclaredFields();
+        if (fields.length > 192) return null;
+        RedditExpansion match = null;
+        for (Field field : fields) {
+            int modifiers = field.getModifiers();
+            if (Modifier.isStatic(modifiers) || !Modifier.isFinal(modifiers) || field.getType().isPrimitive()) continue;
+            field.setAccessible(true);
+            Object value = field.get(screen);
+            if (value == null) continue;
+            Object animator = composeAnimation(value) ? value : animationInController(value);
+            if (animator == null) continue;
+            RedditExpansion candidate = stateIn(animator);
+            if (candidate == null) continue;
+            if (match != null && match.state != candidate.state) return null;
+            match = candidate;
+        }
+        return match;
     }
 }

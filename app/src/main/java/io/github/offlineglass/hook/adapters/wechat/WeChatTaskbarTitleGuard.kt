@@ -12,11 +12,12 @@ internal object WeChatTaskbarTitleGuard {
     private val bindings = WeakHashMap<ViewGroup, WeakReference<ViewGroup>>()
     private val copies = WeakHashMap<View, WeChatTaskbarTitleContract.PaintState>()
     private val observers = WeakHashMap<ViewGroup, Boolean>()
+    private val visibleBounds = android.graphics.Rect()
 
     private fun update(root: ViewGroup) {
         val wrapper = bindings[root]?.get() ?: return
         val state = copies[wrapper] ?: return
-        val expanded = WeChatRecentDrawerDetector.isExpanded(root, root.rootView, .25f)
+        val expanded = WeChatRecentDrawerDetector.isExpanded(root, root.rootView, .25f, visibleBounds)
         if (!state.update(WeChatChatToolbarGradient.nativeMainHeaderVisible(root.rootView), expanded)) return
         // A suppressed wrapper can have a valid but EMPTY native RenderNode.
         // Releasing the hook alone does not make Android record that node again.
@@ -95,7 +96,7 @@ internal object WeChatTaskbarTitleGuard {
                         override fun width(node: View): Int = node.width
                         override fun height(node: View): Int = node.height
                     }, root.width * .7f, maximum) as? ViewGroup ?: return
-                // cxw inflates a wrapper with two siblings: TaskBarBottomView
+                // The native wrapper has two siblings. TaskBarBottomView
                 // paints the surface, the anchor-containing group paints controls.
                 // Owning only the latter leaves the opaque native surface behind.
                 val wrapper = bar.parent as? ViewGroup ?: return
@@ -110,17 +111,8 @@ internal object WeChatTaskbarTitleGuard {
                 update(root)
             }
         })
-        val paintHook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                val view = param.thisObject as? View ?: return
-                if (copies[view]?.isSuppressed != true) return
-                // Keep native animation clocks/input/state intact. Only this
-                // duplicate's paint is suppressed while the real bar is shown.
-                if (param.args.size == 3) return
-                param.result = null
-            }
-        }
-        WeChatUiHooks.hookAllMethods(View::class.java, "draw", paintHook)
-        WeChatUiHooks.hookAllMethods(ViewGroup::class.java, "dispatchDraw", paintHook)
+        // Leave the parent animation clock alone. Only hide the validated
+        // duplicate while the real main header is showing.
+        WeChatViewHooks.hide { view -> view is ViewGroup && copies[view]?.isSuppressed == true }
     }
 }

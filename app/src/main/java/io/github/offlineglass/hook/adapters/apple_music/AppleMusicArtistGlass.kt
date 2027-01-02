@@ -32,6 +32,7 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
     private val albumClasses = setOfNotNull(destinationClass("action_album_compose"), destinationClass("action_song_compose"))
     private val playlistClass = destinationClass("action_playlist")
     private val playlistControls = AppleMusicPlaylistControls(bottom) { pageTintFraction }
+    val playlistScene get() = playlistControls.liveScene
     private val curatorClass = destinationClass("curator_label_fragment")
     private val pathRoomClass = destinationClass("action_compose_path_room")
     private val destinations = albumClasses + listOfNotNull(artistClass, playlistClass, curatorClass, pathRoomClass)
@@ -548,13 +549,15 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
                 it.surface.native.artwork?.rect == native.artwork?.rect &&
                 it.surface.native.toolbarItem?.backdrop === native.toolbarItem?.backdrop &&
                 it.surface.native.toolbarItem?.icon === native.toolbarItem?.icon &&
-                it.surface.native.covered.map { pair -> pair.first } == native.covered.map { pair -> pair.first } }
+                it.surface.native.covered.size == native.covered.size &&
+                native.covered.indices.all { index -> it.surface.native.covered[index].first == native.covered[index].first } }
             if (reused != null) {
                 reused.surface.updateSources(native.sources)
                 return@mapNotNull reused
             }
             val surface = AppleMusicArtistOptics.Surface(bottom, compose, role, native, bounds,
                 albumDetail = collectionDetail || standaloneToolbar,
+                playlistToolbar = playlist && role.top,
                 standaloneToolbar = standaloneToolbar,
                 edgeShader = { edgeShaders.getOrPut(role) { io.github.offlineglass.rendering.GlassEdgeHighlight.shader() } },
                 tintFraction = { toolbarTint })

@@ -5,10 +5,6 @@ import android.content.pm.PackageManager
 import android.content.res.Resources
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,8 +36,8 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import io.github.neoruaa.glasmio.core.GlasmioTheme
+import io.github.neoruaa.glasmio.glass.GlassSurface
 import io.github.neoruaa.glasmio.glass.render.backdrops.rememberCanvasBackdrop
-import io.github.neoruaa.glasmio.ui.GlasmioIconButton
 import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.config.LockShortcut
 import io.github.offlineglass.config.LockScreenMaterial
@@ -50,6 +46,7 @@ import io.github.offlineglass.hook.adapters.systemui.rememberSystemUiNativeBlurM
 import io.github.offlineglass.hook.adapters.systemui.lockBlurLimit
 import io.github.offlineglass.config.ManagerSettings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -129,16 +126,24 @@ internal fun LockMaterialPage(
 internal fun LockScreenEditor(
     config: GlassConfig, padding: PaddingValues, miuix: Boolean, settings: ManagerSettings, save: (GlassConfig) -> Unit,
 ) {
-    var open by rememberSaveable { mutableStateOf(false) }
+    var highlighted by rememberSaveable { mutableStateOf(false) }
     val state = config.lockShortcut
-    var preview by remember(open, state) { mutableStateOf<Int?>(null) }
+    val latest by rememberUpdatedState(config)
+    var preview by remember(state.diameterDp) { mutableStateOf<Int?>(null) }
+    var strengthPreview by remember(state.refractionPercent) { mutableStateOf<Int?>(null) }
     val diameter = (preview ?: state.diameterDp).dp
-    val select = { open = !open }
+    val strength = LockShortcut.refractionScale(strengthPreview ?: state.refractionPercent)
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    val select: () -> Unit = {
+        highlighted = !highlighted
+        if (highlighted && scroll.canScrollForward) scope.launch { scroll.animateScrollTo(scroll.maxValue) }
+    }
     val dynamicColor = settings.dynamicColor
-    BackHandler(open) { open = false }
+    BackHandler(highlighted) { highlighted = false }
     val dark = LocalIosDark.current
     val accent = controlCenterAccent(dynamicColor)
-    val ink = if (open) accent else if (dark) Color.White else Color(0xff20262e)
+    val ink = if (highlighted) accent else if (dark) Color.White else Color(0xff20262e)
     val surface = if (miuix) MiuixTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainer
     val native = config.lockMaterial == LockScreenMaterial.NATIVE
     val context = LocalContext.current
@@ -146,24 +151,23 @@ internal fun LockScreenEditor(
     val bounds by produceState<ShortcutBounds?>(null, context, configuration) {
         value = withContext(Dispatchers.IO) { shortcutBounds(context, configuration.smallestScreenWidthDp > 600) }
     }
-    val slots = bounds ?: return
     val density = LocalDensity.current
-    val width = with(density) { slots.width.toDp() }
-    val height = with(density) { slots.height.toDp() }
-    val margin = with(density) { slots.margin.toDp() }
+    val width = with(density) { bounds?.width?.toDp() ?: 109.dp }
+    val height = with(density) { bounds?.height?.toDp() ?: 109.dp }
+    val margin = with(density) { bounds?.margin?.toDp() ?: 0.dp }
     // The shortcut preview stays anchored to the full screen, independent of the cards.
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { open = false } })
+        Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { highlighted = false } })
         Column(Modifier.fillMaxSize()) {
-            Box(Modifier.weight(1f).fillMaxWidth().padding(top = padding.calculateTopPadding())
-                .padding(horizontal = 16.dp), contentAlignment = Alignment.BottomCenter) {
-                if (!open && !native) {
+            Column(Modifier.weight(1f).fillMaxWidth().padding(top = padding.calculateTopPadding() + 12.dp)
+                .padding(horizontal = 16.dp).verticalScroll(scroll),
+                verticalArrangement = Arrangement.SpaceBetween) {
+                if (!native) {
                     val limit = lockBlurLimit(rememberSystemUiNativeBlurMaximum())
                     val range = 0f..limit.toFloat()
                     val value = config.lockBlurPx.coerceIn(0, limit).toFloat()
-                    val latest by rememberUpdatedState(config)
                     val commit = { px: Float -> save(latest.copy(lockBlurPx = px.roundToInt().coerceIn(0, limit))) }
-                    val card = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(top = 12.dp)
+                    val card = Modifier.fillMaxWidth().padding(bottom = 16.dp)
                     if (miuix) ManagerStyleCard(card, allowTilt = false) {
                         MiuixEffectSlider("模糊半径", value, range, inCard = true,
                             valueFormatter = ::formatSystemUiButtonBlurPx, onChange = commit)
@@ -172,32 +176,25 @@ internal fun LockScreenEditor(
                             valueFormatter = ::formatSystemUiButtonBlurPx, onChange = commit)
                     }
                 }
-                androidx.compose.animation.AnimatedVisibility(open,
-                    enter = slideInVertically { it / 4 } + fadeIn(),
-                    exit = slideOutVertically { it / 4 } + fadeOut()) {
+                val controls: @Composable () -> Unit = {
                     val title = "同时调整左右两个按钮"
-                    fun change(next: LockShortcut) = save(config.copy(lockShortcut = next))
-                    val toggle = { enabled: Boolean -> change(state.copy(glass = enabled)) }
-                    val range = LockShortcut.MIN.toFloat()..LockShortcut.MAX.toFloat()
-                    val format = { value: Float -> "${value.roundToInt()} dp" }
-                    val drag = { value: Float -> preview = value.roundToInt() }
-                    val commit = { value: Float -> change(state.copy(diameterDp = value.roundToInt())) }
-                    val card = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                    fun change(next: LockShortcut) = save(latest.copy(lockShortcut = next))
+                    val toggle = { enabled: Boolean -> change(latest.lockShortcut.copy(glass = enabled)) }
                     val track = if (dynamicColor) accent else if (dark) Color(0xFF30D158) else Color(0xFF34C759)
-                    val controls: @Composable () -> Unit = {
-                        if (native) LockMaterialChoice(config, miuix, settings, save)
-                        else LockShortcutSwitch(miuix, title, state.glass, track, toggle)
-                    }
-                    if (miuix) ManagerStyleCard(card, allowTilt = false) {
-                        controls()
-                        if (config.usesLockShortcutGlass) MiuixEffectSlider("按钮直径", state.diameterDp.toFloat(), range,
-                            onPreview = drag, valueFormatter = format, inCard = true, onChange = commit)
-                    } else ManagerMaterialCard(card) {
-                        controls()
-                        if (config.usesLockShortcutGlass) MaterialEffectSlider("按钮直径", state.diameterDp.toFloat(), range,
-                            onPreview = drag, valueFormatter = format, onChange = commit)
+                    if (native) LockMaterialChoice(config, miuix, settings, save)
+                    else LockShortcutSwitch(miuix, title, state.glass, track, toggle)
+                    if (config.usesLockShortcutGlass) {
+                        LockShortcutSlider(miuix, "按钮直径", state.diameterDp,
+                            LockShortcut.MIN.toFloat()..LockShortcut.MAX.toFloat(), " dp",
+                            preview = { preview = it }) { change(latest.lockShortcut.copy(diameterDp = it)) }
+                        LockShortcutSlider(miuix, "折射强度", state.refractionPercent,
+                            0f..LockShortcut.MAX_REFRACTION.toFloat(), "%",
+                            detents = remember { listOf(SliderDetent(100f, "100%")) },
+                            preview = { strengthPreview = it }) { change(latest.lockShortcut.copy(refractionPercent = it)) }
                     }
                 }
+                if (miuix) ManagerStyleCard(Modifier.fillMaxWidth(), allowTilt = false) { controls() }
+                else ManagerMaterialCard(Modifier.fillMaxWidth()) { controls() }
             }
             Spacer(Modifier.height(16.dp))
             Box(Modifier.fillMaxWidth().height(height).padding(horizontal = margin)) {
@@ -214,8 +211,8 @@ internal fun LockScreenEditor(
                     }
                     Box(Modifier.align(if (left) AbsoluteAlignment.CenterLeft else AbsoluteAlignment.CenterRight)
                         .size(width, height)
-                        .semantics(mergeDescendants = true) { selected = open }, contentAlignment = Alignment.Center) {
-                        if (open) Spacer(Modifier.size((if (config.usesLockShortcutGlass) diameter else 52.dp) + 8.dp)
+                        .semantics(mergeDescendants = true) { selected = highlighted }, contentAlignment = Alignment.Center) {
+                        if (highlighted) Spacer(Modifier.size((if (config.usesLockShortcutGlass) diameter else 52.dp) + 8.dp)
                             .background(accent.copy(alpha = .12f), CircleShape)
                             .border(2.dp, accent, CircleShape))
                         when {
@@ -227,7 +224,7 @@ internal fun LockScreenEditor(
                                 Spacer(Modifier.size(diameter).layerBackdrop(backdrop))
                                 Box(Modifier.size(diameter).clip(CircleShape).drawBackdrop(
                                     backdrop = backdrop, shape = { CircleShape },
-                                    effects = { managerLens(9.dp.toPx(), 14.dp.toPx()) },
+                                    effects = { managerLens(9.dp.toPx(), 14.dp.toPx(), refractionScale = strength) },
                                     highlight = { iosIndicatorSpecular.copy(alpha = 0f) },
                                     onDrawSurface = {
                                         drawRect(if (dark) Color(0x40000000) else Color(0x66ffffff))
@@ -237,8 +234,9 @@ internal fun LockScreenEditor(
                                     contentAlignment = Alignment.Center) { glyph() }
                             }
                             else -> GlasmioTheme(isDark = dark) {
-                                GlasmioIconButton(onClick = select, backdrop = rememberCanvasBackdrop(surface),
-                                    size = diameter) { glyph() }
+                                GlassSurface(modifier = Modifier.size(diameter), onClick = select, shape = CircleShape,
+                                    backdrop = rememberCanvasBackdrop(surface), refractionHeight = 7.dp,
+                                    refractionAmount = 9.dp * strength) { glyph() }
                             }
                         }
                     }
@@ -246,6 +244,20 @@ internal fun LockScreenEditor(
             }
         }
     }
+}
+
+@Composable
+private fun LockShortcutSlider(
+    miuix: Boolean, title: String, value: Int, range: ClosedFloatingPointRange<Float>, suffix: String,
+    detents: List<SliderDetent> = emptyList(), preview: (Int) -> Unit, commit: (Int) -> Unit,
+) {
+    val format = { v: Float -> "${v.roundToInt()}$suffix" }
+    val drag = { v: Float -> preview(v.roundToInt()) }
+    val save = { v: Float -> commit(v.roundToInt()) }
+    if (miuix) MiuixEffectSlider(title, value.toFloat(), range, inCard = true, detents = detents,
+        onPreview = drag, valueFormatter = format, onChange = save)
+    else MaterialEffectSlider(title, value.toFloat(), range, detents = detents,
+        onPreview = drag, valueFormatter = format, onChange = save)
 }
 
 // The switch's green on-state is independent of the two icons' selection tint.

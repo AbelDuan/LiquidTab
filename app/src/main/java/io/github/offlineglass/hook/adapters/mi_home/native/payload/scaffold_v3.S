@@ -17,10 +17,26 @@ total_hit:
     cmp x30, x16
     b.ne fallback
     ldur x14, [x29, #-0x28]
+    tbz x14, #0, fallback
+    cmp x14, x22
+    b.eq fallback
+    // The 32-byte Array at +48 has a 16-byte header and four compressed
+    // slots. Reserve slot zero for glass. Dart Smi lengths are doubled.
     ldur w7, [x14, #11]
-    cmp w7, #4
+    tbnz w7, #0, fallback
+    cmp w7, #6
     b.hi fallback
     cbz w7, fallback
+    // Check the backing capacity before reserving or publishing anything.
+    ldur w3, [x14, #15]
+    tbz w3, #0, fallback
+    cmp w3, w22
+    b.eq fallback
+    add x3, x3, x28, lsl #32
+    ldur w4, [x3, #11]
+    tbnz w4, #0, fallback
+    cmp w4, w7
+    b.lt fallback
     ldp x9, x10, [x26, #0x60]
     add x11, x9, #144
     cmp x11, x10
@@ -73,15 +89,15 @@ count_hit:
     add w2, w7, #2
     stur w2, [x13, #11]
     stur w0, [x13, #15]
-    ldur w3, [x14, #15]
-    add x3, x3, x28, lsl #32
-    ldur w4, [x3, #15]
-    stur w4, [x13, #19]
-    cmp w7, #4
-    b.ne one_child
-    ldur w4, [x3, #19]
-    stur w4, [x13, #23]
-one_child:
+    // Press/drag inserts a temporary cell background before the icons.
+    // Preserve every native child in order, including that transient layer.
+    add x3, x3, #15
+    add x4, x13, #19
+.Lcopy_child:
+    ldr w12, [x3], #4
+    str w12, [x4], #4
+    subs w7, w7, #2
+    b.ne .Lcopy_child
     ldr x4, tag_grow
     str x4, [x9, #80]
     add x4, x9, #81

@@ -32,8 +32,8 @@ internal object HomeNativeSettings {
     private const val ENDPOINT = "io.github.offlineglass.home.Settings"
     private const val CALLBACK = "io.github.offlineglass.home.SettingsCallback"
     private const val RELOAD = IBinder.FIRST_CALL_TRANSACTION + 1
-    private const val PROTOCOL = 20
-    private const val HYPEROS_NIGHT_MODE = "dark_mode_enable"
+    private const val PROTOCOL = 21
+    const val HYPEROS_NIGHT_MODE = "dark_mode_enable"
     private fun valueCount(protocol: Int) = when (protocol) {
         1 -> 10
         2 -> 11
@@ -51,7 +51,8 @@ internal object HomeNativeSettings {
         16 -> 30
         17 -> 31
         18, 19 -> 35
-        else -> 36
+        20 -> 36
+        else -> 37
     }
     private var peerProtocol = PROTOCOL
     private val worker = Executors.newSingleThreadScheduledExecutor { Thread(it, "LiquidTab-HomeConfig").apply { isDaemon = true } }
@@ -121,8 +122,10 @@ internal object HomeNativeSettings {
 
     private const val OUTLINE_DISABLED = 1024
 
-    private fun wireValues(values: IntArray, protocol: Int): List<Int> {
-        val wire = values.take(valueCount(protocol)).toMutableList()
+    private fun wireValues(values: IntArray, protocol: Int): IntArray {
+        val count = valueCount(protocol)
+        if (protocol >= 19 && count == values.size) return values
+        val wire = values.copyOf(minOf(count, values.size))
         // Peers predating Glasmio still validate slot 3 as a boolean.
         if (protocol < 19 && wire[3] == 2) wire[3] = 1
         if (protocol == 9) wire[18] = 0
@@ -149,6 +152,7 @@ internal object HomeNativeSettings {
         if (c.homeDockEnabled) 1 else 0, c.homeNativeDockBlur.roundToInt(),
         c.homeNativeFolderBlur.roundToInt(), c.homeNativeWidgetBlur.roundToInt(),
         0, // Reserved desktop fog slot. Disable it even for a still-running older renderer.
+        1, // Reserved for v21 peers. Grid resizing follows the launcher master setting.
     )
 
     fun values(c: GlassConfig, night: Boolean) = core(c, night) + IntArray(12) + 100 + material(c)

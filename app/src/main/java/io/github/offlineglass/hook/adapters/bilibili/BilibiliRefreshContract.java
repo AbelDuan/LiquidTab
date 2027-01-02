@@ -10,7 +10,7 @@ public final class BilibiliRefreshContract {
     private static final String FRAME="Lcom/bilibili/video/story/view/StoryVideoFrameLayout;";
     public static Properties resolve(String apk,String cachePath) throws IOException {
         File source=new File(apk),cache=new File(cachePath);
-        String identity="2:"+source.getAbsolutePath()+":"+source.length()+":"+source.lastModified();
+        String identity="3:"+source.getAbsolutePath()+":"+source.length()+":"+source.lastModified();
         Properties p=new Properties();
         if(cache.isFile())try(InputStream in=new FileInputStream(cache)) {
             p.load(in);if(identity.equals(p.getProperty("identity")) && p.containsKey("refreshScanned") &&
@@ -24,6 +24,8 @@ public final class BilibiliRefreshContract {
                 if(!e.getName().matches("classes[0-9]*\\.dex") || e.getSize()<112 || e.getSize()>64*1024*1024)continue;
                 byte[] bytes;try(InputStream in=zip.getInputStream(e)){bytes=in.readAllBytes();}
                 var dex=new BilibiliCommentIndex.Dex(bytes);
+                try { BilibiliHomeLayoutIndex.scan(dex, p); }
+                catch (RuntimeException malformed) { p.setProperty("homeVerticalGrid", "unresolved"); }
                 var frame=dex.contractBodies(FRAME);
                 if(!frame.isEmpty()) {
                     Set<String> reserved=null,time=null,measured=null;

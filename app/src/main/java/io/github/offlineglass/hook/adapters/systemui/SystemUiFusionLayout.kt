@@ -25,12 +25,48 @@ internal object SystemUiFusionLayout {
         var appliedHeight: Int = 0, var appliedRadius: Float? = null, var nativeExpandable: Boolean = false,
         var restoreNativeMode: Boolean = false)
     private val entries = WeakHashMap<View, Entry>()
-    private data class Circle(val background: WeakReference<View>, val more: Boolean)
+    private class Circle(val background: WeakReference<View>, val more: Boolean) {
+        private var originalWidth = 0
+        private var originalHeight = 0
+        private var applied = 0
+
+        fun size(params: ViewGroup.LayoutParams, diameter: Int) {
+            if (applied == 0 || params.width != applied) originalWidth = params.width
+            if (applied == 0 || params.height != applied) originalHeight = params.height
+            params.width = diameter
+            params.height = diameter
+            applied = diameter
+        }
+
+        fun restore() {
+            if (applied == 0) return
+            val view = background.get() ?: return
+            val params = view.layoutParams ?: return
+            if (params.width == applied) params.width = originalWidth
+            if (params.height == applied) params.height = originalHeight
+            applied = 0
+            view.requestLayout()
+        }
+    }
     private val circlesByHolder = WeakHashMap<View, Circle>()
     private val adapters = WeakHashMap<Any, WeakReference<Any>>()
     private val layouts = WeakHashMap<Class<*>, Binding>()
     private val previewModes = WeakHashMap<View, Boolean>()
     private var previewCount = 0
+
+    fun ownershipChanged() {
+        if (SystemUiGlass.config?.controlsShade != true) {
+            circlesByHolder.values.toList().forEach { it.restore() }
+            entries.keys.toList().forEach { setSize(it, null) }
+        }
+        // Offsets are set after native layout. Run a fresh native pass even for
+        // the default (unarranged) grid, which receives no adapter change event.
+        entries.values.toList().forEach {
+            it.appliedHeight = 0
+            it.appliedRadius = null
+            it.list.get()?.requestLayout()
+        }
+    }
 
     fun available(loader: ClassLoader?) = layouts.keys.any { it.classLoader === loader }
     fun isExpanded(view: View): Boolean = entries[view]?.let {
@@ -39,6 +75,32 @@ internal object SystemUiFusionLayout {
     } == true
 
     fun expandedMetrics(view: View) = entries[view]?.metrics?.takeIf { isExpanded(view) }
+
+    data class EditorIcon(val x: Float, val y: Float, val diameter: Int,
+                          val glyph: android.graphics.drawable.Drawable?, val more: Boolean)
+
+    // Snapshot only the entry's visible icon drawables before the EDIT diff.
+    // Do not reparent holders, load devices, or open the secondary page.
+    fun editorIcons(window: View): List<EditorIcon> {
+        val root = entries.keys.singleOrNull { it.isAttachedToWindow && it.rootView === window.rootView &&
+            it.width > 0 && it.height > 0 } ?: return emptyList()
+        val list = entries[root]?.list?.get()?.takeIf { it.parent === root } ?: return emptyList()
+        val items = layouts[root.javaClass]?.activeItems(list) ?: return emptyList()
+        val full = root.resources.getIdentifier("full_icon", "id", PLUGIN)
+        val text = root.resources.getIdentifier("text_icon", "id", PLUGIN)
+        return items.mapNotNull { item ->
+            val circle = circlesByHolder[item] ?: return@mapNotNull null
+            val button = circle.background.get()?.takeIf { it.parent === item && it.width > 0 && it.height > 0 }
+                ?: return@mapNotNull null
+            val image = button.findViewById<android.widget.ImageView>(full)?.takeIf { it.isShown }
+                ?: button.findViewById<android.widget.ImageView>(text)?.takeIf { it.isShown }
+            val copy = image?.drawable?.constantState?.newDrawable(root.resources)?.mutate()
+            if (!circle.more && copy == null) return@mapNotNull null
+            EditorIcon((list.left + item.left + button.left + button.width * .5f) / root.width,
+                (list.top + item.top + button.top + button.height * .5f) / root.height,
+                minOf(button.width, button.height), copy, circle.more)
+        }.filter { it.x in 0f..1f && it.y in 0f..1f }
+    }
 
     fun previewEnabled(loader: ClassLoader?) = previewCount > 0 &&
         layouts.any { (root, binding) -> root.classLoader === loader && binding.preview != null }
@@ -182,6 +244,7 @@ internal object SystemUiFusionLayout {
     }
 
     fun geometryChanged(root: View) {
+        if (SystemUiGlass.config?.controlsShade != true) return
         val entry = entries[root] ?: return
         if (entry.twoRows || (entry.size == null && previewCount > 0 && layouts[root.javaClass]?.preview != null)) return
         val list = entry.list.get() ?: return
@@ -199,6 +262,7 @@ internal object SystemUiFusionLayout {
 
     /** The visible device circle is the same view whose bounds the row layout adjusts. */
     fun circleForClick(container: View): View? {
+        if (SystemUiGlass.config?.controlsShade != true) return null
         val item = container.parent as? View ?: return null
         val circle = circlesByHolder[item] ?: return null
         return circle.background.get()?.takeIf { !circle.more && it === container && it.isShown }
@@ -234,6 +298,7 @@ internal object SystemUiFusionLayout {
     }
 
     private fun arrange(binding: Binding, list: ViewGroup, root: View, entry: Entry) {
+        if (SystemUiGlass.config?.controlsShade != true) return
         val width = root.width
         val metrics = entry.metrics.takeIf { entry.twoRows && entry.size == null }
         // Center on the rendered card, not the plugin's nominal row height.
@@ -315,6 +380,7 @@ internal object SystemUiFusionLayout {
             })
             hooks += XposedBridge.hookMethod(binding.update, object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
+                    if (SystemUiGlass.config?.controlsShade != true) return
                     runCatching {
                         val adapter = binding.getAdapter.invoke(p.thisObject)
                         if (!binding.nativeAdapter.isInstance(adapter)) return
@@ -381,16 +447,17 @@ internal object SystemUiFusionLayout {
             }
             hooks += XposedBridge.hookMethod(measureButton, object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
+                    if (SystemUiGlass.config?.controlsShade != true) return
                     val widthSpec = p.args[0] as Int
-                    val button = circlesByHolder[p.thisObject]?.background?.get() ?: return
+                    val circle = circlesByHolder[p.thisObject] ?: return
+                    val button = circle.background.get() ?: return
                     val root = (p.thisObject as View).parent?.parent as? View
                     val params = button.layoutParams
                     val circleWidth = entries[root]?.metrics?.buttonSize
                         ?: ControlCenterExpandedCardMetrics.buttonDiameter(button.resources) ?: return
                     // Set both dimensions before FrameLayout measures the child. Do not
                     // request another pass from inside RecyclerView's layout.
-                    params.width = circleWidth
-                    params.height = circleWidth
+                    circle.size(params, circleWidth)
                     if (View.MeasureSpec.getMode(widthSpec) != View.MeasureSpec.AT_MOST) return
                     val available = View.MeasureSpec.getSize(widthSpec)
                     // CustomRootView divides an AT_MOST width by four, even when its fixed-size child is wider.
@@ -401,6 +468,7 @@ internal object SystemUiFusionLayout {
             })
             hooks += XposedBridge.hookMethod(binding.beforeAnimationSnapshot, object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
+                    if (SystemUiGlass.config?.controlsShade != true) return
                     if (!binding.list.isInstance(p.thisObject)) return
                     val list = p.thisObject as ViewGroup
                     val root = list.parent as? View ?: return
@@ -421,6 +489,7 @@ internal object SystemUiFusionLayout {
                     val root = list.parent as? View ?: return
                     runCatching {
                         val entry = entries[root] ?: entry(root, binding) ?: return
+                        if (SystemUiGlass.config?.controlsShade != true) return
                         if (entry.list.get() !== list) return
                         updateNativeRows(entry, list)
                         val nativeTwoRows = entry.twoRows

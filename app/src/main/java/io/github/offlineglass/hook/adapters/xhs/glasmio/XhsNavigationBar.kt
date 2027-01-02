@@ -70,6 +70,7 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.graphicsLayer
@@ -234,12 +235,13 @@ private val NavigationLabelStyle: TextStyle
 
 @Composable
 private fun <T> hasNativeShortTabs(items: List<GlasmioTabItem<T>>): Boolean {
-    val symbolTypeface = LocalGlasmioSymbolTypeface.current
+    if (items.size !in 4..5) return false
+    val symbolTypeface = LocalGlasmioSymbolTypeface.current ?: return false
     val density = LocalDensity.current
-    val textMeasurer = rememberTextMeasurer()
-    val labelStyle = NavigationLabelStyle.copy(fontWeight = FontWeight.Medium)
+    val hasLabels = items.any { it.label.isNotEmpty() }
+    val textMeasurer = if (hasLabels) rememberTextMeasurer() else null
+    val labelStyle = if (hasLabels) NavigationLabelStyle.copy(fontWeight = FontWeight.Medium) else TextStyle.Default
     return remember(items, symbolTypeface, density, textMeasurer, labelStyle) {
-        if (items.size !in 4..5 || symbolTypeface == null) return@remember false
         val maximumIntrinsicWidth = with(density) { 42.dp.toPx() }
         val symbolPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             typeface = android.graphics.Typeface.create(symbolTypeface, FontWeight.Medium.weight, false)
@@ -247,7 +249,7 @@ private fun <T> hasNativeShortTabs(items: List<GlasmioTabItem<T>>): Boolean {
             fontFeatureSettings = "'ss16' 1"
         }
         items.all { item ->
-            val titleWidth = textMeasurer.measure(
+            val titleWidth = if (item.label.isEmpty() || textMeasurer == null) 0f else textMeasurer.measure(
                 text = AnnotatedString(item.label),
                 style = labelStyle,
                 softWrap = false,
@@ -481,18 +483,33 @@ internal fun <T> XhsNavigationBar(
             }
         }
         val paddingPx = with(density) { 4.dp.toPx() }
-        val expandedTabs = remember(fullWidthPx, paddingPx, density, tabItems.size, nativeShortItems) {
+        fun tabsAtWidth(width: Float) =
             navigationTabGeometry(
-                contentWidthPx = fullWidthPx - paddingPx * 2f,
+                contentWidthPx = width - paddingPx * 2f,
                 itemCount = tabItems.size,
                 minimumWidthPx = with(density) { ExpandedNavigationItemMinWidth.toPx() },
                 protectedIconRadiusPx = with(density) {
                     ExpandedNavigationIconSize.toPx() / 2f + NavigationItemIconClearance.toPx()
                 },
                 nativeShortItemWidthPx = if (nativeShortItems) {
-                    nativeShortTabWidth(fullWidthPx / density.density, tabItems.size) * density.density
+                    nativeShortTabWidth(width / density.density, tabItems.size) * density.density
                 } else null,
             )
+        val expandedTabs = remember(fullWidthPx, paddingPx, density, tabItems.size, nativeShortItems) {
+            tabsAtWidth(fullWidthPx)
+        }
+        // A detached button can resize the row without collapsing to one icon.
+        // Keep selection motion in the fixed coordinate space and map only at draw time.
+        val resizedTabs = remember(surfaceGeometry, compactState, expandedTabs, foldedSurface, density, nativeShortItems, tabItems.size) {
+            derivedStateOf {
+                val bounds = foldedSurface?.value
+                if (bounds != null && compactState.value == 0f && bounds.width < fullWidthPx)
+                    tabsAtWidth(bounds.width) else null
+            }
+        }
+        fun mappedCenter(center: Float, current: NavigationTabGeometry): Float {
+            val index = if (expandedTabs.stepPx > 0f) (center - expandedTabs.widthPx * .5f) / expandedTabs.stepPx else 0f
+            return current.center(index)
         }
         val expandedTabWidthPx = expandedTabs.widthPx
         val labelMaxWidth = expandedTabs.labelMaxWidth(tabItems.size, density)
@@ -507,7 +524,7 @@ internal fun <T> XhsNavigationBar(
                 (expandedSize.height - inset).coerceAtLeast(0),
                 expandedTabWidthPx.roundToInt().coerceAtLeast(1), tabCount)
         }
-        val movingRow = remember(expandedRow, pixels, compactState, compactTabWidth, expandedTabWidthPx) {
+        val movingRow = remember(resizedTabs, expandedRow, pixels, compactState, compactTabWidth, expandedTabWidthPx) {
             derivedStateOf {
                 val size = pixels.value
                 val progress = compactState.value
@@ -515,7 +532,7 @@ internal fun <T> XhsNavigationBar(
                 else FoldTabGeometry(
                     (minOf(size.width, expandedSize.width) - inset).coerceAtLeast(0),
                     (minOf(size.height, expandedSize.height) - inset).coerceAtLeast(0),
-                    lerp(expandedTabWidthPx, compactTabWidth, progress).roundToInt().coerceAtLeast(1), tabCount,
+                    (resizedTabs.value?.widthPx ?: lerp(expandedTabWidthPx, compactTabWidth, progress)).roundToInt().coerceAtLeast(1), tabCount,
                 )
             }
         }
@@ -653,11 +670,11 @@ internal fun <T> XhsNavigationBar(
         val innerGlassVisibilityState = remember(compactState) {
             derivedStateOf { compactIndicatorVisibility(compactState.value) }
         }
-        val indicatorPixels = remember(compactState, selectionMotion, compactInnerWidthPx, compactWidthPx,
+        val indicatorPixels = remember(resizedTabs, compactState, selectionMotion, compactInnerWidthPx, compactWidthPx,
             compactSize, expandedItemHeight, density, expandedSize) {
             derivedStateOf(structuralEqualityPolicy()) {
                 val progress = compactState.value
-                val width = if (progress >= 1f) compactWidthPx else
+                val width = resizedTabs.value?.widthPx ?: if (progress >= 1f) compactWidthPx else
                     lerp(selectionMotion.widthPx, compactInnerWidthPx, progress)
                 val height = if (progress >= 1f) compactSize else
                     androidx.compose.ui.unit.lerp(expandedItemHeight, compactSize - 8.dp, progress)
@@ -695,13 +712,14 @@ internal fun <T> XhsNavigationBar(
             }
         }
         val currentCompactWidthPx = rememberUpdatedState(compactWidthPx)
-        val interactiveHighlight = remember(animationScope, isLtr, selectionMotion) {
+        val interactiveHighlight = remember(animationScope, isLtr, selectionMotion, resizedTabs) {
             InteractiveHighlight(
                 animationScope = animationScope,
                 position = { size, _ ->
                     val progress = compactState.value
-                    val expandedTabCenter = selectionMotion.centerPx
-                    val width = currentFullWidthPx.value
+                    val resized = resizedTabs.value
+                    val expandedTabCenter = resized?.let { mappedCenter(selectionMotion.centerPx, it) } ?: selectionMotion.centerPx
+                    val width = if (resized == null) currentFullWidthPx.value else surfaceGeometry.value.visualSize.width
                     val inset = currentPaddingPx.value
                     val tabCenter = if (isLtr) inset + expandedTabCenter else width - inset - expandedTabCenter
                     val morphCenter = lerp(tabCenter, currentCompactWidthPx.value / 2f, progress)
@@ -922,6 +940,7 @@ internal fun <T> XhsNavigationBar(
         }
         val keepLens = hasSelection && (hasRestingTint || !indicatorSettled)
         val indicatorPosition = remember(
+            resizedTabs,
             compactState,
             platterOffset,
             selectionMotion,
@@ -939,13 +958,14 @@ internal fun <T> XhsNavigationBar(
                 val progress = compactState.value
                 val geometry = surfaceGeometry.value
                 val currentWidth = geometry.visualSize.width
-                val expandedTabCenter = selectionMotion.centerPx
+                val resized = resizedTabs.value
+                val expandedTabCenter = resized?.let { mappedCenter(selectionMotion.centerPx, it) } ?: selectionMotion.centerPx
                 val tabCenter = if (isLtr) {
                     paddingPx + expandedTabCenter
                 } else {
-                    fullWidthPx - paddingPx - expandedTabCenter
+                    (if (resized == null) fullWidthPx else currentWidth) - paddingPx - expandedTabCenter
                 }
-                val indicatorWidth = if (progress >= 1f) {
+                val indicatorWidth = resized?.widthPx ?: if (progress >= 1f) {
                     compactWidthPx
                 } else {
                     lerp(selectionMotion.widthPx, compactInnerWidthPx, progress)
@@ -1133,26 +1153,31 @@ internal fun <T> XhsNavigationBar(
                         onDrawBehind { drawOutline(outline, Color.Black, blendMode = BlendMode.DstOut) }
                     })
             }
-            if ((palette != null || hasRestingTint) && hasSelection && !indicatorSettled) {
+            if ((palette != null || hasRestingTint) && hasSelection) {
                 val fill = if (palette != null) Color(palette.indicator).copy(alpha = tintAlpha)
                     else restingTint ?: Color.Transparent
-                // The tint is just a fill, not another optical lens. Keep its
-                // layout fixed and apply Glasmio's tab lens expansion at draw time.
-                Spacer(Modifier.fillMaxSize().graphicsLayer {
-                    indicatorPositionLayerBlock()
-                    translationX += (size.width - indicatorPixels.value.width) * (if (isLtr) -.5f else .5f)
-                }.graphicsLayer {
-                    indicatorTransform()
-                    if (palette == null && appearance.usesRefraction) {
-                        alpha *= 1f - glasmioLensWeight(selectionPressProgressState.value)
-                    }
-                }.drawWithCache {
+                // A fixed sibling keeps the artwork plane in host coordinates across a fold.
+                // Only the fill receives the selected cell's offset, never the full-width layer.
+                Spacer(Modifier.fillMaxSize().drawWithCache {
                     val base = indicatorPixels.value
                     val grow = if (appearance.usesRefraction) 16.dp.toPx() * selectionPressProgressState.value else 0f
                     val clip = CenteredTabMask(size.width, size.height,
                         (base.width + grow).roundToInt(), (base.height + grow).roundToInt(), layoutDirection, this)
                     val outline = clip.createOutline(size, layoutDirection, this)
-                    onDrawBehind { drawOutline(outline, fill) }
+                    onDrawBehind {
+                        val visibility = innerGlassVisibilityState.value
+                        if (visibility <= 0f) return@onDrawBehind
+                        val opacity = if (palette == null && appearance.usesRefraction)
+                            visibility * (1f - glasmioLensWeight(selectionPressProgressState.value)) else visibility
+                        val offset = indicatorPosition.offset()
+                        val start = offset.x + (size.width - base.width) * (if (isLtr) -.5f else .5f)
+                        selectionMotion.withIndicatorTransform(panelPressScale.value, selectionFeedback.value, isLtr) { sx, sy, dx ->
+                            withTransform({
+                                translate(start + dx, offset.y)
+                                scale(sx, sy, center)
+                            }) { drawOutline(outline, fill, alpha = opacity) }
+                        }
+                    }
                 })
             }
             // Gallery's photos live in a separate surface. Its transparent lens
@@ -1217,6 +1242,7 @@ internal fun <T> XhsNavigationBar(
                             fullWidthPx = fullWidthPx,
                             compactWidthPx = compactWidthPx,
                             surfaceWidthPx = { surfaceGeometry.value.visualSize.width },
+                            resizingRow = movingRow,
                             itemCount = tabItems.size,
                             selectedIndex = selectedIndex,
                             isLtr = isLtr,
@@ -1239,6 +1265,7 @@ internal fun <T> XhsNavigationBar(
                             fullWidthPx = fullWidthPx,
                             compactWidthPx = compactWidthPx,
                             surfaceWidthPx = { surfaceGeometry.value.visualSize.width },
+                            resizingRow = movingRow,
                             itemCount = tabItems.size,
                             selectedIndex = 0,
                             isLtr = isLtr,
@@ -1299,6 +1326,7 @@ internal fun <T> XhsNavigationBar(
                             fullWidthPx = fullWidthPx,
                             compactWidthPx = compactWidthPx,
                             surfaceWidthPx = { surfaceGeometry.value.visualSize.width },
+                            resizingRow = movingRow,
                             itemCount = tabItems.size,
                             selectedIndex = selectedIndex,
                             isLtr = isLtr,
@@ -1711,6 +1739,7 @@ private fun <T> NavigationTabContent(
 
 @Composable
 internal fun <T> BoxScope.MorphingSelectedNavigationItem(
+    resizingRow: State<FoldTabGeometry>? = null,
     item: GlasmioTabItem<T>,
     compactProgress: State<Float>,
     fullWidthPx: Float,
@@ -1775,7 +1804,10 @@ internal fun <T> BoxScope.MorphingSelectedNavigationItem(
                     expandedContentWidth - expandedTabCenter
                 }
                 val compactCenter = compactContentWidth / 2f
-                val targetCenter = lerp(expandedCenter, compactCenter, progress)
+                val targetCenter = if (progress == 0f && resizingRow != null && currentSurfaceWidth < fullWidthPx) {
+                    val center = resizingRow.value.center(selectedIndex)
+                    if (isLtr) center else currentContentWidth - center
+                } else lerp(expandedCenter, compactCenter, progress)
                 val tabScale = panelScale()
                 translationX = targetCenter - currentContentWidth / 2f +
                     navigationPanelCenterOffset(targetCenter, currentContentWidth / 2f, tabScale)

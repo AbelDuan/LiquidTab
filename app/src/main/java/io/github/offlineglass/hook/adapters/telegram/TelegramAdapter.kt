@@ -127,8 +127,9 @@ internal class TelegramTabs private constructor(
         if (!shell.isShown || !pager.isShown || row.visibility == View.GONE || row.alpha <= .01f ||
             shell.alpha <= .01f || stage.alpha <= .01f || pager.alpha <= .01f) return false
         shell.getLocationInWindow(point)
-        return point[1] < shell.rootView.height && point[1] + shell.height > shell.rootView.height / 2 &&
-            point[0] < shell.rootView.width / 2 && point[0] + shell.width > shell.rootView.width / 2
+        val window = shell.rootView
+        return point[1] < window.height && point[1] + shell.height > window.height / 2 &&
+            point[0] < window.width / 2 && point[0] + shell.width > window.width / 2
     }
 
     fun selected(): Int? = runCatching { position.invoke(pager) as Int }.getOrNull()

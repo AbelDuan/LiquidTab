@@ -6,6 +6,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.Rect
@@ -20,6 +21,7 @@ import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 import java.lang.ref.WeakReference
 import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 
 /** Renders temporary copies inside the app task leash, inheriting its native transform. */
@@ -29,6 +31,7 @@ internal object SystemUiCardBars {
     private val statusNames = arrayOf("clock", "notification_icon_area", "system_icon_area", "privacy_area", "battery_indicator")
     private var statusIds: IntArray? = null
     private var current: Flight? = null
+    private val pending = ConcurrentHashMap.newKeySet<IBinder>()
     private var shellLayers: ShellLayers? = null
     @Volatile private var enabled = false
     private var observe: ((Boolean) -> Unit)? = null
@@ -39,7 +42,7 @@ internal object SystemUiCardBars {
         private set
     private var renderingHandle = false
     private var renderHandle: (() -> View?)? = null
-    private var pillBounds: ((View) -> RectF?)? = null
+    private var readPill: ((View) -> Pill?)? = null
     private var drawHandle: ((View, Canvas) -> Unit)? = null
     private var missingHandle = 0
     private var openingLayers = 0
@@ -48,23 +51,24 @@ internal object SystemUiCardBars {
 
     val drawingHandle get() = renderingHandle
     val ownsHandle get() = current?.ownsHint == true
-    fun dump() = "card bars: $diagnostic flights=$frames hint=$ownsHandle status=${current?.icons != null} openingLayers=$openingLayers missingHandle=$missingHandle"
+    fun dump() = "card bars: $diagnostic flights=$frames hint=$ownsHandle status=${current?.icons != null} openingLayers=$openingLayers missingHandle=$missingHandle hintReuses=${shellLayers?.hintReuses ?: 0}"
 
     fun configure(value: Boolean) {
         if (enabled == value) return
         enabled = value
         observe?.invoke(value)
         if (!value) {
+            pending.clear()
             finish()
             main.removeCallbacks(releaseBuffers)
             shellLayers?.clear()
         }
     }
 
-    fun install(loader: ClassLoader, handle: () -> View?, bounds: (View) -> RectF?, draw: (View, Canvas) -> Unit,
+    fun install(loader: ClassLoader, handle: () -> View?, pill: (View) -> Pill?, draw: (View, Canvas) -> Unit,
         refresh: () -> Unit, showExit: () -> Boolean) {
         renderHandle = handle
-        pillBounds = bounds
+        readPill = pill
         drawHandle = draw
         refreshHint = refresh
         showExitHint = showExit
@@ -105,16 +109,25 @@ internal object SystemUiCardBars {
                     if (Looper.myLooper() == main.looper) {
                         runCatching { ready(api, token, info, recentsType, args[2] as? SurfaceControl.Transaction) }
                             .onFailure { diagnostic = "transition: " + (it.cause ?: it) }
-                    } else {
+                    } else if (pending.add(token)) {
                         main.post {
+                            // A merge/finish may precede main-thread dispatch.
+                            // Do not allocate buffers for an obsolete task leash.
+                            if (!pending.remove(token)) return@post
                             runCatching { ready(api, token, info, recentsType, null) }
                                 .onFailure { diagnostic = "transition: " + (it.cause ?: it) }
                         }
                     }
                 }
                 "onTransitionFinished", "onTransitionMerged" -> if (enabled) {
-                    val token = args?.get(0)
-                    main.post { if (current?.token == token) finish() }
+                    val token = args?.get(0) as? IBinder
+                    // On the UI thread a non-owner cannot become the current
+                    // flight before this callback returns. Other Shell threads
+                    // can race ready(), so preserve their queued ordering.
+                    if (token != null && !pending.remove(token) &&
+                        (Looper.myLooper() !== main.looper || current?.token == token)) {
+                        main.post { if (current?.token == token) finish() }
+                    }
                 }
                 "hashCode" -> return@newProxyInstance System.identityHashCode(self)
                 "equals" -> return@newProxyInstance self === args?.get(0)
@@ -176,22 +189,23 @@ internal object SystemUiCardBars {
 
         // Capture before releasing a previous flight, which can reveal the app hint.
         val includeHint = !leaving || showExitHint?.invoke() != false
-        finish()
+        finish(replacing = true)
         main.removeCallbacks(releaseBuffers)
         val flight = Flight(token, api)
         current = flight
         try {
             val handle = if (includeHint) renderHandle?.invoke() else null
-            if (handle != null) {
+            val hint = if (handle != null) {
                 renderingHandle = true
                 try {
-                    flight.hint = snapshot(api, leash, handle, bounds, "gesture hint", listOf(handle), 0f, startTransaction)
+                    snapshot(api, handle, bounds, "gesture hint", listOf(handle))
                 } finally {
                     renderingHandle = false
                 }
-            }
+            } else null
             if (includeHint && handle == null) missingHandle++
-            if (!leaving && flight.hint != null) openingLayers++
+            if (!leaving && hint != null) openingLayers++
+            var status: Snapshot? = null
             if (leaving) {
                 val root = statusBar.get()
                 if (root != null && root.isShown) {
@@ -200,13 +214,16 @@ internal object SystemUiCardBars {
                     }.also { statusIds = it }
                     val icons = ArrayList<View>(ids.size)
                     for (id in ids) if (id != 0) root.findViewById<View>(id)?.takeIf { it.isShown }?.let(icons::add)
-                    flight.icons = snapshot(api, leash, root, bounds, "status icons", icons, 1f, startTransaction)
+                    status = snapshot(api, root, bounds, "status icons", icons)
                 }
             }
-            if (flight.hint == null && flight.icons == null) {
+            if (hint == null && status == null) {
                 finish()
                 return
             }
+            flight.hint = hint?.layer
+            flight.icons = status?.layer
+            api.show(leash, hint, status, startTransaction)
             flight.ownsHint = flight.hint != null
             frames++
             refreshHint?.invoke()
@@ -214,6 +231,8 @@ internal object SystemUiCardBars {
                 duration = if (leaving) 260L else 130L
                 interpolator = android.view.animation.LinearInterpolator()
                 addUpdateListener { frame ->
+                    // onAnimationEnd removes both layers in the same frame.
+                    if (leaving && frame.animatedFraction >= 1f) return@addUpdateListener
                     val elapsed = frame.currentPlayTime
                     val exitAlpha = (1f - (elapsed - 105L) / 155f).coerceIn(0f, 1f)
                     val hintAlpha = if (leaving) {
@@ -239,31 +258,89 @@ internal object SystemUiCardBars {
         }
     }
 
-    private fun snapshot(
-        api: ShellLayers, leash: SurfaceControl, anchor: View, bounds: Rect, name: String, parts: List<View>,
-        initialAlpha: Float, startTransaction: SurfaceControl.Transaction?,
-    ): SurfaceControl? {
-        if (anchor.width <= 0 || anchor.height <= 0 || parts.isEmpty()) return null
-        val location = IntArray(2)
+    private class Snapshot(val layer: SurfaceControl, val x: Int, val y: Int)
+
+    class Pill(val bounds: RectF, val radius: Float = Float.NaN, val paint: Paint? = null)
+
+    // The standard handle draws one filled round rect. Freeze its actual inputs,
+    // including the translation into the cropped buffer. Never retain the View or Paint.
+    private class PillPixels(view: View, bounds: RectF, private val radius: Float, paint: Paint,
+        private val dx: Int, private val dy: Int) {
+        private val owner = WeakReference(view)
+        private val rect = RectF(bounds)
+        private val color = paint.colorLong
+        private val alpha = paint.alpha
+        private val flags = paint.flags
+
+        fun matches(last: PillPixels?): Boolean = last != null && owner.get() === last.owner.get() &&
+            dx == last.dx && dy == last.dy && rect == last.rect && radius == last.radius &&
+            color == last.color && alpha == last.alpha && flags == last.flags
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pixels(view: View, pill: Pill, dx: Int, dy: Int): PillPixels? {
+        val paint = pill.paint ?: return null
+        val rect = pill.bounds
+        if (rect.isEmpty || !rect.left.isFinite() || !rect.top.isFinite() || !rect.right.isFinite() ||
+            !rect.bottom.isFinite() || !pill.radius.isFinite() || pill.radius <= 0f ||
+            view.isPressed || view.animation?.hasEnded() == false ||
+            paint.javaClass != Paint::class.java || paint.style != Paint.Style.FILL || paint.shader != null ||
+            paint.colorFilter != null || paint.maskFilter != null || paint.pathEffect != null ||
+            paint.xfermode != null || paint.shadowLayerRadius != 0f) return null
+        return PillPixels(view, rect, pill.radius, paint, dx, dy)
+    }
+
+    // Both snapshots are submitted synchronously on main. Only geometry is pooled,
+    // never Views, pixels or Paint. A reentrant draw gets its own scratch space.
+    private class SnapshotGeometry {
+        val location = IntArray(statusNames.size * 2)
         val frame = Rect()
         val point = IntArray(2)
-        for (part in parts) {
+    }
+    private var spareGeometry: SnapshotGeometry? = null
+
+    private fun snapshot(
+        api: ShellLayers, anchor: View, bounds: Rect, name: String, parts: List<View>,
+    ): Snapshot? {
+        if (anchor.width <= 0 || anchor.height <= 0 || parts.isEmpty()) return null
+        val work = spareGeometry ?: SnapshotGeometry()
+        spareGeometry = null
+        return try {
+            recordSnapshot(api, anchor, bounds, name, parts, work)
+        } finally {
+            spareGeometry = work
+        }
+    }
+
+    private fun recordSnapshot(
+        api: ShellLayers, anchor: View, bounds: Rect, name: String, parts: List<View>, work: SnapshotGeometry,
+    ): Snapshot? {
+        val location = work.location
+        val frame = work.frame
+        frame.setEmpty()
+        val point = work.point
+        for (i in parts.indices) {
+            val part = parts[i]
             if (part.width <= 0 || part.height <= 0) continue
             part.getLocationOnScreen(point)
+            location[2 * i] = point[0]
+            location[2 * i + 1] = point[1]
             frame.union(point[0], point[1], point[0] + part.width, point[1] + part.height)
         }
         // NavigationHandle can span the entire display. Only its antialiased
         // pill needs a buffer. The rotated quick-switch handle has its own geometry.
-        if (name == "gesture hint") pillBounds?.invoke(anchor)?.let { cropPill(frame, it) }
+        val pill = if (name == "gesture hint") readPill?.invoke(anchor) else null
+        if (pill != null) cropPill(frame, pill.bounds)
         if (frame.isEmpty || !frame.intersect(bounds)) return null
-        return api.create(leash, name, frame.width(), frame.height(),
-            frame.left - bounds.left, frame.top - bounds.top, initialAlpha, startTransaction) { canvas ->
-            for (part in parts) {
+        val key = if (pill == null) null else pixels(anchor, pill, location[0] - frame.left, location[1] - frame.top)
+        val layer = api.create(name, frame.width(), frame.height(), key) { canvas ->
+            for (i in parts.indices) {
+                val part = parts[i]
                 if (part.width <= 0 || part.height <= 0) continue
-                part.getLocationOnScreen(location)
-                val save = canvas.save()
-                canvas.translate((location[0] - frame.left).toFloat(), (location[1] - frame.top).toFloat())
                 val alpha = if (name == "gesture hint") 255 else (part.alpha * 255).toInt().coerceIn(0, 255)
+                if (alpha == 0) continue
+                val save = canvas.save()
+                canvas.translate((location[2 * i] - frame.left).toFloat(), (location[2 * i + 1] - frame.top).toFloat())
                 if (alpha < 255) {
                     canvas.saveLayerAlpha(0f, 0f, part.width.toFloat(), part.height.toFloat(), alpha)
                 }
@@ -271,6 +348,7 @@ internal object SystemUiCardBars {
                 canvas.restoreToCount(save)
             }
         }
+        return Snapshot(layer, frame.left - bounds.left, frame.top - bounds.top)
     }
 
     internal fun cropPill(frame: Rect, pill: RectF) {
@@ -282,12 +360,13 @@ internal object SystemUiCardBars {
             frame.top + kotlin.math.ceil(pill.bottom).toInt() + 2)
     }
 
-    private fun finish() {
+    private fun finish(replacing: Boolean = false) {
         val flight = current ?: return
         current = null
         main.removeCallbacks(flight.timeout)
         flight.fade?.cancel()
         flight.removeLayers()
+        if (replacing) return // Next flight owns the handoff; no intermediate native reveal.
         // Keep cropped buffers for adjoining transitions, not the whole SystemUI lifetime.
         if (enabled) main.postDelayed(releaseBuffers, 3500L)
         refreshHint?.invoke()
@@ -333,12 +412,16 @@ internal object SystemUiCardBars {
         val display = taskInfo.getField("displayId")
         private val buffers = mutableMapOf<String, Buffer>()
         private var idleTransaction: SurfaceControl.Transaction? = null
-        private class Buffer(val layer: SurfaceControl, val output: Surface, val width: Int, val height: Int)
+        private class Buffer(val layer: SurfaceControl, val output: Surface, val width: Int, val height: Int) {
+            var pill: PillPixels? = null
+        }
+        var hintReuses = 0
+            private set
 
-        fun create(parent: SurfaceControl, name: String, width: Int, height: Int, x: Int, y: Int, initialAlpha: Float,
-            startTransaction: SurfaceControl.Transaction?, draw: (Canvas) -> Unit): SurfaceControl {
+        fun create(name: String, width: Int, height: Int, key: PillPixels?, draw: (Canvas) -> Unit): SurfaceControl {
             var buffer = buffers[name]
-            if (buffer != null && (buffer.width != width || buffer.height != height)) {
+            if (buffer != null && (buffer.width != width || buffer.height != height ||
+                    !buffer.layer.isValid || !buffer.output.isValid)) {
                 buffers.remove(name)
                 destroy(buffer)
                 buffer = null
@@ -355,6 +438,11 @@ internal object SystemUiCardBars {
                 }
             }
             val layer = buffer.layer
+            if (key != null && key.matches(buffer.pill)) {
+                hintReuses++
+                return layer
+            }
+            buffer.pill = null
             try {
                 val canvas = buffer.output.lockCanvas(null)
                 try {
@@ -363,16 +451,26 @@ internal object SystemUiCardBars {
                 } finally {
                     buffer.output.unlockCanvasAndPost(canvas)
                 }
-                val showLayer: (SurfaceControl.Transaction) -> Unit = {
-                    it.reparent(layer, parent).setPosition(layer, x.toFloat(), y.toFloat())
-                        .setLayer(layer, 100).setAlpha(layer, initialAlpha).setVisibility(layer, true)
-                }
-                if (startTransaction == null) transact(showLayer) else showLayer(startTransaction)
+                buffer.pill = key
                 return layer
             } catch (error: Throwable) {
-                runCatching { remove(layer) }
+                buffers.remove(name)?.let { runCatching { destroy(it) } }
                 throw error
             }
+        }
+
+        fun show(parent: SurfaceControl, hint: Snapshot?, icons: Snapshot?, start: SurfaceControl.Transaction?) {
+            // The Shell start transaction can only be borrowed on its own
+            // thread. Otherwise attach both layers atomically in one apply().
+            fun attach(tx: SurfaceControl.Transaction, item: Snapshot, alpha: Float) {
+                tx.reparent(item.layer, parent).setPosition(item.layer, item.x.toFloat(), item.y.toFloat())
+                    .setLayer(item.layer, 100).setAlpha(item.layer, alpha).setVisibility(item.layer, true)
+            }
+            fun applyTo(tx: SurfaceControl.Transaction) {
+                if (hint != null) attach(tx, hint, 0f)
+                if (icons != null) attach(tx, icons, 1f)
+            }
+            if (start != null) applyTo(start) else transact(::applyTo)
         }
 
         fun updateAlpha(hint: SurfaceControl?, hintAlpha: Float, icons: SurfaceControl?, iconAlpha: Float) = transact { tx ->

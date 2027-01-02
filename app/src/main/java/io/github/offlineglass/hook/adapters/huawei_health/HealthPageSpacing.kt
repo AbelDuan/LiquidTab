@@ -11,6 +11,9 @@ internal class HealthPageSpacing {
     private class Padding(var original: Int, val clip: Boolean, var applied: Int)
     private val owned = mutableMapOf<ViewGroup, Padding>()
     private var pager: ViewGroup? = null
+    private var observedRoot: ViewGroup? = null
+    private var observer: ViewTreeObserver? = null
+    private var observedCount = -1
     private var dirty = true
     private val changed = ViewTreeObserver.OnGlobalLayoutListener { dirty = true }
     private val position = IntArray(2)
@@ -24,16 +27,29 @@ internal class HealthPageSpacing {
             clear()
             return
         }
-        if (pager?.parent !== root) {
+        if (root !== observedRoot || observer?.isAlive != true) {
             clear()
-            val match = (0 until root.childCount).mapNotNull { root.getChildAt(it) as? ViewGroup }
-                .singleOrNull { child ->
-                    child.id != View.NO_ID && runCatching {
+            observedRoot = root
+            observer = root.viewTreeObserver.also { it.addOnGlobalLayoutListener(changed) }
+        }
+        if (dirty || observedCount != root.childCount || (pager != null && pager?.parent !== root)) {
+            observedCount = root.childCount
+            var match: ViewGroup? = null
+            for (index in 0 until root.childCount) {
+                val child = root.getChildAt(index) as? ViewGroup ?: continue
+                if (child.id == View.NO_ID || runCatching {
                         child.resources.getResourceEntryName(child.id)
-                    }.getOrNull() == "hw_health_main_viewpager"
-                } ?: return
+                    }.getOrNull() != "hw_health_main_viewpager") continue
+                if (match != null) { match = null; break }
+                match = child
+            }
+            if (pager !== match) {
+                owned.forEach { (view, state) -> restore(view, state) }
+                owned.clear()
+                previousTop = -1
+            }
             pager = match
-            match.viewTreeObserver.addOnGlobalLayoutListener(changed)
+            dirty = match != null
         }
         val pages = pager ?: return
         host.getLocationInWindow(position)
@@ -70,7 +86,8 @@ internal class HealthPageSpacing {
             val state = owned.getOrPut(view) { Padding(view.paddingBottom, view.clipToPadding, view.paddingBottom) }
             if (view.paddingBottom != state.applied) state.original = view.paddingBottom
             state.applied = maxOf(state.original, overlap)
-            view.clipToPadding = state.clip && state.applied == state.original
+            val clip = state.clip && state.applied == state.original
+            if (view.clipToPadding != clip) view.clipToPadding = clip
             if (view.paddingBottom != state.applied) {
                 view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, state.applied)
             }
@@ -84,14 +101,17 @@ internal class HealthPageSpacing {
     }
 
     private fun restore(view: ViewGroup, state: Padding) {
-        if (view.paddingBottom == state.applied) {
+        if (view.paddingBottom == state.applied && state.applied != state.original) {
             view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, state.original)
         }
         if (!view.clipToPadding && state.clip) view.clipToPadding = true
     }
 
     fun clear() {
-        pager?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(changed)
+        observer?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(changed)
+        observer = null
+        observedRoot = null
+        observedCount = -1
         pager = null
         owned.forEach { (view, state) -> restore(view, state) }
         owned.clear()

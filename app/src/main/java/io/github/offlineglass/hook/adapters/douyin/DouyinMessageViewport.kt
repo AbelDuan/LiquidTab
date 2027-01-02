@@ -209,9 +209,7 @@ internal class DouyinMessageViewport(loader: ClassLoader) {
         reported = status
         reportsRemaining--
         android.util.Log.i("LiquidTabDouyinMessages", status)
-        runCatching {
-            java.io.File(root.context.getExternalFilesDir(null), "dy_messages_viewport.txt").writeText(status)
-        }
+        writePageReport(root.context, "dy_messages_viewport.txt", status)
     }
 
     private fun isAncestorOf(ancestor: View, child: View): Boolean {

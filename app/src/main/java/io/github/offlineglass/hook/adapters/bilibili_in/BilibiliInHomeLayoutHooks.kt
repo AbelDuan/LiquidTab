@@ -17,6 +17,7 @@ import android.view.WindowInsets
 import android.widget.AbsListView
 import android.widget.FrameLayout
 import io.github.offlineglass.config.GlassConfig
+import io.github.offlineglass.hook.adapters.bilibili.writeHomeReport
 import io.github.offlineglass.hook.topbar.TopBarMaterialPolicy
 import io.github.offlineglass.hook.topbar.TopBarRole
 import io.github.offlineglass.hook.topbar.TopBarChannelHost
@@ -54,9 +55,7 @@ internal object BilibiliInHomeLayoutHooks {
     private val blockedChrome = WeakHashMap<View, Session>()
     private val refreshFeeds = WeakHashMap<View, WeakReference<View>>()
     private val refreshQueries = HashSet<Method>()
-    private val channelMeasure = TopBarTabMeasure()
-    private val channels = listOf("推荐", "热门")
-    private val semantics = HomeSemanticSpec(channels, listOf("avatar", "头像"), listOf("个人主页", "个人中心"),
+    private val semantics = HomeSemanticSpec(emptyList(), listOf("avatar", "头像"), listOf("个人主页", "个人中心"),
         listOf("Search Icon", "搜索图标"), listOf("搜索"))
 
     fun nativeBehaviorChanged(params: Any, value: Any?) {
@@ -78,15 +77,7 @@ internal object BilibiliInHomeLayoutHooks {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val activity = param.thisObject as? Activity ?: return
                     if (activity.packageName != BilibiliInAdapter.PACKAGE_NAME) return
-                    when (event) {
-                        "onPostResume" -> {
-                            attach(activity)
-                            activity.window.decorView.post { if (activity.hasWindowFocus()) attach(activity) }
-                            activity.window.decorView.postDelayed({ if (!activity.isDestroyed && activity.hasWindowFocus()) attach(activity) }, 300L)
-                        }
-                        "onStop" -> sessions[activity]?.pause()
-                        else -> sessions.remove(activity)?.dispose()
-                    }
+                    onLifecycle(activity, event)
                 }
             })
         runCatching {
@@ -100,23 +91,63 @@ internal object BilibiliInHomeLayoutHooks {
                             if (next === context) return@post
                             context = next
                         }
-                        (context as? Activity)?.let(::attach)
+                    val activity = context as? Activity ?: return@post
+                    if (view.isAttachedToWindow && requests.containsKey(activity)) requestAttach(activity)
                     }
                 }
             })
         }.onFailure { XposedBridge.log("LiquidTab international optional home fragment: $it") }
     }
 
-    private fun attach(activity: Activity) {
-        if (activity.isDestroyed || activity.isFinishing) return
-        val content = activity.findViewById<View>(android.R.id.content) as? FrameLayout ?: return
+    // Presence means this Activity has resumed and has not stopped. A newer
+    // fragment, resume or page replacement invalidates both queued retries.
+    private val requests = WeakHashMap<Activity, Any>()
+
+    private fun onLifecycle(activity: Activity, event: String) {
+        if (event == "onPostResume") {
+            requestAttach(activity)
+            return
+        }
+        requests.remove(activity)
+        if (event == "onStop") sessions[activity]?.pause() else sessions.remove(activity)?.dispose()
+    }
+
+    private fun requestAttach(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val request = Any()
+        requests[activity] = request
+        if (attach(activity)) return
+        val decor = activity.window.decorView
+        decor.post {
+            if (requests[activity] !== request || attach(activity)) return@post
+            decor.postDelayed({
+                if (requests[activity] === request && activity.hasWindowFocus()) attach(activity)
+            }, 300L)
+        }
+    }
+
+    private fun pageDetached(activity: Activity) {
+        val request = requests[activity] ?: return
+        activity.window.decorView.post {
+            if (requests[activity] === request) requestAttach(activity)
+        }
+    }
+
+    private fun attach(activity: Activity): Boolean {
+        if (activity.isDestroyed || activity.isFinishing) return false
+        val content = activity.findViewById<View>(android.R.id.content) as? FrameLayout ?: return false
         fun group(name: String) = content.findViewById<ViewGroup>(content.resources.getIdentifier(name, "id", activity.packageName))
-        val page = group("primary_multi_page_layout") ?: return
-        if (group("top_bar_collapsible") == null || group("top_bar_fixed") == null) return
+        val page = group("primary_multi_page_layout") ?: return false
         val old = sessions[activity]
-        if (old?.page === page) { old.resume(); return }
+        if (old?.page === page && old.content === content) {
+            // Its pre-draw listener already handles temporary header replacement.
+            old.resume()
+            return page.isAttachedToWindow
+        }
+        if (group("top_bar_collapsible") == null || group("top_bar_fixed") == null) return false
         old?.dispose()
         Session(activity, content, page).also { sessions[activity] = it; it.resume() }
+        return page.isAttachedToWindow
     }
 
     fun openSearch(root: View?): Boolean {
@@ -130,6 +161,8 @@ internal object BilibiliInHomeLayoutHooks {
     private data class ListPadding(val top: Int, val bottom: Int, val clip: Boolean, var appliedTop: Int, var appliedBottom: Int)
     private data class Refresh(val view: View, val feed: View, val setter: Method, val original: Any?)
 
+    private class RefreshAccess(val setter: Method, val callback: Method?, val query: Method?)
+
     private class Session(val activity: Activity, val content: FrameLayout, val page: ViewGroup) : ViewTreeObserver.OnPreDrawListener {
         private val ids = HashMap<String, Int>()
         private val chromeViews = HashMap<String, View>()
@@ -139,7 +172,7 @@ internal object BilibiliInHomeLayoutHooks {
             if (id == 0) return null
             return content.findViewById<View>(id)?.also { chromeViews[name] = it }
         }
-        private val overlay = Overlay(activity).apply { clipChildren = false; clipToPadding = false }
+        private val overlay = Overlay(activity).apply { visibility = View.GONE; clipChildren = false; clipToPadding = false }
         private val topGradient = HomeEdgeColorGradient(top = true)
         private val top = TopGradientView(activity).apply {
             background = topGradient
@@ -157,13 +190,16 @@ internal object BilibiliInHomeLayoutHooks {
         private val parentClipping = WeakHashMap<ViewGroup, Boolean>()
         private var refresh: Refresh? = null
         private var queryRefresh: View? = null
-        private var refreshIndicator: BilibiliInRefreshIndicator? = null
+        private val refreshIndicator = BilibiliInRefreshIndicator()
         private var cachedFeed: ViewGroup? = null
         private var nextFeedProbe = 0L
         private var pagerCandidate: View? = null
         private var pagerProbeAt = 0L
         private var pager: ViewGroup? = null
         private var pagerCurrentItem: Method? = null
+        private val channelMeasure = TopBarTabMeasure()
+        private var channels = emptyList<String>()
+        private var nextBindingAttempt = 0L
         private var selectedChannel = -1
         private var bottomHost: GlassHostLayout? = null
         private val searchFeedback = BilibiliSearchFeedback(wholeView = true)
@@ -171,13 +207,14 @@ internal object BilibiliInHomeLayoutHooks {
         private var foreground = true
         private var listening = false
         private var ready = false
+        private var missingSince = -1L
         private var failures = 0
         private var retryAfter = 0L
         private var lastConfig = 0L
         private var frameConfiguredAt = 0L
         private var frameConfigured: View? = null
         private var frameEnabled = false
-        private var config = HookConfigReader.read(activity, activity.packageName)
+        private var config = HookConfigReader.startupSnapshot(activity.packageName) ?: GlassConfig(enabled = false)
         private val location = IntArray(2)
         private val origin = IntArray(2)
         private val visible = Rect()
@@ -191,7 +228,9 @@ internal object BilibiliInHomeLayoutHooks {
         var ownsChrome = false; private set
 
         fun resume() {
+            if (foreground && listening && failures == 0) return
             foreground = true; failures = 0; retryAfter = 0
+            lastConfig = 0L
             if (!listening) {
                 listening = true
                 overlay.addView(top, FrameLayout.LayoutParams(-1, 1))
@@ -214,21 +253,90 @@ internal object BilibiliInHomeLayoutHooks {
         }
         override fun onPreDraw(): Boolean {
             if (!foreground || failures >= 3 || SystemClock.uptimeMillis() < retryAfter) return true
+            if (!page.isAttachedToWindow && sessions[activity] === this) {
+                sessions.remove(activity)
+                dispose()
+                pageDetached(activity)
+                return true
+            }
             runCatching { update() }.onFailure {
                 ready = false; retryAfter = SystemClock.uptimeMillis() + 500L
                 XposedBridge.log("LiquidTab international home: $it")
-                if (failures == 0) runCatching { java.io.File(activity.getExternalFilesDir(null), "liquidtab-intl-home-error.txt").writeText(it.stackTraceToString()) }
+                if (failures == 0) writeHomeReport(activity, "liquidtab-intl-home-error.txt", it.stackTraceToString())
                 if (++failures < 3) content.postDelayed({ if (foreground) content.invalidate() }, 500L)
+                else runCatching { releaseChrome() }
             }
             // Home readiness never blocks the window, native list, or bottom-bar animation.
             return true
         }
         private fun dark() = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
 
+        private fun releaseChrome() {
+            resetSearch(resetGeometry = true)
+            restoreGeometry()
+            restoreChrome()
+            overlay.visibility = View.GONE
+            frameConfigured?.let { BilibiliInFrameInsets.configure(it, false) }
+            frameEnabled = false
+        }
         private fun update() {
             val now = SystemClock.uptimeMillis()
-            if (now - lastConfig >= 500L) { config = HookConfigReader.read(activity, activity.packageName); lastConfig = now }
+            if (lastConfig == 0L || now - lastConfig >= 500L) {
+                config = HookConfigReader.startupSnapshot(activity.packageName) ?: return
+                lastConfig = now
+            }
             val enabled = config.enabled
+            if (!enabled) { active = false; ready = false; if (ownsChrome) releaseChrome(); return }
+            active = page.isAttachedToWindow && page.isShown && page.getGlobalVisibleRect(visible) &&
+                visible.width() >= content.width * .8f && activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+            if (!active) { resetSearch(); restoreGeometry(); overlay.visibility = View.GONE; return }
+            val header = find("top_bar_collapsible") as? ViewGroup ?: return
+            val strip = find("top_bar_fixed") as? ViewGroup ?: return
+            var native = binding
+            if (native == null || native.header !== header || native.strip !== strip) {
+                native = ComposeHomeBinding(header, strip, semantics); binding = native; ready = false
+                nextBindingAttempt = 0L
+            }
+            val refreshDue = if (ready) native.needsRefresh(now) else now >= nextBindingAttempt
+            if (refreshDue) {
+                val firstAttempt = nextBindingAttempt == 0L
+                ready = native.refresh(dark())
+                if (!ready && firstAttempt) content.postInvalidateDelayed(120L)
+                nextBindingAttempt = now + 120L
+                if (native.diagnostic != bindingDiagnostic) {
+                    bindingDiagnostic = native.diagnostic
+                    writeHomeReport(activity, "liquidtab-intl-home-binding.txt", bindingDiagnostic)
+                }
+                if (ready) {
+                    val labels = native.tabs.map { it.title.text.toString() }
+                    if (labels != channels) {
+                        channels = labels
+                        selectedChannel = -1
+                        cachedFeed = null
+                        nextFeedProbe = 0L
+                        panels.getOrNull(1)?.let {
+                            it.contentDescription = labels.joinToString("、")
+                            it.invalidate()
+                        }
+                    }
+                }
+            }
+            // Keep native chrome visible until the first complete binding. During
+            // recomposition retain the last good artwork, never a stale action.
+            if (!ready) {
+                if (!ownsChrome) return
+                if (missingSince < 0L) {
+                    missingSince = now
+                    content.postInvalidateDelayed(400L)
+                }
+                if (now - missingSince >= 400L) {
+                    releaseChrome()
+                    return
+                }
+            } else {
+                missingSince = -1L
+                updateSelectedChannel(native)
+            }
             (page.parent as? View)?.let { frame ->
                 if (frameConfigured !== frame || frameEnabled != enabled || now-frameConfiguredAt >= 1000L) {
                     frameConfigured?.takeIf { it !== frame }?.let { BilibiliInFrameInsets.release(it) }
@@ -236,12 +344,23 @@ internal object BilibiliInHomeLayoutHooks {
                     frameConfigured = frame; frameEnabled = enabled; frameConfiguredAt = now
                 }
             }
-            if (!enabled) { active = false; ready = false; resetSearch(resetGeometry = true); restoreGeometry(); restoreChrome(); overlay.visibility = View.GONE; return }
-            active = page.isAttachedToWindow && page.isShown && page.getGlobalVisibleRect(visible) &&
-                visible.width() >= content.width * .8f && activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
-            if (!active) { resetSearch(); restoreGeometry(); overlay.visibility = View.GONE; return }
-            val header = find("top_bar_collapsible") as? ViewGroup ?: return
-            val strip = find("top_bar_fixed") as? ViewGroup ?: return
+            if (panels.size != 3) {
+                for (role in panels.size until 3) {
+                    val state = PanelState(this, role)
+                    val host = TopBarChannelHost.createPanel(activity, config, if (role == 1) channels.size else 1,
+                        nativeSelectionReliable = true, navigationSource = page, sliderEnabled = role == 1,
+                        adapterOverride = PanelAdapter(state), isChannel = role == 1).apply {
+                        elevation = 0f; clipChildren = false; clipToPadding = false
+                        contentDescription = listOf("个人中心", channels.joinToString("、"), "搜索")[role]
+                    }
+                    overlay.addView(host, FrameLayout.LayoutParams(1, 1))
+                    panels += host
+                }
+                writeHomeReport(activity, "liquidtab-intl-home.txt",
+                    "compose channels=${native.tabs.map { it.title.text }}; native actions; shared glass\n")
+            }
+            failures = 0
+            panels[1].updateAdapterSlotCount(channels.size, selectedChannel)
             // Once verified, visual ownership survives temporary semantics/source replacement.
             for (source in listOfNotNull(find("app_bar"), find("main_top_layout"), header, strip)) {
                 nativeAlpha.getOrPut(source) { source.alpha }
@@ -263,36 +382,6 @@ internal object BilibiliInHomeLayoutHooks {
                 if (saved?.access?.get(p) != null) { saved.access.set(p, null); source.requestLayout() }
             }
             ownsChrome = true
-            var native = binding
-            if (native == null || native.header !== header || native.strip !== strip) {
-                native = ComposeHomeBinding(header, strip, semantics); binding = native; ready = false
-            }
-            if (!ready || native.needsRefresh(now)) {
-                ready = native.refresh(dark())
-                if (native.diagnostic != bindingDiagnostic) {
-                    bindingDiagnostic = native.diagnostic
-                    runCatching { java.io.File(activity.getExternalFilesDir(null), "liquidtab-intl-home-binding.txt").writeText(bindingDiagnostic) }
-                }
-                if (!ready) {
-                    // Material/previous valid host stays; stale callbacks cannot receive clicks.
-                    if (panels.isEmpty()) return
-                }
-            }
-            updateSelectedChannel(native)
-            if (panels.isEmpty()) {
-                repeat(3) { role ->
-                    val state = PanelState(this, role)
-                    val host = TopBarChannelHost.createPanel(activity, config, if (role == 1) 2 else 1,
-                        nativeSelectionReliable = true, navigationSource = page, sliderEnabled = role == 1,
-                        adapterOverride = PanelAdapter(state), isChannel = role == 1).apply {
-                        elevation = 0f; clipChildren = false; clipToPadding = false
-                        contentDescription = listOf("个人中心", "推荐、热门", "搜索")[role]
-                    }
-                    panels += host; overlay.addView(host, FrameLayout.LayoutParams(1, 1))
-                }
-                runCatching { java.io.File(activity.getExternalFilesDir(null), "liquidtab-intl-home.txt")
-                    .writeText("compose channels=${native.tabs.map { it.title.text }}; native actions; shared glass\n") }
-            }
             takeGeometry()
             overlay.visibility = View.VISIBLE
             content.getLocationInWindow(origin)
@@ -352,10 +441,8 @@ internal object BilibiliInHomeLayoutHooks {
             val topBarBottom = origin[1] + y + h
             val feedTop = topBarBottom + (BILIBILI_HOME_TOP_CLEARANCE_DP * d).roundToInt()
             val feed = safeInsets(feedTop, searchTop+origin[1], d, now)
-            feed?.let {
-                bindRefresh(it)
-                refreshIndicator?.update(topBarBottom + (24f * d).roundToInt(), d)
-            }
+            if (feed != null) bindRefresh(feed)
+            refreshIndicator.update(feed, topBarBottom + (8f * d).roundToInt(), d)
         }
 
         private fun takeGeometry() {
@@ -451,6 +538,34 @@ internal object BilibiliInHomeLayoutHooks {
             state.appliedTop = t
             state.appliedBottom = b
         }
+        // The same feed can spend thousands of frames under an ancestor
+        // without a refresh callback. Resolve each class once per session,
+        // including negative results. Never cache a target view or its data.
+        private val refreshAccess = HashMap<Class<*>, RefreshAccess?>()
+
+        private fun resolveRefresh(owner: Class<*>): RefreshAccess? {
+            fun validMethod(m: Method) = m.returnType == Boolean::class.javaPrimitiveType &&
+                m.parameterCount in 1..2 && m.parameterTypes.all { View::class.java.isAssignableFrom(it) }
+            val methods = owner.methods
+            val setter = methods.singleOrNull { it.name == "setOnChildScrollUpCallback" && it.parameterCount == 1 }
+                ?: methods.singleOrNull {
+                    it.returnType == Void.TYPE && it.parameterCount == 1 &&
+                        it.parameterTypes[0].isInterface && it.parameterTypes[0].methods.any(::validMethod)
+                } ?: return null
+            val callbacks = setter.parameterTypes[0].methods.filter(::validMethod)
+            if (callbacks.size > 1) return null
+            val callback = callbacks.singleOrNull()
+            if (callback != null) return RefreshAccess(setter, callback, null)
+            // The compiler may specialize the callback to a concrete implementation.
+            val query = methods.singleOrNull { it.name == "canChildScrollUp" && it.parameterCount == 0 &&
+                it.returnType == Boolean::class.javaPrimitiveType }
+                ?: owner.declaredMethods.singleOrNull {
+                    it.parameterCount == 0 && it.returnType == Boolean::class.javaPrimitiveType &&
+                        !it.name.startsWith("is") && !it.name.startsWith("has") && !it.isSynthetic
+                } ?: return null
+            return RefreshAccess(setter, null, query)
+        }
+
         private fun bindRefresh(feed: View) {
             if (refresh?.feed === feed && refresh?.view?.isAttachedToWindow == true) return
             if (queryRefresh?.let { refreshFeeds[it]?.get() === feed && it.isAttachedToWindow } == true) return
@@ -458,30 +573,25 @@ internal object BilibiliInHomeLayoutHooks {
             var ancestor = feed.parent as? View
             while (ancestor != null && ancestor !== content) {
                 val target = ancestor
-                fun validCallback(type: Class<*>) = type.isInterface && type.methods.any { method ->
-                    method.returnType == Boolean::class.javaPrimitiveType && method.parameterCount in 1..2 &&
-                        method.parameterTypes.all { t -> View::class.java.isAssignableFrom(t) }
+                val owner = target.javaClass
+                if (!refreshAccess.containsKey(owner)) {
+                    if (refreshAccess.size >= 48) refreshAccess.clear()
+                    refreshAccess[owner] = resolveRefresh(owner)
                 }
-                val setter = target.javaClass.methods.firstOrNull { it.name == "setOnChildScrollUpCallback" && it.parameterCount == 1 }
-                    ?: target.javaClass.methods.filter { it.returnType == Void.TYPE && it.parameterCount == 1 && validCallback(it.parameterTypes[0]) }.singleOrNull()
-                if (setter != null) {
+                val access = refreshAccess[owner]
+                if (access != null) {
+                    val setter = access.setter
                     val type = setter.parameterTypes[0]
-                    val method = type.methods.firstOrNull { it.returnType == Boolean::class.javaPrimitiveType && it.parameterCount in 1..2 && it.parameterTypes.all { t -> View::class.java.isAssignableFrom(t) } }
+                    val method = access.callback
                     if (method == null) {
-                        // R8 can erase the callback interface and specialize its caller to one concrete implementation.
-                        // Verify the native refresh contract, then bind its unique non-property scroll-up query.
-                        val query = target.javaClass.methods.firstOrNull { it.name == "canChildScrollUp" && it.parameterCount == 0 }
-                            ?: target.javaClass.declaredMethods.filter {
-                                it.parameterCount == 0 && it.returnType == Boolean::class.javaPrimitiveType &&
-                                    !it.name.startsWith("is") && !it.name.startsWith("has") && !it.isSynthetic
-                            }.singleOrNull()
+                        val query = access.query
                         if (query != null) {
                             if (refreshQueries.add(query)) {
                             // The native query is final/small and may already be AOT-inlined into these callers.
                             // Deoptimize only the three verified gesture entry points, never the list or renderer.
                             val deoptimized = target.javaClass.declaredMethods.filter { it.name in setOf("onInterceptTouchEvent", "onTouchEvent", "onNestedScroll") }
                                 .map { it.name to XposedBridge.framework().deoptimize(it) }
-                            runCatching { java.io.File(activity.getExternalFilesDir(null), "liquidtab-intl-refresh-callers.txt").writeText(deoptimized.toString()) }
+                            writeHomeReport(activity, "liquidtab-intl-refresh-callers.txt", deoptimized.toString())
                             XposedBridge.hookMethod(query, object : XC_MethodHook() {
                                 override fun afterHookedMethod(param: MethodHookParam) {
                                     val actual = refreshFeeds[param.thisObject]?.get()?.takeIf { it.isAttachedToWindow && it.isShown } ?: return
@@ -492,8 +602,7 @@ internal object BilibiliInHomeLayoutHooks {
                             })
                             }
                             refreshFeeds[target] = WeakReference(feed); queryRefresh = target
-                            refreshIndicator = BilibiliInRefreshIndicator(target)
-                            runCatching { java.io.File(activity.getExternalFilesDir(null), "liquidtab-intl-refresh.txt").writeText("nativeQuery=${target.javaClass.name}.${query.name}; feed=${feed.javaClass.name}\n") }
+                            writeHomeReport(activity, "liquidtab-intl-refresh.txt", "nativeQuery=${target.javaClass.name}.${query.name}; feed=${feed.javaClass.name}\n")
                             return
                         }
                         ancestor = target.parent as? View
@@ -512,15 +621,14 @@ internal object BilibiliInHomeLayoutHooks {
                         }
                     }
                     setter.invoke(target, proxy); refresh = Refresh(target, feed, setter, original)
-                    refreshIndicator = BilibiliInRefreshIndicator(target)
-                    runCatching { java.io.File(activity.getExternalFilesDir(null), "liquidtab-intl-refresh.txt").writeText("callback=${target.javaClass.name}.${setter.name}; feed=${feed.javaClass.name}; original=${original != null}\n") }
+                    writeHomeReport(activity, "liquidtab-intl-refresh.txt", "callback=${target.javaClass.name}.${setter.name}; feed=${feed.javaClass.name}; original=${original != null}\n")
                     return
                 }
                 ancestor = target.parent as? View
             }
         }
         private fun restoreRefresh() {
-            refreshIndicator?.restore(); refreshIndicator = null
+            refreshIndicator.restore()
             refresh?.let { runCatching { it.setter.invoke(it.view, it.original) } }; refresh = null
             queryRefresh?.let { refreshFeeds.remove(it) }; queryRefresh = null
         }
@@ -568,7 +676,7 @@ internal object BilibiliInHomeLayoutHooks {
             (page.parent as? View)?.let { BilibiliInFrameInsets.release(it) }
             (overlay.parent as? ViewGroup)?.removeView(overlay)
         }
-        fun search(): Boolean = binding?.takeIf { it.header.isAttachedToWindow }?.search?.performClick() == true
+        fun search(): Boolean = ready && binding?.takeIf { it.header.isAttachedToWindow }?.search?.performClick() == true
         private fun updateSelectedChannel(native: ComposeHomeBinding) {
             val pagerId = ids.getOrPut("pager") { content.resources.getIdentifier("pager", "id", activity.packageName) }
             val candidate = pagerCandidate?.takeIf { it.isAttachedToWindow } ?: run {
@@ -576,7 +684,8 @@ internal object BilibiliInHomeLayoutHooks {
                 if (now - pagerProbeAt < 250L) null else {
                     pagerProbeAt = now
                     findUniqueDescendant(page) {
-                        it is ViewGroup && it.accessibilityClassName == "androidx.viewpager.widget.ViewPager" &&
+                        it is ViewGroup && it.id != View.NO_ID && it.id != 0 &&
+                            it.accessibilityClassName == "androidx.viewpager.widget.ViewPager" &&
                             (it.id == pagerId || runCatching { it.resources.getResourceEntryName(it.id) }.getOrNull() == "pager")
                     }
                 }
@@ -591,10 +700,8 @@ internal object BilibiliInHomeLayoutHooks {
             }
             val tabs = native.tabs
             val nativeIndex = pagerCurrentItem?.let { method -> method.invoke(pager) as? Int }
-            val fromPager = if (tabs.size == channels.size && tabs.all { it.title.text.toString() in channels })
-                tabs.getOrNull(nativeIndex ?: -1) else null
-            val tab = fromPager ?: tabs.singleOrNull { it.cell.isSelected || it.title.isSelected }
-            val index = tab?.let { channels.indexOf(it.title.text.toString()) } ?: -1
+            val index = nativeIndex?.takeIf { it in tabs.indices }
+                ?: tabs.indexOfFirst { it.cell.isSelected || it.title.isSelected }
             if (index >= 0 && selectedChannel != index) {
                 selectedChannel = index
                 cachedFeed = null
@@ -623,7 +730,7 @@ internal object BilibiliInHomeLayoutHooks {
             if (!active || !ready) return false
             return when (role) {
                 0 -> binding?.avatar?.performClick() == true
-                1 -> binding?.tabs?.firstOrNull { it.title.text.toString() == channels.getOrNull(index) }?.cell?.performClick() == true
+                1 -> binding?.tabs?.getOrNull(index)?.cell?.performClick() == true
                 else -> search()
             }
         }
@@ -631,6 +738,11 @@ internal object BilibiliInHomeLayoutHooks {
             val p = view.layoutParams as FrameLayout.LayoutParams
             if (p.leftMargin == x && p.topMargin == y && p.width == w && p.height == h) return
             view.layoutParams = p.apply { leftMargin = x; topMargin = y; width = w; height = h }
+            if (!view.isLaidOut && w > 0 && h > 0) {
+                view.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+                view.layout(x, y, x + w, y + h)
+            }
         }
         fun draw(canvas: Canvas, frame: AdapterNavigationFrame, role: Int) {
             val d = frame.density

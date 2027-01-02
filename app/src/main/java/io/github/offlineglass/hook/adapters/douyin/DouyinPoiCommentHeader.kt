@@ -78,8 +78,7 @@ internal object DouyinPoiCommentHeader {
         if (changed && reports.put(slot, true) != true) {
             val record = "pid=${android.os.Process.myPid()} poi=true gap=$external " +
                 "slotHeight=${slot.height} bottomMargin=$slotMargin tabTopMargin=$tabMargin\n"
-            val file = java.io.File(sheet.context.getExternalFilesDir(null), "dy_poi_comment_gap_status.txt")
-            Thread { runCatching { file.writeText(record) } }.start()
+            writePageReport(sheet.context, "dy_poi_comment_gap_status.txt", record)
         }
     }
 

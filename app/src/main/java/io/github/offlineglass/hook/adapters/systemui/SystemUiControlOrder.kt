@@ -28,6 +28,12 @@ internal object SystemUiControlOrder {
     private val fusionHeights = mutableMapOf<Int, Int>()
     private data class TileState(val key: String, val label: String, val token: Any, val level: Int)
     private val tileStates = WeakHashMap<ImageView, TileState>()
+    // Editor and manager run in different processes. Reuse the icon already
+    // resolved for the manager instead of decoding every tile again on entry.
+    private val editorIcons = android.util.LruCache<String, ControlCenterBlueprint.TileIcon>(96)
+    fun editorIcon(key: String) = editorIcons.get(key)
+    fun editorLabel(key: String) = cardLabels[key]
+    fun editorFusionHeight(orientation: Int) = fusionHeights[orientation]?.takeIf { it > 0 }
     private val idFields = WeakHashMap<Class<*>, java.lang.reflect.Field?>()
 
     fun updateTileIcon(owner: View, view: ImageView, key: String, label: CharSequence?, glyph: Drawable?) {
@@ -67,6 +73,8 @@ internal object SystemUiControlOrder {
                 } finally { glyph.bounds = original }
             }
             tileStates[view] = state
+            editorIcons.put(canonical, ControlCenterBlueprint.TileIcon(title, resource, bitmap,
+                glyph is AnimatedVectorDrawable, glyph is BitmapDrawable))
             Bundle().apply {
                 putString("key", canonical)
                 putString("label", title)
@@ -101,18 +109,36 @@ internal object SystemUiControlOrder {
         if (fusionHeights.put(orientation, height) == height) return
     }
 
+    private var resolver: android.content.ContentResolver? = null
+    private var observer: ContentObserver? = null
+
     fun connect(context: Context) {
-        val resolver = (context.applicationContext ?: context).contentResolver
+        resolver = (context.applicationContext ?: context).contentResolver
+    }
+
+    fun configure(enabled: Boolean) {
+        val resolver = resolver ?: return
+        if (enabled == (observer != null)) return
+        if (!enabled) {
+            observer?.let { runCatching { resolver.unregisterContentObserver(it) } }
+            observer = null
+            tileStates.clear()
+            editorIcons.evictAll()
+            cardLabels.clear()
+            fusionHeights.clear()
+            return
+        }
         fun publish() {
             // Control-center reports stay in-process: calling the module
             // provider here started its process on every tile/label refresh.
         }
-        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        val listener = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) = publish()
         }
+        observer = listener
         runCatching {
-            resolver.registerContentObserver(Settings.Secure.getUriFor(ControlCenterBlueprint.TILES), false, observer)
-            resolver.registerContentObserver(Settings.Secure.getUriFor(ControlCenterBlueprint.WORDLESS), false, observer)
+            resolver.registerContentObserver(Settings.Secure.getUriFor(ControlCenterBlueprint.TILES), false, listener)
+            resolver.registerContentObserver(Settings.Secure.getUriFor(ControlCenterBlueprint.WORDLESS), false, listener)
         }
         publish()
     }

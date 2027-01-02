@@ -1,13 +1,16 @@
 #pragma once
 #include "home_config_protocol.h"
+#include "home_process_gate.h"
 #include "home_package_identity.h"
 #include "home_content_bootstrap.h"
 #include "home_worker_timing.h"
+#include "home_draw_receipts.h"
 #include "runtime_generation.generated.h"
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <signal.h>
@@ -36,6 +39,7 @@ static std::atomic<bool>home_images_ready;
 static std::mutex home_observer_mutex;
 static bool home_asset_attempted,home_resolver_attempted;
 static int home_wakeup=-1;
+static int home_draw_timer=-1;
 static HomeConfigInbox home_inbox;
 static std::atomic<bool> home_reload_requested;
 static int64_t home_applied_revision;
@@ -142,6 +146,12 @@ static void home_share_initial_widget_config(const int* values){
 static void home_bind_widget_startup(){
  unsigned unseen=0;
  if(!home_widget_startup_binding.compare_exchange_strong(unseen,1))return;
+ {
+  std::lock_guard<std::mutex>hold(home_widget_startup_mutex);
+  // An authenticated config with no widget ownership already released the
+  // startup gate. Leave all material discovery to the enabled worker then.
+  if(home_widget_startup==HomeWidgetStartup::Complete)return;
+ }
  HomeMaterialRoleSites sites{};
  if(!mi_home_resolve_material_roles(&sites,sizeof(sites))||!sites.widget_decoration.inflate_begin){
   home_widget_startup_binding.store(3);
@@ -179,7 +189,12 @@ static std::string home_private_file(const char*leaf){
  return std::string(base)+"/"+leaf;
 }
 static std::string home_metrics(){
+ // Reporting runs on the worker after initialization. Avoid reacquiring the
+ // process loader lock for every exported read on every draw receipt.
+ static thread_local HomeMetricSymbols metrics;
+ auto metric=[](void* owner,const char* name){return metrics.resolve(owner,name,dlsym);};
  const auto arena=relay_pool.metrics();std::string result=" relay_pages="+std::to_string(arena>>32)+" relay_slots="+std::to_string(uint32_t(arena));
+ if(parts[8].handle)result.reserve(4096);
  result+=" widget_startup="+std::to_string(home_widget_startup_binding.load())+"/"+
          std::to_string(home_widget_startup_wait_ms.load())+"/"+
          std::to_string(home_first_config_ms)+"/"+std::to_string(home_first_prepare_ms);
@@ -192,7 +207,11 @@ static std::string home_metrics(){
  if(source!=HomeRuntimeSource::None)
   result+=source==HomeRuntimeSource::AssetManager?" runtime_source=asset_manager":" runtime_source=content_resolver";
  for(unsigned i=0;i<9;i++){
-  if(parts[i].status)result+=" p"+std::to_string(i)+"="+std::to_string(parts[i].status());
+  if(parts[i].status){
+   const auto status=parts[i].status();
+   result+=" p"+std::to_string(i)+"="+std::to_string(status);
+   if(i==1&&HomeStartupProgress::ambiguous(status))result+=" shell_owner=ambiguous";
+  }
   if(!parts[i].rejection.empty())result+=" rejected_p"+std::to_string(i)+"="+parts[i].rejection;
  }
  const auto glass=parts[8].status?parts[8].status():0;
@@ -201,17 +220,18 @@ static std::string home_metrics(){
  else if(glass&8)glass_state="native_material";
  else if(glass&2)glass_state=(glass>>8)?"filter_applied":"waiting_for_draw";
  else if(glass&1)glass_state="available";
+ result+=" folder_resize="+home_folder_resize::status();
  result+=" glass_state="+std::string(glass_state);
  result+=" capture="+std::to_string(home_capture_binding.load())+"/"+std::to_string(home_capture_changes.load());
  if(parts[8].handle){
-  if(auto texture=reinterpret_cast<uint32_t(*)()>(dlsym(parts[8].handle,"mi_home_wallpaper_size"))){
+  if(auto texture=reinterpret_cast<uint32_t(*)()>(metric(parts[8].handle,"mi_home_wallpaper_size"))){
    const auto dim=texture();
    result+=" wallpaper="+std::to_string(dim>>16)+"x"+std::to_string(dim&65535u);
   }
   if(previous[3]){
    result+=" glasmio_diffusion="+std::to_string(previous[35]);
   }
-  if(auto events=reinterpret_cast<unsigned(*)()>(dlsym(parts[8].handle,"mi_home_surface_events")))
+  if(auto events=reinterpret_cast<unsigned(*)()>(metric(parts[8].handle,"mi_home_surface_events")))
   {
    const unsigned bits=events();
    result+=" surfaces="+std::to_string(bits)+" dock_bg="+std::to_string(previous[31]);
@@ -222,18 +242,18 @@ static std::string home_metrics(){
    if(bits&16384)result+=" dock_missing_clip=1";
   }
   if((glass&8)&&parts[8].mode){
-   if(auto edges=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[8].handle,"mi_home_native_edges"))){
+   if(auto edges=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_native_edges"))){
     uint64_t values[4]{};edges(values);result+=" native_edges=";
     for(auto v:values)result+=std::to_string(v>>32)+">"+std::to_string(uint32_t(v))+"/";
    }
   }
   if(parts[7].handle){
    float g[8]{};
-   auto baseline=reinterpret_cast<bool(*)(float*)>(dlsym(parts[7].handle,"mi_home_dock_baseline"));
+   auto baseline=reinterpret_cast<bool(*)(float*)>(metric(parts[7].handle,"mi_home_dock_baseline"));
    if(baseline&&baseline(g)){
     result+=" dock_viewport=";
     for(float value:g)result+=std::to_string(int(value+.5f))+"/";
-    if(auto icons=reinterpret_cast<unsigned(*)(float*)>(dlsym(parts[7].handle,"mi_home_dock_icons"))){
+    if(auto icons=reinterpret_cast<unsigned(*)(float*)>(metric(parts[7].handle,"mi_home_dock_icons"))){
      float positions[16];
      const auto count=icons(positions);
      result+=" dock_centers=";
@@ -242,7 +262,29 @@ static std::string home_metrics(){
     }
    }
   }
-  auto optics=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[8].handle,"mi_home_widget_optics_receipt"));
+  auto paths=reinterpret_cast<uint64_t(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_widget_path_status"));
+  if(paths){
+   uint64_t layers=0;
+   const auto state=paths(&layers);
+   result+=" widget_layer_draws="+std::to_string(layers);
+    result+=" widget_canvas_paths="+std::to_string(state&3)+"/"+std::to_string(state>>2);
+   }
+   if(auto replays=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_widget_replays"))){
+    uint64_t counts[4]{};replays(counts);
+    result+=" widget_path_replays="+std::to_string(counts[0])+"/"+std::to_string(counts[1])+
+      " widget_filter_contours="+std::to_string(counts[2])+" widget_scene_contours="+std::to_string(counts[3]);
+   }
+   if(auto sdf=reinterpret_cast<uint64_t(*)()>(metric(parts[8].handle,"mi_home_widget_sdf_status"))){
+    const auto value=sdf();
+    result+=" widget_sdf="+std::to_string(value&1)+"/"+std::to_string(value>>1);
+   }
+   auto optics=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_widget_optics_receipt"));
+   if(auto materials=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_widget_material_counts"))){
+    uint64_t counts[6]{};materials(counts);
+    result+=" widget_material="+std::to_string(counts[0])+"/"+std::to_string(counts[1])+
+      "/"+std::to_string(counts[2])+"/"+std::to_string(counts[5]);
+    result+=" widget_material_misses="+std::to_string(counts[3])+"/"+std::to_string(counts[4]);
+   }
   if(optics){
    uint64_t rows[17]{};optics(rows);
    result+=" widget_native_clips="+std::to_string(rows[16])+" widget_optics=";
@@ -255,7 +297,7 @@ static std::string home_metrics(){
       std::to_string(draw>>32)+",";
    }
   }
-  auto contours=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[8].handle,"mi_home_widget_native_contours"));
+  auto contours=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_widget_native_contours"));
   if(contours){
    uint64_t rows[16]{};contours(rows);
    result+=" widget_native_contours=";
@@ -265,25 +307,31 @@ static std::string home_metrics(){
     result+=std::to_string(uint32_t(rows[i+1]))+"/"+std::to_string(rows[i+1]>>32)+",";
    }
   }
-  auto scene=dlsym(parts[8].handle,"mi_home_scene_only_paints");
+  auto scene=metric(parts[8].handle,"mi_home_scene_only_paints");
   if(scene)result+=" scene_only_paints="+std::to_string(reinterpret_cast<uint64_t(*)()>(scene)());
   if(parts[5].handle){
-   auto clip_bindings=reinterpret_cast<uint64_t(*)()>(dlsym(parts[5].handle,"mi_home_widget_clip_bindings"));
+   auto clip_bindings=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_widget_clip_bindings"));
+   if(auto kept=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_widget_retained_filters")))
+    result+=" widget_retained_filters="+std::to_string(kept());
    if(clip_bindings)result+=" widget_clip_bindings="+std::to_string(clip_bindings());
-   auto binding=reinterpret_cast<uint64_t(*)()>(dlsym(parts[5].handle,"mi_home_maml_radius_binding"));
+   auto binding=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_maml_radius_binding"));
+   if(auto readRadius=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_widget_anim_radius_status"))){
+    const auto r=readRadius();
+    if(r)result+=" wr="+std::to_string(r&3)+"/"+std::to_string((r>>2)&0x3fffff)+"/"+std::to_string(r>>24);
+   }
    if(binding){
     const uint64_t status=binding();
     result+=" maml_radius_binding="+std::to_string(status&1)+"/"+std::to_string(status>>1);
    }
-   auto maml=reinterpret_cast<uint64_t(*)()>(dlsym(parts[5].handle,"mi_home_maml_radius_receipt"));
+   auto maml=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_maml_radius_receipt"));
    const uint64_t radius=maml?maml():0;
    if(radius)result+=" maml_radius="+std::to_string(radius&0xffffff)+"/"+
     std::to_string((radius>>24)&0xffffff)+"/"+std::to_string(radius>>48);
-  auto stack=reinterpret_cast<uint64_t(*)()>(dlsym(parts[5].handle,"mi_home_widget_stack_background_receipt"));
+  auto stack=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_widget_stack_background_receipt"));
   const uint64_t backdrop=stack?stack():0;
   result+=" widget_stack_background="+std::to_string(backdrop&1)+"/"+std::to_string(backdrop>>1);
   }
-  auto folders=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[8].handle,"mi_home_folder_shape_receipt"));
+  auto folders=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_folder_shape_receipt"));
   if(folders){
    uint64_t rows[32]{};folders(rows);result+=" folder_shapes=";
    for(unsigned i=0;i<32;i+=2){
@@ -294,17 +342,17 @@ static std::string home_metrics(){
             "/"+std::to_string(shape>>31)+",";
    }
   }
-  auto large=reinterpret_cast<uint64_t(*)()>(dlsym(parts[8].handle,"mi_home_large_folder_paints"));
+  auto large=reinterpret_cast<uint64_t(*)()>(metric(parts[8].handle,"mi_home_large_folder_paints"));
   if(large)result+=" large_folder_paints="+std::to_string(large());
-  auto shape=reinterpret_cast<unsigned(*)()>(dlsym(parts[8].handle,"mi_home_large_folder_drawn_shape"));
+  auto shape=reinterpret_cast<unsigned(*)()>(metric(parts[8].handle,"mi_home_large_folder_drawn_shape"));
   if(shape){const unsigned v=shape();result+=" large_folder_drawn="+std::to_string(v&65535)+"/"+std::to_string(v>>16);}
-  auto drawn=reinterpret_cast<unsigned(*)()>(dlsym(parts[8].handle,"mi_home_desktop_tint_drawn"));
+  auto drawn=reinterpret_cast<unsigned(*)()>(metric(parts[8].handle,"mi_home_desktop_tint_drawn"));
   if(drawn){
    const auto tint=drawn();
    if(tint<=228)result+=" desktop_tint_drawn="+std::to_string(tint&127)+" desktop_dark_drawn="+std::to_string(tint>>7);
   }
-  auto menu_drawn=reinterpret_cast<unsigned(*)()>(dlsym(parts[8].handle,"mi_home_menu_tint_drawn"));
-  auto surface_drawn=reinterpret_cast<unsigned(*)(unsigned)>(dlsym(parts[8].handle,"mi_home_drawn_surface_tint"));
+  auto menu_drawn=reinterpret_cast<unsigned(*)()>(metric(parts[8].handle,"mi_home_menu_tint_drawn"));
+  auto surface_drawn=reinterpret_cast<unsigned(*)(unsigned)>(metric(parts[8].handle,"mi_home_drawn_surface_tint"));
   if(surface_drawn){
    const auto folder=surface_drawn(0),dock=surface_drawn(1);
    if(folder<=228)result+=" folder_dark_drawn="+std::to_string(folder>>7);
@@ -316,13 +364,13 @@ static std::string home_metrics(){
   }
  }
  if(parts[6].handle){
-  auto describe=reinterpret_cast<const char*(*)()>(dlsym(parts[6].handle,"mi_home_dim_diagnostic"));
+  auto describe=reinterpret_cast<const char*(*)()>(metric(parts[6].handle,"mi_home_dim_diagnostic"));
   if(describe)result+=" "+std::string(describe());
  }
  if(parts[5].handle){
-  auto night=reinterpret_cast<unsigned(*)()>(dlsym(parts[5].handle,"mi_home_platform_night"));
+  auto night=reinterpret_cast<unsigned(*)()>(metric(parts[5].handle,"mi_home_platform_night"));
   if(night)result+=" launcher_night="+std::to_string(night());
-  auto decorations=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[5].handle,"mi_home_widget_decoration_counts"));
+  auto decorations=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_widget_decoration_counts"));
   if(decorations){
    uint64_t counts[8]{};decorations(counts);
    result+=" widget_decoration="+std::to_string(counts[0])+"/"+std::to_string(counts[1])+
@@ -331,26 +379,26 @@ static std::string home_metrics(){
            " widget_decoration_path="+std::to_string(counts[5])+"/"+std::to_string(counts[6])+
            " widget_decoration_resources="+std::to_string(uint32_t(counts[7]))+"/"+std::to_string(counts[7]>>32);
   }
-  auto steps=reinterpret_cast<uint64_t(*)()>(dlsym(parts[5].handle,"mi_home_step_backdrop_receipt"));
+  auto steps=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_step_backdrop_receipt"));
   if(steps){
    const auto receipt=steps();
    result+=" step_backdrop="+std::to_string(receipt&1)+"/"+std::to_string(receipt>>1);
   }
-  auto calendar=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[5].handle,"mi_home_calendar_tint_counts"));
+  auto calendar=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_calendar_tint_counts"));
   if(calendar){
    uint64_t counts[4]{};calendar(counts);
    result+=" calendar_tint="+std::to_string(counts[0])+"/"+std::to_string(uint32_t(counts[1]))+
            "/"+std::to_string(counts[1]>>32)+"/"+std::to_string(counts[2])+"/"+std::to_string(counts[3]);
   }
-  auto folders=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[5].handle,"mi_home_folder_role_counts"));
-  auto folderLayers=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[5].handle,"mi_home_folder_layer_counts"));
+  auto folders=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_folder_role_counts"));
+  auto folderLayers=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_folder_layer_counts"));
   if(folderLayers){
    uint64_t counts[6]{};folderLayers(counts);
    result+=" folder_scene_filter="+std::to_string(counts[0])+"/"+std::to_string(counts[1])+
            "/"+std::to_string(counts[2])+" folder_scene_roles="+std::to_string(counts[3])+
            "/"+std::to_string(counts[4])+"/"+std::to_string(counts[5]);
   }
-  auto preview_owner=reinterpret_cast<uint64_t(*)()>(dlsym(parts[5].handle,"mi_home_folder_preview_owner"));
+  auto preview_owner=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_folder_preview_owner"));
   if(preview_owner)result+=" folder_preview_owner="+std::to_string(preview_owner());
   if(folders){
    uint64_t counts[6]{};folders(counts);
@@ -358,8 +406,16 @@ static std::string home_metrics(){
            "/"+std::to_string(counts[2])+"/"+std::to_string(counts[3])+
            "/"+std::to_string(counts[4])+"/"+std::to_string(counts[5]);
   }
-  auto foreground=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[5].handle,"mi_home_menu_foreground_counts"));
-  auto dividers=reinterpret_cast<unsigned(*)()>(dlsym(parts[5].handle,"mi_home_menu_dividers"));
+  auto backing_skips=reinterpret_cast<uint64_t(*)()>(metric(parts[5].handle,"mi_home_menu_backing_skips"));
+  if(backing_skips)result+=" menu_backing_skips="+std::to_string(backing_skips());
+  auto opacity=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_menu_opacity_counts"));
+  if(opacity){
+   uint64_t counts[4]{};opacity(counts);
+   result+=" menu_opacity="+std::to_string(counts[0])+"/"+std::to_string(counts[1])+
+           "/"+std::to_string(counts[2])+"/"+std::to_string(counts[3]);
+  }
+  auto foreground=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_menu_foreground_counts"));
+  auto dividers=reinterpret_cast<unsigned(*)()>(metric(parts[5].handle,"mi_home_menu_dividers"));
   if(dividers){
    const auto state=dividers();
    result+=" menu_dividers="+std::to_string(state&3)+"/"+std::to_string(state>>2);
@@ -370,30 +426,30 @@ static std::string home_metrics(){
            "/"+std::to_string(counts[2])+"/"+std::to_string(counts[3]);
   }
  }
- if(parts[7].handle){auto describe=reinterpret_cast<const char*(*)()>(dlsym(parts[7].handle,"mi_home_layout_diagnostic"));if(describe)result+=" "+std::string(describe());}
+ if(parts[7].handle){auto describe=reinterpret_cast<const char*(*)()>(metric(parts[7].handle,"mi_home_layout_diagnostic"));if(describe)result+=" "+std::string(describe());}
  if(parts[5].handle){
-  auto captures=reinterpret_cast<unsigned(*)()>(dlsym(parts[5].handle,"mi_home_widget_filter_epoch"));
+  auto captures=reinterpret_cast<unsigned(*)()>(metric(parts[5].handle,"mi_home_widget_filter_epoch"));
   if(captures)result+=" widget_native="+std::to_string(captures());
-  auto clones=reinterpret_cast<unsigned(*)()>(dlsym(parts[5].handle,"mi_home_widget_clone_matches"));
+  auto clones=reinterpret_cast<unsigned(*)()>(metric(parts[5].handle,"mi_home_widget_clone_matches"));
   if(clones)result+=" widget_clone="+std::to_string(clones());
-  auto handoffs=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[5].handle,"mi_home_widget_handoff_counts"));
+  auto handoffs=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_widget_handoff_counts"));
   if(handoffs){uint64_t counts[2]{};handoffs(counts);
    result+=" widget_lazy_handoff="+std::to_string(counts[0])+" widget_native_handoff="+std::to_string(counts[1]);}
-  auto flights=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[5].handle,"mi_home_widget_return_directions"));
+  auto flights=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_widget_return_directions"));
   if(flights){uint64_t counts[2]{};flights(counts);
    result+=" widget_flight_push="+std::to_string(counts[0])+" widget_flight_pop="+std::to_string(counts[1]);}
-  auto floating=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[5].handle,"mi_home_widget_floating_counts"));
+  auto floating=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[5].handle,"mi_home_widget_floating_counts"));
   if(floating){uint64_t counts[3]{};floating(counts);
    result+=" widget_floating="+std::to_string(counts[0])+"/"+std::to_string(counts[1])+"/"+std::to_string(counts[2]);}
 
 
  }
  if(parts[8].handle){
-  auto paints=reinterpret_cast<uint64_t(*)()>(dlsym(parts[8].handle,"mi_home_widget_glass_paints"));
+  auto paints=reinterpret_cast<uint64_t(*)()>(metric(parts[8].handle,"mi_home_widget_glass_paints"));
   if(paints)result+=" widget_paints="+std::to_string(paints());
-  auto baked=reinterpret_cast<uint64_t(*)()>(dlsym(parts[8].handle,"mi_home_widget_capture_contours"));
+  auto baked=reinterpret_cast<uint64_t(*)()>(metric(parts[8].handle,"mi_home_widget_capture_contours"));
   if(baked)result+=" widget_baked_contours="+std::to_string(baked());
-  auto shapes=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[8].handle,"mi_home_widget_shape_receipt"));
+  auto shapes=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_widget_shape_receipt"));
   if(shapes){
    uint64_t rows[16]{};shapes(rows);result+=" widget_shapes=";
    for(unsigned i=0;i<16;i+=2){
@@ -402,7 +458,7 @@ static std::string home_metrics(){
     result+=std::to_string(rows[i+1])+",";
    }
   }
-  auto trace=reinterpret_cast<void(*)(uint64_t*)>(dlsym(parts[8].handle,"mi_home_desktop_glass_counts"));
+  auto trace=reinterpret_cast<void(*)(uint64_t*)>(metric(parts[8].handle,"mi_home_desktop_glass_counts"));
   if(trace){uint64_t counts[17]{};trace(counts);
    result+=" widget_matched="+std::to_string(counts[0])+" widget_no_clip="+std::to_string(counts[1])+
            " widget_shader="+std::to_string(counts[2])+" edge_shader="+std::to_string(counts[3])+
@@ -436,46 +492,32 @@ static std::string home_report(const std::string&state){
 }
 static void home_wake(){uint64_t one=1;if(home_wakeup>=0)(void)write(home_wakeup,&one,sizeof(one));}
 enum HomeDrawReport : unsigned { HomeGlassReport=1u,HomeGeometryReport=2u,HomeDockReport=HomeGlassReport|HomeGeometryReport };
-static std::atomic<unsigned> home_draw_reports;
+static HomeDrawBatch home_draw_reports;
 static void home_queue_draw_report(HomeDrawReport report){
- if(!home_draw_reports.fetch_or(report,std::memory_order_release))home_wake();
+ // Do not wake the reporting worker in the middle of the first SaveLayer.
+ // No periodic timer: arm once on the first draw of a reporting interval.
+ if(home_draw_reports.needs_wakeup(report,[](int64_t delay){
+  if(home_draw_timer<0)return false;
+  itimerspec timer{};
+  timer.it_value.tv_nsec=delay*1000000;
+  return timerfd_settime(home_draw_timer,0,&timer,nullptr)==0;
+ }))home_wake();
 }
 extern "C" __attribute__((visibility("default"))) void mi_home_report_desktop_glass(){
  home_queue_draw_report(HomeGlassReport);
 }
-static std::mutex home_menu_draw_mutex;
-static char home_menu_draw[560];
-static char home_dock_geometry[128];
+static HomeDrawReceipts home_draw_receipts;
 extern "C" __attribute__((visibility("default"))) void mi_home_report_dock_geometry(unsigned generation,double actual,double expected){
- {
-  std::lock_guard<std::mutex> hold(home_menu_draw_mutex);
-  snprintf(home_dock_geometry,sizeof(home_dock_geometry)," dock_layout_generation=%u actual_h=%.3f expected_h=%.3f",generation,actual,expected);
- }
- // Update the launcher file and the module ACK in the same worker pass.
- home_queue_draw_report(HomeDockReport);
+ if(home_draw_receipts.observe_dock(generation,actual,expected))home_queue_draw_report(HomeDockReport);
 }
 extern "C" __attribute__((visibility("default"))) void mi_home_report_menu_draw(const char*record){
- if(!record)return;
- {
-  std::lock_guard<std::mutex> hold(home_menu_draw_mutex);
-  snprintf(home_menu_draw,sizeof(home_menu_draw),"%s",record);
- }
- home_queue_draw_report(HomeGeometryReport);
-}
-static std::string home_take_draw_reports(const int*config){
- char menu[sizeof(home_menu_draw)],dock[sizeof(home_dock_geometry)];
- {
-  std::lock_guard<std::mutex> hold(home_menu_draw_mutex);
-  memcpy(menu,home_menu_draw,sizeof(menu));memcpy(dock,home_dock_geometry,sizeof(dock));
-  home_menu_draw[0]=home_dock_geometry[0]=0;
- }
- std::string record=dock;
- if(config[3]&&menu[0])record+=" menu_bg_blur="+std::to_string(config[1])+
-  " menu_blur="+std::to_string(config[2])+" menu_dim="+std::to_string(config[7])+" "+menu;
- return record;
+ if(home_draw_receipts.observe_menu(record))home_queue_draw_report(HomeGeometryReport);
 }
 static bool home_queue(int64_t revision,const int*c){
- if(!home_inbox.submit(revision,c))return false;home_wake();return true;
+ bool published=false;
+ if(!home_inbox.submit(revision,c,&published))return false;
+ if(published)home_wake();
+ return true;
 }
 static bool home_status_ok(const AParcel*reply){
  if(!reply)return false;AStatus*s=nullptr;bool ok=AParcel_readStatusHeader(reply,&s)==STATUS_OK&&s&&AStatus_isOk(s);if(s)AStatus_delete(s);return ok;
@@ -509,6 +551,7 @@ static binder_status_t home_on_config(AIBinder*,transaction_code_t code,const AP
    static bool resolved=false;
    std::lock_guard<std::mutex> guard(discovery);
    if(!resolved){
+    LauncherStartupScope inputs;
     bind_assistant_scale();
     resolved=bind_assistant_scene();
     if(resolved)home_queue_draw_report(HomeGlassReport);
@@ -573,16 +616,19 @@ static bool home_connect(std::string&why){
   AParcel_readInt32(reply,&protocol)==STATUS_OK&&protocol==home_protocol&&AParcel_readInt32(reply,&manager_uid)==STATUS_OK&&home_trusted_manager(manager_uid)&&AParcel_readInt64(reply,&revision)==STATUS_OK;
  if(ok)for(auto&v:c)if(AParcel_readInt32(reply,&v)!=STATUS_OK){ok=false;break;}
  if(ok){
-  ok=home_queue(revision,c);
-  if(ok)home_share_initial_widget_config(c);
+  // Registration runs on the consumer. A concurrent newer push also owns
+  // the first-frame gate, even if this Binder reply was still in flight.
+  ok=home_inbox.submit(revision,c);
+  if(ok&&home_inbox.latest(0,c))home_share_initial_widget_config(c);
  }
  if(request)AParcel_delete(request);if(reply)AParcel_delete(reply);
  if(!ok){home_endpoint_dead.store(true);why="module Binder registration rejected";}return ok;
 }
 static void home_ack(int64_t revision,const std::string&state,const std::string& metrics,const std::string& drawing={}){
  if(!home_endpoint||home_endpoint_dead.load())return;
- auto detail="pid="+std::to_string(getpid())+" generation="+HOME_RUNTIME_GENERATION+" state="+state+metrics;
- detail+=drawing;
+ // The manager keeps the first 2048 characters. The actual draw belongs
+ // before optional metrics so a long diagnostic cannot hide it.
+ auto detail="pid="+std::to_string(getpid())+" generation="+HOME_RUNTIME_GENERATION+" state="+state+drawing+metrics;
  AParcel*request=nullptr,*reply=nullptr;
  bool ok=AIBinder_prepareTransaction(home_endpoint,&request)==STATUS_OK&&AParcel_writeInt32(request,home_protocol)==STATUS_OK&&
   AParcel_writeInt64(request,revision)==STATUS_OK&&AParcel_writeInt32(request,state=="active"?1:state=="disabled"?0:state=="reload_pending"?2:-1)==STATUS_OK&&
@@ -602,6 +648,7 @@ static void*home_worker(void*){
  unsigned attempts=0,semantic=40;int c[home_config_size]{};std::string state="waiting_for_module_settings";HomeActivationPolicy activation;
  const auto started=home_worker_now();
  HomeWorkerTiming timing;
+ bool draw_timer_fired=false;
  for(;;){
   if(home_reload_requested.exchange(false,std::memory_order_acq_rel)&&target()){
    home_report("transport=binder state=manual_reload");
@@ -631,44 +678,61 @@ static void*home_worker(void*){
     if(target())kill(getpid(),SIGTERM);return nullptr;
    }
    const auto prepare_started=home_worker_now();
-   configure_assistant_scale(c[30]);
-   state=initialize(home_directory,c);
+   home_draw_receipts.preparing(revision,!home_applied_revision);
+   {
+    LauncherStartupScope inputs;
+    configure_assistant_scale(c[30]);
+    state=initialize(home_directory,c);
+   }
+   home_draw_receipts.applied(revision,state=="active");
    if(!home_applied_revision){
     home_first_prepare_ms=unsigned(home_worker_now()-prepare_started);
     home_complete_initial_config();
    }
    // Receipt and renderer acceptance are separate; errors are reported, never
    // converted into an activation success or cached as authoritative settings.
-   home_applied_revision=revision;semantic=c[0]&&state=="active"&&!native_consumers_ready()?0:40;
+   home_applied_revision=revision;semantic=c[0]&&state=="active"&&!native_consumers().ready?0:40;
    timing.refresh_at=0;
    const auto metrics=home_report("transport=binder state="+state+" menu_dark="+std::to_string((c[6]&128)!=0)+
                " assistant_scale_percent="+std::to_string(c[30])+" widget_tint="+std::to_string(c[13])+" desktop_blur="+std::to_string(c[14])+" desktop_tint="+std::to_string(c[15])+" large_folder_shape="+std::to_string(c[16])+
                "/"+std::to_string(c[17]));home_ack(revision,state,metrics);
   }
   if(semantic<40&&timing.refresh_due(home_worker_now())){
-   refresh_native();++semantic;
+   // Draws can complete between worker deadlines. Check before requesting
+   // another frame so the final timeout does not wake an idle surface.
+   auto progress=native_consumers();
+   if(progress.frame||progress.semantics){
+    refresh_native(progress.frame,progress.semantics);
+    progress=native_consumers();
+   }
+   ++semantic;
    timing.refreshed(home_worker_now());
    // A semantics packet alone is not sufficient: wait for the actual role and
    // Dock layout consumers and an unambiguous Shell. Bounded startup window,
    // no repeated engine discovery or permanent per-frame/tree polling.
-   const bool ready=native_consumers_ready();
-   if(ready||semantic==40){semantic=40;const auto metrics=home_report("transport=binder state="+state+" consumers_ready="+(ready?"1":"0"));home_ack(home_applied_revision,state,metrics);}
+   if(!progress.waiting||semantic==40){semantic=40;const auto metrics=home_report("transport=binder state="+state+" consumers_ready="+(progress.ready?"1":"0"));home_ack(home_applied_revision,state,metrics);}
   }
-  if(timing.draw_due(home_worker_now())){
-   const unsigned reports=home_draw_reports.exchange(0,std::memory_order_acq_rel);
+  if(draw_timer_fired||(home_draw_reports.fallback()&&timing.draw_due(home_worker_now()))){
+   draw_timer_fired=false;
+   const unsigned reports=home_draw_reports.take();
    if(reports){
     const bool active=state=="active";
     const auto metrics=active&&(reports&HomeGlassReport)?home_report("transport=binder state=active"):std::string{};
     if(reports&HomeGeometryReport){
-     auto drawing=home_take_draw_reports(previous);
+     auto drawing=home_draw_receipts.take(home_applied_revision,previous);
      if(active&&!drawing.empty())home_ack(home_applied_revision,state,metrics.empty()?home_metrics():metrics,drawing);
     }
     timing.reported(home_worker_now());
    }
   }
-  const auto timeout=timing.timeout(home_worker_now(),semantic<40,home_draw_reports.load(std::memory_order_acquire)!=0);
-  pollfd event{home_wakeup,POLLIN,0};int result=poll(&event,1,timeout);
-  if(result<0&&errno!=EINTR)break;uint64_t ignored;while(read(home_wakeup,&ignored,sizeof(ignored))>0){}
+  const auto timeout=timing.timeout(home_worker_now(),semantic<40,home_draw_reports.fallback());
+  pollfd events[]={{home_wakeup,POLLIN,0},{home_draw_timer,POLLIN,0}};
+  int result=poll(events,2,timeout);
+  if(result<0&&errno!=EINTR)break;
+  uint64_t ignored;
+  if(events[0].revents&POLLIN)while(read(home_wakeup,&ignored,sizeof(ignored))>0){}
+  if((events[1].revents&POLLIN)&&read(home_draw_timer,&ignored,sizeof(ignored))==sizeof(ignored))
+   draw_timer_fired=true;
  }
  return nullptr;
 }
@@ -676,6 +740,7 @@ static void home_maybe_worker(){
  if(home_runtime_source.load(std::memory_order_acquire)==HomeRuntimeSource::None)return;
  int expected=0;if(!__atomic_compare_exchange_n(&home_worker_pid,&expected,getpid(),false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
  home_wakeup=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);if(home_wakeup<0){home_report("event_queue_unavailable");return;}
+ home_draw_timer=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);
  pthread_t t;if(pthread_create(&t,nullptr,home_worker,nullptr)==0)pthread_detach(t);else home_report("worker_unavailable");
 }
 static void home_observe_runtime(void*runtime,HomeRuntimeSource source){
@@ -742,18 +807,25 @@ static void home_library_loaded(const char*name,void*){
  // No threads, probes or patches in HYOS spawner. Scope remains exact launcher.
  const int pid=getpid();
  if(home_entry_pid.load(std::memory_order_acquire)!=pid){
-  if(getuid()<10000||!target())return;
+  if(getuid()<10000)return;
+  // This loader callback also runs in unrelated scoped apps. Avoid file
+  // I/O on every dlopen without sharing locks between their loader threads.
+  static thread_local home_process::Excluded excluded;
+  const char* slash=name?strrchr(name,'/'):nullptr;
+  if(!excluded.launcher(pid,getprogname(),slash?slash+1:name,home_read_process))return;
   if(home_entry_pid.exchange(pid,std::memory_order_acq_rel)!=pid)
    home_report("entry=loaded state=waiting_for_runtime");
  }
  home_public::loader_epoch.fetch_add(1,std::memory_order_relaxed);
  if(!home_runtime.load(std::memory_order_acquire))home_install_runtime_observers();
- const bool ready=home_images_ready.load(std::memory_order_acquire)||native_ready();
- const char* leaf=name?strrchr(name,'/'):nullptr;
- if(ready||(name&&!strcmp(leaf?leaf+1:name,"libapp_launcher.so")))home_bind_capture();
- if(ready||(name&&!strcmp(leaf?leaf+1:name,"libapp.so")))home_bind_widget_startup();
- if(ready&&!home_images_ready.exchange(true,std::memory_order_acq_rel))home_wake();
- home_maybe_worker();
+ if(!home_images_ready.load(std::memory_order_acquire)){
+  const bool ready=native_ready();
+  const char* leaf=name?strrchr(name,'/'):nullptr;
+  if(ready||(name&&!strcmp(leaf?leaf+1:name,"libapp_launcher.so")))home_bind_capture();
+  if(ready||(name&&!strcmp(leaf?leaf+1:name,"libapp.so")))home_bind_widget_startup();
+  if(ready&&!home_images_ready.exchange(true,std::memory_order_acq_rel))home_wake();
+ }
+ if(__atomic_load_n(&home_worker_pid,__ATOMIC_ACQUIRE)!=pid)home_maybe_worker();
 }
 extern "C" __attribute__((visibility("default"),used)) HomeLibraryLoaded native_init(const NativeAPIEntries*api){
  // Register the loader callback even when initialized before the child has

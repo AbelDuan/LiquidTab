@@ -118,6 +118,11 @@ private class QuoraNavigationState : QuoraChromeState {
     override fun onHostFrame(host: View) {
         sidebar.update(insetOwner)
         (host as? io.github.offlineglass.hook.GlassHostLayout)?.let {
+            // A deferred icon can become ready before the next glass redraw.
+            if (it.config.enabled && !artwork.ready) {
+                artwork.prepare(it.navigationSource)
+                if (artwork.ready) it.invalidate()
+            }
             val sidebarOpen = sidebar.open()
             topBar.update(it, insetOwner, sidebarOpen)
             gradients.update(it, topBar.visibilityHost())

@@ -1,5 +1,6 @@
 package io.github.offlineglass.hook.adapters.hongguo
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -20,6 +21,7 @@ import io.github.offlineglass.hook.adapters.AdapterBarLayout
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
+import io.github.offlineglass.hook.adapters.shortfeed.FeedChromeDelay
 import io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage
 import io.github.offlineglass.hook.navigation.FeedCollapsePage
 import io.github.offlineglass.targets.TargetSpec
@@ -28,6 +30,11 @@ import java.lang.reflect.Modifier
 
 internal object HongguoAdapter : TargetAdapter {
     override val key = "hongguo"
+    override val observeWindowTouches = true
+    override fun onWindowTouch(host: View, event: android.view.MotionEvent) {
+        ((host as? io.github.offlineglass.hook.GlassHostLayout)?.appNavigationState as? HongguoNavigationState)
+            ?.observeSeek(event)
+    }
     override val usesShortVideoTint = true
     override fun absoluteBarOpacity(config: GlassConfig): Float? =
         config.shortVideoBarOpacity.takeIf { !config.glassmioEnabled || config.hasShortVideoTint }
@@ -210,6 +217,7 @@ internal object HongguoAdapter : TargetAdapter {
 
 private class HongguoNavigationState : AppNavigationState {
     private val playback = HongguoPlaybackLayout()
+    fun observeSeek(event: android.view.MotionEvent) = playback.observeSeek(event)
     private val pageViewport = HongguoPageViewport()
     private val backdrop = HongguoBackdrop()
     private val artwork = HongguoNavigationArtwork()
@@ -222,7 +230,11 @@ private class HongguoNavigationState : AppNavigationState {
     private var publishedLabels = emptyList<String>()
     private var nextPageProbe = 0L
     private var detachedLayoutActive: Boolean? = null
-    private var collapsePage: FeedCollapsePage? = null
+    private val feedMotion = HongguoFeedMotion()
+    private val dimDelay = FeedChromeDelay()
+    private var dimmed = false
+    private var inkOpacity = 1f
+    private var inkFade: ValueAnimator? = null
     private var nativeIndex: Int? = null
     private var previousTapIndex: Int? = null
     private var selectionAcknowledgementUntil = 0L
@@ -281,11 +293,8 @@ private class HongguoNavigationState : AppNavigationState {
 
     override fun feedCollapsePage(host: GlassHostLayout): FeedCollapsePage? {
         val page = currentPage() ?: return null
-        val key = if (page == HongguoPage.HOME) topBar?.activeChannelTitle() ?: page else page
-        val delay = if (page == HongguoPage.HOME) host.config.hongguoCollapseSeconds * 1_000L else null
-        val cached = collapsePage
-        if (cached?.key == key && cached.dwellMs == delay) return cached
-        return FeedCollapsePage(key, delay).also { collapsePage = it }
+        if (topBar?.drawerOpen == true || host.adapterNavigationSource?.isShown != true) return null
+        return feedMotion.page(page, topBar?.activeChannelTitle(), host.config.hongguoCollapseSeconds)
     }
 
     override fun feedCollapseGestureScene(): View? = topBar?.nativeBackdrop()
@@ -294,6 +303,29 @@ private class HongguoNavigationState : AppNavigationState {
 
     override fun feedCollapseCompactLabelWidth(scaledDensity: Float, english: Boolean): Float? =
         artwork.compactLabelWidth(scaledDensity, english)
+
+    override fun glasmioArtworkOpacity() = inkOpacity
+
+    private fun updateInk(host: GlassHostLayout) {
+        val folded = host.config.enabled && host.config.feedScrollCollapse && host.usesFeedCollapseGeometry &&
+            (host.animatedNavigationLayout()?.collapseProgress ?: 0f) >= .999f
+        val page = if (folded) feedCollapsePage(host) ?: return else null
+        if (page == null) dimDelay.reset()
+        val next = page != null && dimDelay.elapsed(SystemClock.uptimeMillis(), page.key,
+            host.config.hongguoCollapseSeconds, host::postInvalidateDelayed) >= 0
+        if (dimmed == next) return
+        dimmed = next
+        inkFade?.cancel()
+        inkFade = ValueAnimator.ofFloat(inkOpacity, if (next) FeedChromeDelay.BOTTOM_DIM else 1f).apply {
+            duration = if (next) 220L else 160L
+            addUpdateListener {
+                inkOpacity = it.animatedValue as Float
+                playback.setArtworkAlpha(inkOpacity)
+                host.invalidate()
+            }
+            start()
+        }
+    }
 
     override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
         if (io.github.offlineglass.BuildConfig.DEBUG) android.util.Log.i("LiquidTab.Hongguo",
@@ -342,9 +374,13 @@ private class HongguoNavigationState : AppNavigationState {
     override fun pauseBackdropWork(host: View): Boolean = topBar?.drawerOpen == true
 
     override val readyForDrawing: Boolean get() = artwork.ready
+    override fun glasmioArtworkKey(): Any? = touchHost?.let {
+        artwork.inkKey(it, currentPage() == HongguoPage.HOME, nativeIndex)
+    }
 
     override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) =
-        artwork.draw(canvas, frame, currentPage() == HongguoPage.HOME, nativeIndex)
+        artwork.draw(canvas, frame, currentPage() == HongguoPage.HOME, nativeIndex,
+            if (frame.glasmio) 1f else inkOpacity)
 
     override fun navigationOpticalMixEnabled() = artwork.ready
 
@@ -418,13 +454,14 @@ private class HongguoNavigationState : AppNavigationState {
         val page = currentPage()
         val mayShowFeed = page == null || page == HongguoPage.HOME
         top.update(glass, mayShowFeed)
+        updateInk(glass)
         val detached = glass.config.enabled && glass.config.hongguoDetachedSearch
         if (detachedLayoutActive != detached) {
             detachedLayoutActive = detached
             glass.refreshAdapterDerivedConfig()
         }
         val scene = top.nativeBackdrop()
-        if (!glass.config.enabled) playback.clear()
+        if (!glass.config.enabled || !mayShowFeed || top.drawerOpen) playback.clear()
         else if (mayShowFeed && !top.drawerOpen && glass.hasWindowFocus()) {
             playback.update(glass, source, scene, top.activeChannelTitle())
         }
@@ -461,10 +498,13 @@ private class HongguoNavigationState : AppNavigationState {
         val glass = host as? GlassHostLayout ?: return
         if (glass.drawingNavigationForIndicatorOptics) return
         if (!glass.adapterDetachedActionBounds(actionBounds)) return
+        val ink = if (surfaceTintFraction() == 0f || glass.isDarkGlass()) Color.WHITE else Color.rgb(70, 70, 73)
+        val opacity = if (glass.config.glassmioEnabled && glass.config.liquidGlassEnabled &&
+            !glass.config.solidBarEnabled) 1f else inkOpacity
         HongguoTopGlyph.search(
             canvas, actionBounds.centerX(), actionBounds.centerY(),
             host.resources.displayMetrics.density * (actionBounds.height() / glass.height.coerceAtLeast(1)),
-            if (surfaceTintFraction() == 0f || glass.isDarkGlass()) Color.WHITE else Color.rgb(70, 70, 73),
+            (ink and 0x00ffffff) or ((opacity * 255f + .5f).toInt() shl 24),
         )
     }
 
@@ -489,7 +529,13 @@ private class HongguoNavigationState : AppNavigationState {
         tabs = null
         pages = null
         detachedLayoutActive = null
-        collapsePage = null
+        feedMotion.clear()
+        inkFade?.cancel()
+        inkFade = null
+        dimmed = false
+        inkOpacity = 1f
+        playback.setArtworkAlpha(1f)
+        dimDelay.reset()
         nativeIndex = null
         previousTapIndex = null
     }

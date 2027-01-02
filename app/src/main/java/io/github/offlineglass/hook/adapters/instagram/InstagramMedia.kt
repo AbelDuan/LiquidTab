@@ -45,8 +45,9 @@ internal class InstagramMedia {
             if (handoff) invalidateScene(glass)
             tab = selected
             bar = source
-            reels = selected?.name() == "clips_tab"
-            feed = selected?.name() == "feed_tab"
+            val role = selected?.name()
+            reels = role == "clips_tab"
+            feed = role == "feed_tab"
         }
         if ((!feed && !reels) || selected == null || !host.isShown || !host.hasWindowFocus()) {
             controls.clear()
@@ -85,9 +86,10 @@ internal class InstagramMedia {
         while (stack.isNotEmpty() && ++visited <= 900) {
             val v = stack.removeLast()
             if (v.visibility != View.VISIBLE || v.alpha <= .01f) continue
-            if ((v is SurfaceView || v is TextureView || v.width >= wrapper.width / 2) &&
-                !v.getGlobalVisibleRect(rect)) continue
-            if (reels && v is ViewGroup && v.name() == "clips_media_component" && v.getGlobalVisibleRect(rect) &&
+            val measured = v is SurfaceView || v is TextureView || v.width >= wrapper.width / 2
+            if (measured && !v.getGlobalVisibleRect(rect)) continue
+            if (reels && v is ViewGroup && v.name() == "clips_media_component" &&
+                (measured || v.getGlobalVisibleRect(rect)) &&
                 rect.height() > v.height / 2) (v.parent as? ViewGroup)?.let(pages::add)
             if (v is SurfaceView || v is TextureView) {
                 var parent = v.parent as? View

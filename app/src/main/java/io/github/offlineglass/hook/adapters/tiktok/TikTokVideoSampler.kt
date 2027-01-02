@@ -60,9 +60,29 @@ internal class TikTokVideoSampler(private val fullWidthBand: Boolean = false, pr
         const val COPY_TIMEOUT_MS = 500L
     }
 
+    private var dropdownRoot: View? = null
+    private var dropdownBottom = 0
+    private val dropdownPosition = IntArray(2)
+
+    fun setDropdown(root: View?, bottom: Int) {
+        if (dropdownRoot === root && dropdownBottom == bottom) return
+        dropdownRoot = root
+        dropdownBottom = bottom
+        // A paused video still needs a different crop after a menu change.
+        capturedProducerFrame = Long.MIN_VALUE
+        requestedFrame = -1L
+        currentHost?.postInvalidateOnAnimation()
+    }
+
     fun snapshot() = snapshot
-    fun request(view: View, allowed: Boolean) {
+    private var captureRise = 0
+    fun request(view: View, allowed: Boolean, extraTop: Int = 0) {
         val host = view as? GlassHostLayout ?: return
+        if (extraTop != captureRise) {
+            captureRise = extraTop
+            capturedProducerFrame = Long.MIN_VALUE
+            lastScan = 0L
+        }
         if (!allowed || !host.isAttachedToWindow) {
             clear()
             return
@@ -78,7 +98,8 @@ internal class TikTokVideoSampler(private val fullWidthBand: Boolean = false, pr
         val sourceStillOverlaps = previous == null || overlapBounds.let { bounds ->
             val xy = hostOrigin.also(host::getLocationOnScreen)
             previous.isAttachedToWindow && previous.isShown && previous.getGlobalVisibleRect(bounds) &&
-                bounds.intersect(if (fullWidthBand) 0 else xy[0], xy[1], if (fullWidthBand) host.rootView.width else xy[0]+host.width, xy[1]+host.height)
+                bounds.intersect(if (fullWidthBand) 0 else xy[0], xy[1] - captureRise,
+                    if (fullWidthBand) host.rootView.width else xy[0]+host.width, xy[1]+host.height)
         }
         if (scannedRevision != scene.revision || now - lastScan >= 250L || !sourceStillOverlaps) {
             scannedRevision = scene.revision
@@ -160,7 +181,7 @@ internal class TikTokVideoSampler(private val fullWidthBand: Boolean = false, pr
             host.config.blurRadius * density, 24f * density).toInt() + 1
         if (location[0] + width <= hostLocation[0] - padding ||
             location[0] >= hostLocation[0] + host.width + padding ||
-            location[1] + height <= hostLocation[1] - padding ||
+            location[1] + height <= hostLocation[1] - captureRise - padding ||
             location[1] >= hostLocation[1] + host.height + padding) {
             // A feed/mini-player video away from the glass cannot contribute
             // pixels. Avoid full TextureView buffers in that case.
@@ -200,11 +221,16 @@ internal class TikTokVideoSampler(private val fullWidthBand: Boolean = false, pr
         }
         val hostLocation = IntArray(2).also(host::getLocationInWindow)
         val padding = (host.config.blurRadius * host.resources.displayMetrics.density * 3f + 24f).toInt()
+        var bandBottom = hostLocation[1] + host.height
+        dropdownRoot?.takeIf { it.isAttachedToWindow && it.rootView === host.rootView }?.let {
+            it.getLocationInWindow(dropdownPosition)
+            bandBottom = maxOf(bandBottom, dropdownPosition[1] + dropdownBottom)
+        }
         val crop = Rect(
             (if (fullWidthBand) -location[0] - padding else hostLocation[0] - location[0] - padding).coerceAtLeast(0),
-            (hostLocation[1] - location[1] - padding).coerceAtLeast(0),
+            (hostLocation[1] - captureRise - location[1] - padding).coerceAtLeast(0),
             (if (fullWidthBand) host.rootView.width-location[0]+padding else hostLocation[0] - location[0] + host.width + padding).coerceAtMost(width),
-            (hostLocation[1] - location[1] + host.height + padding).coerceAtMost(height),
+            (bandBottom - location[1] + padding).coerceAtMost(height),
         )
         if (crop.isEmpty) {
             inFlight = false
@@ -295,7 +321,8 @@ internal class TikTokVideoSampler(private val fullWidthBand: Boolean = false, pr
 
     private fun findVideo(root: View, host: View): View? {
         val hostPosition = IntArray(2).also(host::getLocationOnScreen)
-        val hostBounds = Rect(hostPosition[0], hostPosition[1], hostPosition[0]+host.width, hostPosition[1]+host.height)
+        val hostBounds = Rect(hostPosition[0], hostPosition[1] - captureRise,
+            hostPosition[0]+host.width, hostPosition[1]+host.height)
         var best: View? = null
         var area = 0L
         if (fullWidthBand) {

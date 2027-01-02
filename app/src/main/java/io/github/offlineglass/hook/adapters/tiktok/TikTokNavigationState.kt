@@ -4,6 +4,7 @@ import android.graphics.*
 import android.animation.ValueAnimator
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.navigation.EdgeNavigationCollapse
+import io.github.offlineglass.hook.navigation.FeedCollapsePage
 import android.graphics.drawable.Drawable
 import android.view.View
 import android.view.ViewGroup
@@ -11,12 +12,14 @@ import android.widget.ImageView
 import android.widget.TextView
 import io.github.offlineglass.hook.compat.XposedHelpers
 import io.github.offlineglass.hook.adapters.*
+import io.github.offlineglass.hook.adapters.shortfeed.FeedTextureSource
+import io.github.offlineglass.hook.adapters.shortfeed.FeedChromeDelay
 
 /** Native data is read on pre-draw; optical workers receive immutable artwork only. */
 internal class TikTokNavigationState(private val host: io.github.offlineglass.hook.GlassHostLayout,
     private val mediaPageAllowed: (() -> Boolean)? = null,
     private val sampler: TikTokVideoSampler = TikTokVideoSampler(),
-    private val ownsSampler: Boolean = true) : AppNavigationState {
+    private val ownsSampler: Boolean = true) : AppNavigationState, FeedTextureSource {
     private data class Cell(val icon: Bitmap?, val label: String, val color: Int, val badge: String?, val dot: Boolean)
     private data class IconKey(val drawable: Drawable?, val selected: Boolean, val color: Int, val tint: Any?, val state: List<Int>)
     @Volatile private var cells: List<Cell> = emptyList()
@@ -34,16 +37,57 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
     }
     override fun shouldQueueOpticalRenderFromUi(animating: Boolean) = true
     private val pageLayout = TikTokPageLayout()
-    private data class DwellPage(val tab: Int, val viewport: View?, val channel: String?, val seconds: Int)
+    fun observeSeek(event: android.view.MotionEvent) = pageLayout.observeSeek(event)
+    private var collapsePage: FeedCollapsePage? = null
+    private var homeChannel: String? = null
+    private var sampledAt = 0L
+    private var gestureContent: View? = null
+    private var resumeFeed = false
+    private val dimDelay = FeedChromeDelay()
+    private var dimmed = false
+    @Volatile private var inkOpacity = 1f
+    private var inkFade: ValueAnimator? = null
 
-    override fun feedCollapseDwellPage(host: io.github.offlineglass.hook.GlassHostLayout): Any? {
+    override fun feedCollapseGestureScene(): View? = gestureContent
+    override fun feedCollapsePage(host: GlassHostLayout): FeedCollapsePage? {
         val root = host.rootView
         if (!hostPageAllowsNavigation(host, root)) return null
         val tab = host.adapterSelectedIndex
-        val seconds = host.config.douyinCollapseSeconds
-        if (tab !in 0..1) return DwellPage(tab, null, null, seconds)
-        val viewport = TikTokFeedVisibility.viewport(root) ?: return null
-        return DwellPage(tab, viewport, if (tab == 0) TikTokTopBar.activeChannel(root) else null, seconds)
+        // The item view can be replaced on every swipe. Only a channel switch restarts dwell.
+        val now = android.os.SystemClock.uptimeMillis()
+        if (tab == 0 && now - sampledAt >= 200L) {
+            homeChannel = TikTokTopBar.activeChannel(root) ?: homeChannel
+            sampledAt = now
+        }
+        val key = if (tab == 0) homeChannel ?: tab else tab
+        val duration = if (tab == 0) host.config.douyinCollapseSeconds.coerceIn(15, 120) * 1_000L else null
+        val cached = collapsePage
+        if (cached?.key == key && cached.dwellMs == duration) return cached
+        return FeedCollapsePage(key, duration, collapseOnScroll = true, retainOnHide = tab in 0..1,
+            expandOnScroll = false).also { collapsePage = it }
+    }
+
+    override fun glasmioArtworkOpacity() = inkOpacity
+
+    private fun updateInk(tab: Int) {
+        val folded = host.config.feedScrollCollapse && host.usesFeedCollapseGeometry &&
+            (host.animatedNavigationLayout()?.collapseProgress ?: 0f) >= .999f
+        if (!folded) dimDelay.reset()
+        val next = folded && dimDelay.elapsed(android.os.SystemClock.uptimeMillis(),
+            if (tab == 0) homeChannel ?: tab else tab, host.config.douyinCollapseSeconds,
+            host::postInvalidateDelayed) >= 0
+        if (dimmed == next) return
+        dimmed = next
+        inkFade?.cancel()
+        inkFade = ValueAnimator.ofFloat(inkOpacity, if (next) FeedChromeDelay.BOTTOM_DIM else 1f).apply {
+            duration = if (next) 220L else 160L
+            addUpdateListener {
+                inkOpacity = it.animatedValue as Float
+                pageLayout.setArtworkAlpha(inkOpacity)
+                host.invalidate()
+            }
+            start()
+        }
     }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val actionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
@@ -57,6 +101,21 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
     private var selectionValue: Int? = null
     private var lastArtworkRead = 0L
     private var liveTexture: android.view.TextureView? = null
+    private var actionPanel = java.lang.ref.WeakReference<GlassHostLayout>(null)
+    private var actionSource = java.lang.ref.WeakReference<android.view.TextureView>(null)
+    override val actionTexture get() = actionSource.get()
+    override fun onActionFrame(host: GlassHostLayout) {
+        // The raised action row can overlap video while the bottom lens is in a letterbox.
+        if (actionPanel.get() !== host) {
+            actionPanel.get()?.let { TikTokTextureHooks.watch(it, null) }
+            actionPanel = java.lang.ref.WeakReference(host)
+        }
+        val texture = if (host.isShown && host.hasWindowFocus() && host.config.backdropCapture &&
+            !host.config.solidBarEnabled) TikTokTextureHooks.active(host) else null
+        if (texture !== actionSource.get()) actionSource = java.lang.ref.WeakReference(texture)
+        TikTokTextureHooks.watch(host, texture)
+    }
+    override fun actionScene(content: ViewGroup, hostIndex: Int) = scene.views(content, hostIndex, source)
     private var sampledSurfaceTexture: android.graphics.SurfaceTexture? = null
     private val texturePosition = IntArray(2)
     private var textureLeft = Int.MIN_VALUE
@@ -116,7 +175,8 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
     override fun canReuseLiveBackdrop(selectedIndex: Int): Boolean {
         val texture = liveTexture ?: return false
         val timestamp = runCatching { texture.surfaceTexture?.timestamp }.getOrNull() ?: return false
-        val reuse = sceneReady && !scene.sceneDirty && recordedRevision == scene.revision && texture.isAvailable && timestamp == recordedTextureTimestamp
+        val reuse = sceneReady && !scene.sceneDirty && recordedRevision == scene.revision && texture.isAvailable &&
+            (timestamp == recordedTextureTimestamp || TikTokTextureHooks.delivered(host, timestamp))
         recordedTextureTimestamp = timestamp
         return reuse
     }
@@ -195,11 +255,13 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
         if (frame > 0 && lastHostFrame == frame) return
         lastHostFrame = frame
         if (!this.host.config.backdropCapture || this.host.config.solidBarEnabled) {
+            TikTokTextureHooks.watch(this.host, null)
             if (ownsSampler) sampler.suspendCapture()
             return
         }
         val allowed = mediaPageAllowed?.invoke() ?: (pageAllowsNavigation(host.rootView) == true)
         val next = if (allowed) TikTokTextureHooks.active(host) else null
+        TikTokTextureHooks.watch(this.host, next)
         next?.getLocationInWindow(texturePosition)
         host.getLocationInWindow(hostPosition)
         val nextSurface = next?.surfaceTexture
@@ -247,6 +309,9 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
             return
         }
         val selectedIndex = resolveSelectedIndex(source, 5) ?: selected()
+        if (gestureContent?.isAttachedToWindow != true || gestureContent?.rootView !== host.rootView)
+            gestureContent = host.rootView.findViewById(android.R.id.content)
+        updateInk(selectedIndex)
         TikTokInsets.setFeedStatus(host, selectedIndex in 0..1 && !pageLayout.overlayVisible(host.rootView))
         pageLayout.update(host, source, selectedIndex)
         val now = android.os.SystemClock.uptimeMillis()
@@ -260,7 +325,7 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
             val drawable = icon?.drawable
             val key = IconKey(drawable, i == selectedIndex, color, icon?.colorFilter, drawable?.state?.toList().orEmpty())
             if (key != iconKeys[i] || icons[i] == null) {
-                icons[i] = copyArtwork(drawable, icon?.colorFilter)
+                icons[i] = copyArtwork(drawable, icon?.colorFilter, i != 2)
                 // Publish has a dedicated coloured asset shared with the Douyin solution.
                 if (i == 2 && icons[i] == null) icons[i] = runCatching {
                     host.context.createPackageContext("io.github.offlineglass", android.content.Context.CONTEXT_IGNORE_SECURITY)
@@ -297,8 +362,12 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
         var left = bitmap.width; var top = bitmap.height; var right = -1; var bottom = -1
         // Only when artwork changes; transparent native drawable padding is not
         // part of the visible publish glyph. Keep its existing rendered size.
-        for (y in 0 until bitmap.height) for (x in 0 until bitmap.width) {
-            if (Color.alpha(bitmap.getPixel(x, y)) <= 8) continue
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        for (i in pixels.indices) {
+            if (Color.alpha(pixels[i]) <= 8) continue
+            val x = i % bitmap.width
+            val y = i / bitmap.width
             left = minOf(left, x); right = maxOf(right, x)
             top = minOf(top, y); bottom = maxOf(bottom, y)
         }
@@ -307,7 +376,24 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
             publishCenterY = (top + bottom + 1) / (2f * bitmap.height)
         }
     }
-    private fun copyArtwork(drawable: Drawable?, filter: ColorFilter?): Bitmap? {
+    // Native tabs sometimes include the entire touch target in their drawable.
+    // Measure visible artwork once per icon change, never during scroll or drag.
+    private fun visibleGlyph(bitmap: Bitmap): Bitmap {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        var left = w; var top = h; var right = -1; var bottom = -1
+        for (i in pixels.indices) if (Color.alpha(pixels[i]) > 8) {
+            val x = i % w; val y = i / w
+            left = minOf(left, x); top = minOf(top, y)
+            right = maxOf(right, x); bottom = maxOf(bottom, y)
+        }
+        if (right <= left || bottom <= top) return bitmap
+        return Bitmap.createBitmap(bitmap, left, top, right-left+1, bottom-top+1)
+    }
+
+    private fun copyArtwork(drawable: Drawable?, filter: ColorFilter?, trim: Boolean): Bitmap? {
         drawable ?: return null
         return runCatching {
             val copy = drawable.constantState?.newDrawable()?.mutate() ?: return@runCatching null
@@ -321,9 +407,13 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
             Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
                 copy.setBounds(0, 0, w, h)
                 copy.draw(Canvas(it))
-            }
+            }.let { if (trim) visibleGlyph(it) else it }
         }.getOrNull()
     }
+    // A snapshot includes the native bitmap identities, tints, titles, count and dot.
+    // Video frames and fold geometry alone do not invalidate these two display lists.
+    override fun glasmioArtworkKey(): Any? = cells.takeIf { it.size == 5 }
+
     override fun glasmioArtworkAccent(index: Int, dark: Boolean): Int? =
         cells.getOrNull(index)?.color
 
@@ -339,8 +429,22 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
         !pageLayout.overlayVisible(root) &&
             (host.adapterNavigationSource?.let { allowsFeedPage(it, root) && it.isAttachedToWindow && it.isShown && it.width > 0 && it.height > 0 } == true)
 
-    override fun skipNavigationExitAnimation(root: View?): Boolean =
-        pageLayout.overlayVisible(root) || TikTokFeedVisibility.fastForward(root)
+    override fun skipNavigationExitAnimation(root: View?): Boolean {
+        val temporary = pageLayout.overlayVisible(root) || TikTokFeedVisibility.fastForward(root)
+        if (temporary && host.adapterSelectedIndex in 0..1) {
+            resumeFeed = true
+            pageLayout.suspendActions()
+        }
+        return temporary
+    }
+
+    override fun consumeImmediateNavigationEntrance(root: View?): Boolean {
+        val resume = resumeFeed && host.adapterSelectedIndex in 0..1
+        resumeFeed = false
+        return resume
+    }
+
+    override fun onImmediateNavigationEntrance(host: GlassHostLayout) = pageLayout.resumeActions(host)
 
     private fun allowsFeedPage(row: ViewGroup, root: View?): Boolean {
         val selected = resolveSelectedIndex(row, 5)
@@ -360,10 +464,28 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
         recordedRevision = scene.revision
         return views
     }
-    override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) = synchronized(this) {
+    override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
+        val opacity = inkOpacity
+        if (frame.glasmio || opacity == 1f) {
+            drawArtwork(canvas, frame)
+            return
+        }
+        val save = canvas.saveLayerAlpha(0f, 0f, frame.width.toFloat(), frame.height.toFloat(),
+            (opacity * 255f + .5f).toInt())
+        try { drawArtwork(canvas, frame) } finally { canvas.restoreToCount(save) }
+    }
+
+    private fun drawArtwork(canvas: Canvas, frame: AdapterNavigationFrame) = synchronized(this) {
         with(frame) {
             val snapshot = cells
-            text.textSize = textSize * scaledDensity
+            // Same 58dp reference column as XhsNavigationBar. Shared Glasmio
+            // already lays out its own labels and requests icon-only artwork.
+            val unit = height / 58f
+            val labelPx = 10f * scaledDensity * unit / density
+            val linePx = 1.2f * labelPx
+            text.textSize = labelPx
+            val font = text.fontMetrics
+            val baseline = (height + glasmioIconPx - font.ascent - font.descent) * .5f
             barLayout?.takeIf { it.actionIndex == TikTokTopBar.SEARCH_INDEX && !hideSelectedForOptics && it.actionSize > 0f }?.let { layout ->
                 val x = layout.actionLeft + layout.actionSize / 2f
                 val y = layout.actionCenterY(height.toFloat())
@@ -396,19 +518,11 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
                 val save = beginFeedArtwork(canvas, visualIndex, i, x)
                 if (save < 0) continue
                 canvas.scale(extraScale, extraScale, x, height / 2f)
-                val originalIconHeight = 27f * density * iconScale
-                val iconHeight = (if (i == 2) 40f * density * iconScale else if (glasmio) glasmioIconPx else originalIconHeight * 1.32f)
-                val metrics = text.fontMetrics
-                // Preserve the old edge-to-text gap, while centering the whole
-                // enlarged icon/text block instead of two fixed percentages.
-                val gap = (height * .78f + metrics.ascent - (height * .32f + originalIconHeight / 2f)) * .5f
-                val blockTop = (height - iconHeight - gap - (metrics.descent - metrics.ascent)) / 2f
-                val labelVisibility = labelFraction(i)
-                val iconY = if (i == 2 || iconOnly) height / 2f else
-                    height / 2f + (blockTop + iconHeight / 2f - height / 2f) * labelVisibility
-                val baseline = blockTop + iconHeight + gap - metrics.ascent
+                val labelVisibility = if (iconOnly || i == 2) 0f else labelFraction(i)
+                val iconY = (height - linePx * labelVisibility) * .5f
                 cell.icon?.let { bitmap ->
-                    val h = iconHeight
+                    val h = if (i == 2) 40f * density * iconScale else
+                        glasmioIconPx * bitmap.height / maxOf(bitmap.height, bitmap.width)
                     val w = h * bitmap.width / bitmap.height
                     val left = x - w * (if (i == 2) publishCenterX else .5f)
                     val top = iconY - h * (if (i == 2) publishCenterY else .5f)
@@ -433,7 +547,7 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
                         text.color = Color.WHITE
                         text.textSize = 10f*scaledDensity
                         canvas.drawText(it, bx, by-(text.fontMetrics.ascent+text.fontMetrics.descent)/2, text)
-                        text.textSize = textSize*scaledDensity
+                        text.textSize = labelPx
                     }
                 }
                 canvas.restoreToCount(save)
@@ -457,8 +571,9 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
         }
         return true
     }
-    override fun requestVideoBackdrop(host: View, pageAllowed: Boolean) {
-        if (!pageAllowed || liveTexture == null) sampler.request(host, pageAllowed)
+    override fun requestVideoBackdrop(host: GlassHostLayout) {
+        val pageAllowed = host.currentPageAllowsNavigation()
+        if (!pageAllowed || liveTexture == null) sampler.request(host, pageAllowed, pageLayout.actionCaptureRise)
     }
     override fun videoBackdrop(): AppVideoBackdrop? = if (liveTexture == null) sampler.snapshot() else null
     override fun outerBackdropNeedsRecord(backdrop: Bitmap?, width: Int, height: Int, hasDisplayList: Boolean) =
@@ -469,6 +584,21 @@ internal class TikTokNavigationState(private val host: io.github.offlineglass.ho
         opticalCache.recordOuter(backdrop, width, height)
     }
     override fun onHostDetached() {
+        TikTokTextureHooks.watch(host, null)
+        actionPanel.get()?.let { TikTokTextureHooks.watch(it, null) }
+        actionPanel.clear()
+        actionSource.clear()
+        inkFade?.cancel()
+        inkFade = null
+        inkOpacity = 1f
+        dimDelay.reset()
+        dimmed = false
+        pageLayout.setArtworkAlpha(1f)
+        gestureContent = null
+        collapsePage = null
+        homeChannel = null
+        sampledAt = 0L
+        resumeFeed = false
         searchMotion?.cancel()
         searchMotion = null
         searchTarget = null

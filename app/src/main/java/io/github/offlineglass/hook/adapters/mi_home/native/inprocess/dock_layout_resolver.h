@@ -29,7 +29,7 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
   if(candidates[found->second].size()<4)candidates[found->second].push_back(def);
  });
  for(unsigned index=0;index<Count;index++){
-  if(index==CalculateX){if(candidates[index].empty()||candidates[index].size()==4)return false;}
+  if(index==CalculateX||index==Background)continue;
   else if(candidates[index].size()!=1)return false;
   for(const auto& def:candidates[index])if(!def.size||def.size>16384||def.size%4||!elf.code(def.address,def.size))return false;
  }
@@ -178,20 +178,92 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
   if(next.clip_none||!verified(pc,24))return false;
   next.clip_none=pool(hi,lo);
  }
- Definition horizontal{};
- for(const auto& call:flow(Background))for(const auto& owner:candidates[CalculateX])if(call.target==owner.address){
-  if(horizontal.size||!verified(call.pc,8))return false;
-  horizontal=owner;next.drag_return=call.pc+4;
+ if(!next.clip_none||!next.stack_alignment||!next.stack_fit||!next.screen_width_field)return false;
+ // Horizontal arithmetic is independent of the parent, height and margins.
+ // Never publish half the branches of a changed layout.
+ auto horizontal_sites=[&](HomeDockLayoutSites& result){
+  if(candidates[Background].size()!=1||candidates[CalculateX].size()>=4)return false;
+  const auto valid=[&](Definition fn){return fn.size&&fn.size<=16384&&!(fn.size%4)&&elf.code(fn.address,fn.size);};
+  if(!valid(def(Background)))return false;
+  Definition horizontal{};
+  for(const auto& call:flow(Background))for(const auto& owner:candidates[CalculateX])if(call.target==owner.address){
+   if(horizontal.size||!valid(owner)||!verified(call.pc,8))return false;
+   horizontal=owner;result.drag_return=call.pc+4;
+  }
+  if(!horizontal.size)return false;
+  const auto begin=horizontal.address,end=begin+horizontal.size;
+  if(horizontal.size<36||read(begin)!=0xa9bf79fd||read(begin+4)!=0xaa0f03fd||
+     read(begin+16)!=0xf81f03a2||read(begin+20)!=0xf81e83a3||!verified(begin,24))return false;
+  uintptr_t exit=0;unsigned exits=0;
+  for(auto pc=begin+4;pc+12<=end;pc+=4){
+   if(read(pc)!=return_pattern[0]||read(pc+4)!=return_pattern[1]||read(pc+8)!=return_pattern[2])continue;
+   if(!verified(pc-4,16))return false;
+   ++exits;exit=pc;
+   if(read(pc-4)==0x1e622860&&!result.x_full)result.x_full=pc;
+   else if(read(pc-4)==0x1e612840&&!result.x_packed)result.x_packed=pc;
+  }
+  if(exits==2&&result.x_full&&result.x_packed){
+   // The legacy hooks read these two specific stride locals.
+   return read(result.x_full-32)==0xfc5c03a1&&read(result.x_packed-36)==0xfc5d83a0&&
+          verified(result.x_full-32,32)&&verified(result.x_packed-36,36);
+  }
+  if(exits!=1||result.x_full||result.x_packed||exit+12!=end)return false;
+  // The controller converts the logical index to a physical index (RTL:
+  // count-1-index). Prove the join, then follow each scaled index into
+  // the one double return. No dependency on helper names or stride slots.
+  const uint32_t reverse[]={0xf85f03a1,0xf85e83a0,0xd1000422,0xcb000043,0xaa0303e2,
+                            0x14000004,0xf85f03a1,0xf85e83a0,0xaa0003e2};
+  const auto rtl=home_launcher_sites::unique_window(elf,horizontal,reverse,compare);
+  if(!rtl||rtl<begin+4||(read(rtl-4)&0xfff8001f)!=0x37200000||
+     ((read(rtl-4)>>5)&0x3fff)!=7||!verified(rtl-4,4))return false;
+  const auto join=rtl+sizeof(reverse);
+  if(join>=exit||exit-join>512||!verified(join,exit-join))return false;
+  // Each path ends in SCVTF(index), FMUL(step), origin adds, move to
+  // D0, then the shared epilogue. The instruction after FMUL is replayed
+  // unchanged, so allow only a proven scalar add or boxed-double load.
+  unsigned paths=1;
+  for(auto pc=join;pc<exit;pc+=4){
+   const auto op=read(pc);
+   if((op>>26)==5){
+    if(uintptr_t(home_engine::destination(op,pc))!=exit)return false;
+    ++paths;continue;
+   }
+   if((op&0xfffffc00)!=0x9e620000||(op>>5&31)!=2){
+    if((op>>26)==0x25||((op&31)==2&&((op&0xff000000)==0xf8000000||
+       (op&0xff000000)==0xaa000000||(op&0xff000000)==0xcb000000)))return false;
+    continue;
+   }
+   if(pc+16>exit||result.product_count>=3)return false;
+   const auto mul=read(pc+4);
+   if((mul&0xffe0fc00)!=0x1e600800)return false;
+   const unsigned lhs=mul>>5&31,rhs=mul>>16&31,index=op&31;
+   if((lhs==index)==(rhs==index))return false;
+   const unsigned step=lhs==index?rhs:lhs,product=mul&31;
+   if(step>=8||product>=8||step==product)return false;
+   auto cursor=pc+8;
+   if((read(cursor)&0xfffffc00)==0xfc407000){
+    if((read(cursor)&31)==product)return false;
+    cursor+=4;
+   }
+   unsigned value=product,adds=0;
+   while(cursor<exit&&(read(cursor)&0xffe0fc00)==0x1e602800){
+    const auto add=read(cursor);
+    if(((add>>5&31)==value)==((add>>16&31)==value))return false;
+    value=add&31;++adds;cursor+=4;
+   }
+   if(!adds||cursor>=exit||read(cursor)!=(0x4ea01c00u|(value<<16)|(value<<5)))return false;
+   if(cursor+4!=exit&&read(cursor+4)>>26!=5)return false;
+   result.products[result.product_count++]={pc+8,step,product};
+  }
+  return paths==result.product_count&&paths>=2;
+ };
+ HomeDockLayoutSites horizontal{};
+ if(horizontal_sites(horizontal)){
+  next.drag_return=horizontal.drag_return;
+  next.x_full=horizontal.x_full;next.x_packed=horizontal.x_packed;
+  next.product_count=horizontal.product_count;
+  for(unsigned j=0;j<next.product_count;++j)next.products[j]=horizontal.products[j];
  }
- if(!horizontal.size)return false;
- for(auto pc=horizontal.address+4;pc+12<=horizontal.address+horizontal.size;pc+=4){
-  if(read(pc)!=return_pattern[0]||read(pc+4)!=return_pattern[1]||read(pc+8)!=return_pattern[2])continue;
-  if(!verified(pc-4,16))return false;
-  if(read(pc-4)==0x1e622860&&!next.x_full)next.x_full=pc;
-  else if(read(pc-4)==0x1e612840&&!next.x_packed)next.x_packed=pc;
-  else return false;
- }
- if(!next.x_full||!next.x_packed||!next.clip_none||!next.stack_alignment||!next.stack_fit||!next.screen_width_field)return false;
  home_dock_unlock::resolve(elf,metadata,compare,next.unlock);
  out=next;return true;
 }

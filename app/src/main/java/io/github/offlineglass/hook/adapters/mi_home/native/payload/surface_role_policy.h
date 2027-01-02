@@ -24,6 +24,16 @@ inline unsigned ancestor(unsigned roles,bool menu,unsigned inner_folder=0){
 // Exact retained native-object ownership outranks value-equal filter aliases.
 // Ambiguous exact ownership must not fall through to a weaker match.
 inline unsigned resolved(unsigned exact,unsigned equivalent){return exact?unique(exact):unique(equivalent);}
+// A retained backdrop and the currently rendered filter need not be the
+// same object. A confirmed scene owner survives a clone-cache miss. Without
+// a scene ID require a live outer widget clip on this very canvas.
+inline unsigned widget_material(unsigned scene,unsigned exact,unsigned live_clip){
+ if(exact&&(!widget(unique(exact))||(exact&~kWidgetRoles)))return 0;
+ if(scene)return widget(scene)?scene:0;
+ if(live_clip!=1&&live_clip!=2)return 0;
+ if(exact)return unique(exact);
+ return live_clip==2?kSquareWidget:16u;
+}
 inline bool folder_preview_allowed(unsigned exact){
  // A captured folder clip already proves the source. Only conflicting exact
  // ownership can veto it. A shortcut-scoped filter can belong to this copy.

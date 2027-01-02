@@ -1,5 +1,6 @@
 package io.github.offlineglass.hook.adapters.douyin
 
+import io.github.offlineglass.hook.adapters.shortfeed.isTallVideo
 import io.github.offlineglass.hook.isWindowClipBoundary
 import android.app.Activity
 import android.content.Context
@@ -28,7 +29,6 @@ import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
-import java.io.File
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 
@@ -268,9 +268,7 @@ internal object DouyinDetailCommentGlass {
                     "texture=${texture?.let(System::identityHashCode)} available=${texture?.isAvailable}\n" +
                     "host=$h video=$v scale=${texture?.scaleX},${texture?.scaleY} " +
                     "sameRoot=${texture?.rootView === host.rootView} sourceShown=${source?.isShown}\n"
-                if (owner != null) Thread { runCatching {
-                    File(owner.getExternalFilesDir(null), "dy_detail_${kind}_scene.txt").writeText(summary)
-                } }.start()
+                if (owner != null) writePageReport(owner, "dy_detail_${kind}_scene.txt", summary)
             }
             return true
         }
@@ -347,7 +345,7 @@ internal object DouyinDetailCommentGlass {
             update()
             android.util.Log.i("OfflineGlassDouyin", "detail search material attached ${target.width}x${target.height}; tint=0")
             val summary = "time=${System.currentTimeMillis()} search=${target.width}x${target.height} tint=0 native-input=true\n"
-            Thread { runCatching { File(owner.getExternalFilesDir(null), "dy_detail_search_status.txt").writeText(summary) } }.start()
+            writePageReport(owner, "dy_detail_search_status.txt", summary)
         }
         private fun update() {
             val glass = panel ?: return
@@ -468,7 +466,7 @@ internal object DouyinDetailCommentGlass {
         override fun drawsNavigationContent() = false
         override fun forceDarkMode(selectedIndex: Int) = true
         override fun resolveSelectedIndex(source: ViewGroup?, slotCount: Int) = 0
-        override fun requestVideoBackdrop(host: View, pageAllowed: Boolean) = sampler.request(host, pageAllowed, false)
+        override fun requestVideoBackdrop(host: GlassHostLayout) = sampler.request(host, host.currentPageAllowsNavigation(), false)
         override fun videoBackdrop() = sampler.snapshot()
         override fun allowsHostTouch() = false
         override fun pauseBackdropWork(host: View) = !root.isShown
@@ -551,7 +549,7 @@ internal object DouyinDetailCommentGlass {
                     "video=${media.javaClass.name} native=${media.width}x${media.height} fit=${media.scaleX},${media.scaleY} decor=${decor.width}x${decor.height}\n"
                 android.util.Log.i("OfflineGlassDouyin", summary)
                 // One write per accessory, never a per-frame diagnostic loop.
-                Thread { runCatching { File(activity.getExternalFilesDir(null), "dy_detail_comment_status.txt").writeText(summary) } }.start()
+                writePageReport(activity, "dy_detail_comment_status.txt", summary)
             }
         }
         private fun restorePageClip(view: View) {
@@ -612,10 +610,10 @@ internal object DouyinDetailCommentGlass {
             if (media.width <= 0 || media.height <= 0) return
             val nativeParent = media.parent as? View ?: return
             val saved = mediaFits.getOrPut(media) { MediaFit(media) }
-            // Preserve the player's own texture matrix and aspect. Never change
-            // just its height or force center-crop. A uniform fit shows the
-            // complete native renderer; non-screen ratios remain letterboxed.
-            val scale = minOf(decor.width.toFloat() / media.width, decor.height.toFloat() / media.height)
+            val heightScale = decor.height.toFloat() / media.height
+            val fill = panel?.config?.let { it.enabled && it.tallVideoFill } == true && decor.height > decor.width &&
+                isTallVideo(media.width, media.height)
+            val scale = if (fill) heightScale else minOf(decor.width.toFloat() / media.width, heightScale)
             var page: View = media
             var ancestor = media.parent as? View
             while (ancestor != null && ancestor !== decor) {

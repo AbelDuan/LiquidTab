@@ -15,7 +15,7 @@ internal object DouyinSeekMaskHooks {
     private val masks = WeakHashMap<View, Boolean>()
     private var reported = false
 
-    private fun matches(view: View, background: Drawable?): Boolean {
+    internal fun matches(view: View, background: Drawable?): Boolean {
         if (masks.containsKey(view)) return true
         if (!DouyinBottomMaskShape.matches(view, background, live = false)) return false
         val parent = view.parent as? ViewGroup ?: return false
@@ -49,20 +49,7 @@ internal object DouyinSeekMaskHooks {
                 if (matches(view, view.background)) view.background = null
             }
         })
-        XposedBridge.hookAllMethods(View::class.java, "onAttachedToWindow", object : XC_MethodHook() {
-            override fun afterHookedMethod(p: MethodHookParam) {
-                val view = p.thisObject as? View ?: return
-                if (view.background != null && matches(view, view.background)) view.background = null
-            }
-        })
-        val guard = object : XC_MethodHook() {
-            override fun beforeHookedMethod(p: MethodHookParam) {
-                val background = p.args.firstOrNull() as? Drawable ?: return
-                val view = p.thisObject as? View ?: return
-                if (matches(view, background)) p.args[0] = null
-            }
-        }
-        XposedBridge.hookAllMethods(View::class.java, "setBackground", guard)
-        XposedBridge.hookAllMethods(View::class.java, "setBackgroundDrawable", guard)
+        // Live and seek layers share their View attachment and background
+        // observers. Stub inflation remains specific to the seek layer.
     }
 }

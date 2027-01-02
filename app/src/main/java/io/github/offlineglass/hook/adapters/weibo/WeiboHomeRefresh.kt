@@ -57,13 +57,11 @@ internal class WeiboHomeRefresh(private val page: View, private val list: ViewGr
         if (queued) list.removeCallbacks(resetTask)
         queued = false
     }
-    private val traceFile = java.io.File(list.context.getExternalFilesDir(null), "liquidtab-weibo-refresh-touch.txt")
-    private val tracing = traceFile.isFile
-    private var traceCount = 0
+    private val adapterReader = list.javaClass.getMethod("getAdapter")
+    private val traceFile = WeiboProbeRequest("liquidtab-weibo-refresh-touch.txt")
     private fun trace(stage: String, action: Int = -1) {
-        if (!tracing || traceCount >= 80 || action == MotionEvent.ACTION_MOVE || !traceFile.isFile) return
-        traceCount++
-        runCatching { traceFile.appendText("${SystemClock.uptimeMillis()} $stage action=$action listTop=${list.top} y=${list.translationY} dragging=$dragging queued=$queued initial=$initialTop\n") }
+        if (traceFile.written >= 80 || action == MotionEvent.ACTION_MOVE || !traceFile.due()) return
+        traceFile.write(list.context, "${SystemClock.uptimeMillis()} $stage action=$action listTop=${list.top} y=${list.translationY} dragging=$dragging queued=$queued initial=$initialTop\n", 80)
     }
     init {
         pages[page] = WeakReference(this); lists[list] = WeakReference(this)
@@ -96,7 +94,11 @@ internal class WeiboHomeRefresh(private val page: View, private val list: ViewGr
         trace("list", event.actionMasked)
     }
     fun sync() {
-        val current = list.javaClass.getMethod("getAdapter").invoke(list) ?: return
+        val current = adapterReader.invoke(list)
+        if (current == null) {
+            adapter?.let { adapters.remove(it); adapter = null }
+            return
+        }
         if (adapter === current) return
         adapter?.let { adapters.remove(it) }
         adapter = current; adapters[current] = WeakReference(this)

@@ -30,8 +30,7 @@ internal class FanqieViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnabl
         }
     }
 
-    fun update(home: FanqieBinding, gap: Int) {
-        val index = home.selected()
+    fun update(home: FanqieBinding, gap: Int, index: Int?) {
         if (binding === home && observer?.isAlive == true && selection == index && gap == clearance) return
         if (binding !== home || observer?.isAlive != true) {
             restore()
@@ -85,9 +84,10 @@ internal class FanqieViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnabl
                     val channel = parent.getChildAt(index) as? ViewGroup ?: continue
                     if (channel.width != parent.width || channel.height != parent.height ||
                         channel.childCount !in 1..20) continue
-                    val refresh = (0 until channel.childCount).map(channel::getChildAt).singleOrNull {
-                        it.javaClass.name == "com.dragon.read.widget.refresh.SuperSwipeRefreshLayout"
+                    val refreshIndex = (0 until channel.childCount).singleOrNull {
+                        channel.getChildAt(it).javaClass.name == "com.dragon.read.widget.refresh.SuperSwipeRefreshLayout"
                     } ?: continue
+                    val refresh = channel.getChildAt(refreshIndex)
                     if (refresh.width != channel.width || refresh.height < channel.height / 2) continue
                     channels.add(channel)
                     clearChannelInset(channel, h)

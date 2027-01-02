@@ -20,6 +20,10 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
     internal val scene = TaobaoScene()
     private val frameCopyScheduler = TaobaoFrameCopyScheduler()
     private val pageChrome = TaobaoPageChrome()
+    private val channel = TaobaoHomeChannel(glassHost)
+    private var activePage: ViewGroup? = null
+    private val sharedMode get() = glassHost.config.glassmioEnabled &&
+        glassHost.config.liquidGlassEnabled && !glassHost.config.solidBarEnabled
     private val messageInsets = TaobaoMessageInsets()
     private val videoTabOverlay = TaobaoVideoTabOverlay()
 
@@ -269,11 +273,12 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
             artworkRevision++
             surfaceRedrawPending = true
         }
-        selectedIndex = navigationVisibility.selected() ?: (host as? GlassHostLayout)?.adapterSelectedIndex ?: selectedIndex
         probeScene(host)
         flashSale = scene.flashSaleChannelActive
-        if (selectedIndex == 0) traced("LiquidTab.Taobao.coupon") { pageChrome.adjustCoupon(host, source, flashSale) }
-        traced("LiquidTab.Taobao.flashControls") { pageChrome.adjustFlashSaleControls(host, source, selectedIndex == 0 && flashSale) }
+        traced("LiquidTab.Taobao.coupon") {
+            pageChrome.adjustCoupon(host, source, selectedIndex != 0 || flashSale)
+            channel.update(if (selectedIndex == 0) activePage else null, flashSale, sharedMode)
+        }
         traced("LiquidTab.Taobao.cartControls") { pageChrome.adjustCart(host, selectedIndex) }
         traced("LiquidTab.Taobao.messageInsets") { messageInsets.update(host, selectedIndex) }
     }
@@ -304,8 +309,8 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
         barHeightPx: Int,
         surfaceColor: () -> Int,
     ) {
-        selectedIndex = navigationVisibility.selected() ?: selected()
         navigationVisibility.bind(source)
+        selectedIndex = navigationVisibility.selected() ?: selected()
     }
 
     override fun onHostFrame(host: View) {
@@ -332,7 +337,7 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
         }
         // All tabs share one output; no teardown/recreation between My and Cart.
         // Sampling native Views from the worker must never re-enter their recording.
-        val enabled = !cartPageActive() && host.adapterSelectedIndex in 0..4 && host.config.backdropCapture &&
+        val enabled = !sharedMode && !cartPageActive() && host.adapterSelectedIndex in 0..4 && host.config.backdropCapture &&
             !host.config.solidBarEnabled && (host.config.liquidGlassEnabled || host.config.blurRadius > 0f)
         if (enabled) {
             host.disableOpticalSurfaceNativeBlurForAdapter()
@@ -369,11 +374,15 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
             }
         }
     }
-    override fun glasmioTextureRoot(host: View): View? = resolveBackdropScene(host)
+    override fun glasmioTextureRoot(host: View): View? =
+        if (cartPageActive()) resolveBackdropScene(host)
+        else if (selectedIndex == 0) channel.texture() else null
 
     override fun resolveBackdropScene(host: View): View? {
-        if (!cartPageActive()) return null
-        val root = cartScene.get()?.takeIf { it.isAttachedToWindow && it.isShown } ?: return null
+        // Glasmio consumes the native display list. A separate optical surface
+        // is not selected in this mode, even on tabs that used it in legacy glass.
+        val page = if (cartPageActive()) cartScene.get() else if (sharedMode) activePage else null
+        val root = page?.takeIf { it.isAttachedToWindow && it.isShown && it.rootView === host.rootView } ?: return null
         var ancestor: View? = host
         while (ancestor != null) {
             if (ancestor === root) return null
@@ -381,12 +390,12 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
         }
         return root
     }
-    override fun skipLiveBackdrop(selectedIndex: Int): Boolean = resolveBackdropScene(glassHost) == null
+    override fun skipLiveBackdrop(selectedIndex: Int): Boolean = !sharedMode && resolveBackdropScene(glassHost) == null
 
-    override fun requiresSampledBackdrop(): Boolean = currentHost?.config?.let {
+    override fun requiresSampledBackdrop(): Boolean = glassHost.config.let {
         it.enabled && it.backdropCapture && !it.solidBarEnabled &&
             (it.liquidGlassEnabled || it.blurRadius > 0f)
-    } == true
+    }
 
     @Synchronized override fun opticalSurfaceCopyHandler(): Handler {
         opticalHandler?.let { return it }
@@ -416,6 +425,10 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
     }
 
     private fun noteContentInteraction() {
+        if (selectedIndex == 0) {
+            unchangedRootCopies = 0
+            return
+        }
         contentInteractionUntil = SystemClock.uptimeMillis() + 200L
         requestAnimationFrameRate(true)
         if (frameRateReset == null) {
@@ -436,11 +449,15 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
     private var sampledRoute = -1
     private var sceneFrameTime=Long.MIN_VALUE
     private var sceneWindow: View?=null
+    private var sceneRouter: View? = null
     private fun probeScene(host: View) {
         selectedIndex = navigationVisibility.selected() ?: (host as? GlassHostLayout)?.adapterSelectedIndex ?: selectedIndex
         val routeChanged = sampledRoute != selectedIndex
         val frameTime=host.drawingTime
-        if(!routeChanged&&sceneWindow===host.rootView&&sceneFrameTime==frameTime)return
+        val router = navigationVisibility.nativeRouter()
+        if (!routeChanged && sceneWindow === host.rootView && sceneFrameTime == frameTime &&
+            sceneRouter === router) return
+        sceneRouter = router
         sceneFrameTime=frameTime;sceneWindow=host.rootView
         if (routeChanged) {
             unchangedRootCopies = 0
@@ -453,7 +470,11 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
         sampledRoute = selectedIndex
         // TBFragmentTabHost owns the current fragment. Scope optional chrome and
         // Surface discovery to its real, attached view, not cached sibling pages.
-        val page=navigationVisibility.page() as? ViewGroup
+        val page = navigationVisibility.page() as? ViewGroup
+        if (activePage !== page) {
+            activePage = page
+            surfaceRedrawPending = true
+        }
         val root = page ?: host.rootView as? ViewGroup ?: return
         val change = traced("LiquidTab.Taobao.channelProbe") {
             scene.probe(root, homeSelected = selectedIndex == 0)
@@ -596,11 +617,11 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
 
     override fun retainBackdropDuringTransition(now: Long): Boolean = now < scene.barPriorityUntil
 
-    override fun retainHomeBackdrop(selectedIndex: Int): Boolean = selectedIndex == 0
+    override fun retainHomeBackdrop(selectedIndex: Int): Boolean = !sharedMode && selectedIndex == 0
 
     override fun deferThemeDetection(now: Long): Boolean = now < scene.barPriorityUntil
 
-    override fun needsContinuousHomeFrames(selectedIndex: Int): Boolean = selectedIndex == 0
+    override fun needsContinuousHomeFrames(selectedIndex: Int): Boolean = !sharedMode && selectedIndex == 0
 
     override fun pageRequiresScrollStopHide(selectedIndex: Int): Boolean =
         selectedIndex == 0 && scene.flashSaleChannelActive
@@ -649,6 +670,7 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
         pagePreview.clear(dispose = true)
         currentHost = null
         sceneWindow=null;sceneFrameTime=Long.MIN_VALUE
+        sceneRouter = null
         navigationPixels = null
         synchronized(this) {
             opticalThread?.quitSafely()
@@ -658,6 +680,8 @@ internal class TaobaoNavigationState(context: Context, private val glassHost: Gl
         surfaceRedrawPending = true
         artwork.dispose()
         scene.reset()
+        channel.dispose()
+        activePage = null
         pageChrome.dispose()
         messageInsets.dispose()
         badge.dispose()

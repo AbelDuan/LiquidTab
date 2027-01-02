@@ -17,15 +17,11 @@ import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 import io.github.offlineglass.hook.globalGlassBottomGapPx
 import java.util.WeakHashMap
-import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 /** Floating chrome for NoteDetailActivity. The note presenter still owns each action. */
 internal object XhsNoteTop {
     private val sessions = WeakHashMap<Activity, Session>()
-    private val worker = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "LiquidTab-XhsNoteTop").apply { isDaemon = true }
-    }
 
     fun start(activity: Activity, scene: XhsNoteScene) = sessions.getOrPut(activity) { Session(activity, scene) }.start()
     fun pause(activity: Activity) { sessions[activity]?.pause() }
@@ -70,7 +66,7 @@ internal object XhsNoteTop {
             configPending = true
             configAt = SystemClock.uptimeMillis()
             val context = root.context.applicationContext
-            worker.execute {
+            xhsConfigWorker.execute {
                 val next = runCatching { HookConfigReader.read(context, context.packageName).normalized() }.getOrNull()
                 root.post {
                     configPending = false

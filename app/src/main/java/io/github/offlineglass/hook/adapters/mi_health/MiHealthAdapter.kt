@@ -51,17 +51,23 @@ internal object MiHealthAdapter : TargetAdapter {
     override fun createNavigationState(context: Context): AppNavigationState = MiHealthNavigationState()
     private var rnInsetsFloatFields: Pair<Class<*>, Array<java.lang.reflect.Field>>? = null
 
+    private fun isTabIcon(view: ImageView): Boolean = when (resourceName(view)) {
+        "icon", "navigation_icon" -> true
+        else -> false
+    }
+
     override fun configureSourceText(view: TextView, config: GlassConfig, density: Float): Boolean {
         view.textSize = config.textSize * CONTENT_SCALE
         // main_view_tab uses a centered vertical chain. View scaling does not
         // change that chain's layout bounds, so move the label by half the
         // icon's added visual height: the gap and group center stay fixed.
-        val addedHalfHeight = if (resourceName(view) in setOf("main_tv_tab_name", "navigation_title")) {
+        val title = resourceName(view)
+        val addedHalfHeight = if (title == "main_tv_tab_name" || title == "navigation_title") {
             val group = view.parent as? ViewGroup
-            val icon = group?.let { parent ->
-                (0 until parent.childCount)
-                    .map { parent.getChildAt(it) }
-                    .firstOrNull { it is ImageView && resourceName(it) in setOf("icon", "navigation_icon") } as? ImageView
+            var icon: ImageView? = null
+            if (group != null) for (index in 0 until group.childCount) {
+                val child = group.getChildAt(index)
+                if (child is ImageView && isTabIcon(child)) { icon = child; break }
             }
             val iconHeight = icon?.height?.coerceAtLeast(icon.measuredHeight) ?: 0
             iconHeight * ICON_SCALE * config.iconScale * (ICON_ENLARGE - 1f) * 0.5f
@@ -72,7 +78,7 @@ internal object MiHealthAdapter : TargetAdapter {
 
     override fun configureSourceIcon(view: ImageView, config: GlassConfig, density: Float): Boolean {
         val scale = ICON_SCALE * config.iconScale *
-            if (resourceName(view) in setOf("icon", "navigation_icon")) ICON_ENLARGE else 1f
+            if (isTabIcon(view)) ICON_ENLARGE else 1f
         view.scaleX = scale
         view.scaleY = scale
         view.translationY = (-SPACING_COMPENSATION_DP + GROUP_OFFSET_DP) * density
@@ -80,18 +86,21 @@ internal object MiHealthAdapter : TargetAdapter {
     }
 
     private fun resourceName(view: View): String? =
-        runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()
+        if (view.id == View.NO_ID || view.id == 0) null else runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()
 
     override fun prepareNavigationSource(navigation: ViewGroup, density: Float) {
-        val navigationName = runCatching { navigation.resources.getResourceEntryName(navigation.id) }.getOrNull()
+        val navigationName = resourceName(navigation)
         if (navigationName != "main_tl_bottom" || MiHealthIosNavigation.isMiuix(navigation)) return
         val parent = navigation.parent as? ViewGroup ?: return
-        parent.clipChildren = false; parent.clipToPadding = false
+        if (parent.clipChildren) parent.clipChildren = false
+        if (parent.clipToPadding) parent.clipToPadding = false
         val stack = ArrayDeque<View>(); stack += navigation
         while (stack.isNotEmpty()) {
-            val view = stack.removeLast(); view.clipToOutline = false
+            val view = stack.removeLast()
+            if (view.clipToOutline) view.clipToOutline = false
             if (view is ViewGroup) {
-                view.clipChildren = false; view.clipToPadding = false
+                if (view.clipChildren) view.clipChildren = false
+                if (view.clipToPadding) view.clipToPadding = false
                 for (index in 0 until view.childCount) stack += view.getChildAt(index)
             }
         }
@@ -110,15 +119,20 @@ internal object MiHealthAdapter : TargetAdapter {
         }
         for (index in 0 until parent.childCount) {
             val child = parent.getChildAt(index)
-            val name = runCatching { child.resources.getResourceEntryName(child.id) }.getOrNull()
+            val name = resourceName(child)
             if (name != "main_fl_content") continue
-            if (child.paddingBottom != 0) child.setPadding(child.paddingLeft, child.paddingTop, child.paddingRight, 0)
+            var changed = child.paddingBottom != 0
+            if (changed) child.setPadding(child.paddingLeft, child.paddingTop, child.paddingRight, 0)
             if (child is ViewGroup) for (item in 0 until child.childCount) {
                 child.getChildAt(item).let { nested ->
-                    if (nested.paddingBottom != 0) nested.setPadding(nested.paddingLeft, nested.paddingTop, nested.paddingRight, 0)
+                    if (nested.paddingBottom != 0) {
+                        nested.setPadding(nested.paddingLeft, nested.paddingTop, nested.paddingRight, 0)
+                        changed = true
+                    }
                 }
             }
-            child.requestLayout(); child.invalidate(); break
+            if (changed) { child.requestLayout(); child.invalidate() }
+            break
         }
         parent.requestLayout(); parent.invalidate()
     }

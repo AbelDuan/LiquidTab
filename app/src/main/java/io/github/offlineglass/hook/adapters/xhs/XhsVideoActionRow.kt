@@ -128,7 +128,8 @@ internal class XhsVideoActionRow private constructor(
         return true
     }
 
-    fun sync(): Boolean {
+    private var extended = false
+    fun sync(fill: Boolean): Boolean {
         if (!row.isShown || !comment.isShown || !actions.isShown || !lastCount.isShown ||
             player.parent !== layer || layer.parent !== content || content.parent !== item ||
             host.parent !== item || row.parent !== host || actions.parent !== row ||
@@ -156,7 +157,9 @@ internal class XhsVideoActionRow private constructor(
         allowBottomInset(layer)
         // The content parent also positions the seek bar and metadata. Never resize it.
         // Re-measure just the native player when the app resets its shorter viewport.
-        if (player.height != item.height || player.top != 0) {
+        if (!fill && extended) player.requestLayout()
+        extended = fill
+        if (fill && (player.height != item.height || player.top != 0)) {
             player.measure(exact(player.width), exact(item.height))
             player.layout(player.left, 0, player.right, item.height)
         }

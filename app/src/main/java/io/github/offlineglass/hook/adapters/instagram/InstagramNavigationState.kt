@@ -3,6 +3,7 @@ package io.github.offlineglass.hook.adapters.instagram
 import android.graphics.Canvas
 import android.graphics.RenderNode
 import android.view.View
+import io.github.offlineglass.hook.GlassHostLayout
 import android.view.ViewGroup
 import android.widget.TextView
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
@@ -39,6 +40,11 @@ internal class InstagramNavigationState : AppNavigationState {
     private var recordedEnglish = false
     private var recordedLanguage = NavigationLabelLocalization.language
     private var artworkRecordedAt = 0L
+    private val sourcePosition = IntArray(2)
+    private val labelPosition = IntArray(2)
+    private val selectedState = intArrayOf(android.R.attr.state_selected)
+    private val idleState = intArrayOf()
+    private val labelPaints = ArrayList<android.text.TextPaint>()
 
     override fun prepare(source: ViewGroup?, schedule: (Long, () -> Unit) -> Unit) {
         if (source !== sourceRef?.get()) {
@@ -49,12 +55,13 @@ internal class InstagramNavigationState : AppNavigationState {
     }
 
     override fun onHostFrame(host: View) {
-        feedTopInset.prepare(sourceRef?.get())
+        val source = sourceRef?.get()
+        feedTopInset.prepare(source)
         feedTopInset.update()
-        media.update(host, sourceRef?.get())
+        media.update(host, source)
     }
 
-    override fun requestVideoBackdrop(host: View, pageAllowed: Boolean) = media.request(host, pageAllowed)
+    override fun requestVideoBackdrop(host: GlassHostLayout) = media.request(host, host.currentPageAllowsNavigation())
     override fun videoBackdrop() = media.frame
     override fun forceLiveBackdropFrame(selectedIndex: Int) = media.dynamic
     override fun needsContinuousHomeFrames(selectedIndex: Int) = media.dynamic
@@ -78,6 +85,7 @@ internal class InstagramNavigationState : AppNavigationState {
     override fun dispose() {
         onHostDetached()
         recordedTabs = emptyList()
+        labelPaints.clear()
         sourceRef = null
     }
 
@@ -119,19 +127,21 @@ internal class InstagramNavigationState : AppNavigationState {
         data class LocalizedLabel(val slot: Int, val x: Float, val baseline: Float, val text: String,
                                   val paint: android.text.TextPaint)
         val localizedLabels = if (frame.managerEnglishLabels) buildList {
-            val sourcePosition = IntArray(2).also(source::getLocationInWindow)
+            source.getLocationInWindow(sourcePosition)
             walkBounded(source) { view ->
                 val label = view as? TextView ?: return@walkBounded
                 val native = label.text?.toString().orEmpty()
-                val labelPosition = IntArray(2).also(label::getLocationInWindow)
+                label.getLocationInWindow(labelPosition)
                 val x = labelPosition[0] - sourcePosition[0] + label.width / 2f
                 val slot = bounds.indexOfFirst { x >= it.left && x < it.right }
                 if (slot < 0) return@walkBounded
                 val english = englishLabel(native, slot)
                 if (native.isEmpty() || english == native) return@walkBounded
-                val paint = android.text.TextPaint(label.paint).apply {
+                if (size == labelPaints.size) labelPaints.add(android.text.TextPaint())
+                val paint = labelPaints[size].apply {
+                    set(label.paint)
                     color = label.textColors.getColorForState(
-                        if (slot == frame.selectedIndex) intArrayOf(android.R.attr.state_selected) else intArrayOf(),
+                        if (slot == frame.selectedIndex) selectedState else idleState,
                         label.textColors.defaultColor,
                     )
                     textAlign = android.graphics.Paint.Align.CENTER
@@ -154,7 +164,10 @@ internal class InstagramNavigationState : AppNavigationState {
             canvas.translate(-tab.exactCenterX(), -tab.exactCenterY())
             canvas.clipRect(tab)
             canvas.drawRenderNode(artwork)
-            localizedLabels.filter { it.slot == index }.forEach { canvas.drawText(it.text, it.x, it.baseline, it.paint) }
+            for (i in localizedLabels.indices) {
+                val entry = localizedLabels[i]
+                if (entry.slot == index) canvas.drawText(entry.text, entry.x, entry.baseline, entry.paint)
+            }
             canvas.restoreToCount(saved)
         }
     }
@@ -181,23 +194,23 @@ internal class InstagramNavigationState : AppNavigationState {
             val original = ArrayList<Pair<View, Boolean>>()
             walkBounded(source) { original += it to it.isSelected }
             val localizedLabels = if (managerEnglishLabels) buildList {
-                val sourcePosition = IntArray(2).also(source::getLocationInWindow)
-                walkBounded(source) { view ->
-                    val label = view as? TextView ?: return@walkBounded
+                source.getLocationInWindow(sourcePosition)
+                for ((view, _) in original) {
+                    val label = view as? TextView ?: continue
                     val native = label.text?.toString().orEmpty()
-                    val position = IntArray(2).also(label::getLocationInWindow)
-                    val centerX = position[0] - sourcePosition[0] + label.width / 2f
+                    label.getLocationInWindow(labelPosition)
+                    val centerX = labelPosition[0] - sourcePosition[0] + label.width / 2f
                     val slot = bounds.indexOfFirst { centerX >= it.left && centerX < it.right }
-                    if (slot < 0) return@walkBounded
+                    if (slot < 0) continue
                     if (native.isNotEmpty() && englishLabel(native, slot) != native)
                         add(label to label.visibility)
                 }
             } else emptyList()
             try {
                 localizedLabels.forEach { (view, _) -> view.visibility = View.INVISIBLE }
-                walkBounded(source) { if (it.isSelected) it.isSelected = false }
+                for ((view, _) in original) if (view.isSelected) view.isSelected = false
                 recordTo(idleArtwork, source)
-                walkBounded(source) { if (!it.isSelected) it.isSelected = true }
+                for ((view, _) in original) if (!view.isSelected) view.isSelected = true
                 recordTo(activeArtwork, source)
             } finally {
                 localizedLabels.forEach { (view, visibility) -> view.visibility = visibility }
@@ -216,17 +229,13 @@ internal class InstagramNavigationState : AppNavigationState {
 
     /** 有界遍历（深度≤6），不做全树递归。 */
     private fun walkBounded(root: ViewGroup, action: (View) -> Unit) {
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += root to 0
-        while (stack.isNotEmpty()) {
-            val (view, depth) = stack.removeLast()
+        fun walk(view: View, depth: Int) {
             action(view)
             if (view is ViewGroup && depth < 6) {
-                for (index in 0 until view.childCount) {
-                    stack += view.getChildAt(index) to (depth + 1)
-                }
+                for (index in view.childCount - 1 downTo 0) walk(view.getChildAt(index), depth + 1)
             }
         }
+        walk(root, 0)
     }
 
     private fun recordTo(node: RenderNode, source: ViewGroup) {

@@ -2,55 +2,75 @@ package io.github.offlineglass.hook.adapters.bilibili_in
 
 import android.view.View
 import android.view.ViewGroup
-import java.lang.reflect.Method
-import java.lang.reflect.Modifier
+import kotlin.math.abs
 
-/** Offsets only the native indicator; its pull threshold/gesture detector is untouched. */
-internal class BilibiliInRefreshIndicator(private val source: View) {
-    private val start = source.javaClass.methods.firstOrNull { it.name == "getProgressViewStartOffset" && it.parameterCount == 0 }
-    private val end = source.javaClass.methods.firstOrNull { it.name == "getProgressViewEndOffset" && it.parameterCount == 0 }
-    private val diameter = source.javaClass.methods.firstOrNull { it.name == "getProgressCircleDiameter" && it.parameterCount == 0 }
-    private val originalStart = (start?.invoke(source) as? Int) ?: 0
-    private val originalEnd = (end?.invoke(source) as? Int) ?: 0
-    private val flag = listOf("mUsingCustomStart", "mCustomStart", "E").firstNotNullOfOrNull { name ->
-        runCatching { source.javaClass.getDeclaredField(name).takeIf { it.type == Boolean::class.javaPrimitiveType }?.apply { isAccessible = true } }.getOrNull()
-    }
-    private val originalFlag = flag?.getBoolean(source)
-    private val setter: Method? = source.javaClass.methods.firstOrNull { it.name == "setProgressViewOffset" && it.parameterCount == 2 }
-        ?: source.javaClass.declaredMethods.filter {
-            Modifier.isPublic(it.modifiers) && it.returnType == Void.TYPE && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType))
-        }.singleOrNull()?.apply { isAccessible = true }
-    private var applied = Int.MIN_VALUE
-    private var translated: View? = null
-    private var originalTranslation = 0f
-    private val position = IntArray(2)
+/** Follow the actual, centered progress child. Offsets, thresholds and callbacks stay native. */
+internal class BilibiliInRefreshIndicator {
+    private var container: ViewGroup? = null
+    private var circle: View? = null
+    private val location = IntArray(2)
+    private var baseline = 0f
+    private var applied = Float.NaN
+    private var count = -1
+    private var diameter = 0
+    private var nextProbe = 0L
 
-    fun update(safeWindowTop: Int, density: Float) {
-        source.getLocationInWindow(position)
-        val wanted = (safeWindowTop-position[1]).coerceAtLeast(0)
-        if (applied == wanted) return
-        if (setter != null && start != null && end != null && originalFlag != null) {
-            setter.invoke(source, wanted, wanted+(24*density).toInt())
-        } else {
-            // The stable Android geometry path remains available when an optimizer removes the offset setter.
-            val size = diameter?.invoke(source) as? Int ?: return
-            val circle = (source as? ViewGroup)?.let { parent ->
-                (0 until parent.childCount).map { parent.getChildAt(it) }.singleOrNull { it.width == size && it.height == size }
-            } ?: return
-            if (translated !== circle) { translated = circle; originalTranslation = circle.translationY }
-            val settledTop = originalEnd + if (originalStart < 0) originalStart else 0
-            val offset = originalTranslation+(wanted-settledTop).coerceAtLeast(0)
-            if (circle.translationY != offset) circle.translationY = offset
+    fun update(feed: View?, safeTop: Int, density: Float) {
+        var parent = feed?.parent as? ViewGroup
+        var depth = 0
+        while (parent != null && parent !== container && depth++ < 24) {
+            if (parent.javaClass.name == "tv.danmaku.bili.widget.swiperefresh.SwipeRefreshLayout" ||
+                parent.javaClass.name == "androidx.swiperefreshlayout.widget.SwipeRefreshLayout") break
+            parent = parent.parent as? ViewGroup
         }
-        applied = wanted
+        if (parent == null || depth > 24) { restore(); return }
+        if (parent !== container) {
+            restore()
+            container = parent
+            val source = parent
+            diameter = runCatching {
+                source.javaClass.getMethod("getProgressCircleDiameter").invoke(source) as Int
+            }.getOrDefault(0)
+        }
+        val cached = circle
+        if (cached?.parent !== parent || count != parent.childCount) {
+            if (cached == null && count == parent.childCount && android.os.SystemClock.uptimeMillis() < nextProbe) return
+            release()
+            nextProbe = android.os.SystemClock.uptimeMillis() + 250L
+            count = parent.childCount
+            if (count !in 2..12 || parent.width <= 0) return
+            var match: View? = null
+            for (i in 0 until count) {
+                val child = parent.getChildAt(i)
+                val size = child.width
+                if (size < 20 * density || size > 80 * density || size != child.height ||
+                    abs(child.left + child.right - parent.width) > 2 ||
+                    (diameter > 0 && abs(size - diameter) > 2)) continue
+                if (match != null) return
+                match = child
+            }
+            circle = match
+        }
+        val spinner = circle ?: return
+        if (spinner.visibility != View.VISIBLE || !parent.isShown) return
+        if (spinner.translationY != applied) baseline = spinner.translationY
+        parent.getLocationInWindow(location)
+        val minimum = safeTop - location[1] - spinner.top
+        val offset = maxOf(baseline, minimum.toFloat())
+        if (spinner.translationY != offset) spinner.translationY = offset
+        applied = offset
+    }
+
+    private fun release() {
+        circle?.let { if (it.translationY == applied) it.translationY = baseline }
+        circle = null
+        applied = Float.NaN
     }
 
     fun restore() {
-        if (applied == Int.MIN_VALUE) return
-        if (translated != null) translated?.translationY = originalTranslation
-        else if (setter != null && originalFlag != null) {
-            setter.invoke(source, originalStart, originalEnd)
-            flag?.setBoolean(source, originalFlag)
-        }
+        release()
+        container = null
+        count = -1
+        nextProbe = 0L
     }
 }

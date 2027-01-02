@@ -27,11 +27,14 @@ internal class XhsChannelMotion(private val anchor: View) {
     private var waiting: ViewTreeObserver.OnPreDrawListener? = null
     // Pending open is still unscaled: layout must finish before geometry is frozen.
     val running: Boolean get() = animator != null
+    var closing = false
+        private set
     fun intercept(view: View, animation: Animation, listener: Animation.AnimationListener): Boolean {
         val parent = view.parent as? ViewGroup ?: return false
         // Native close owns the category reference for detach; open owns only
         // its onStart callback. This survives listener/package renaming.
         val close = listener.javaClass.declaredFields.any { it.type.isInstance(view) }
+        closing = close
         clearWait()
         animator?.removeAllListeners(); animator?.cancel(); animator = null
         pending = Native(view, animation, listener, close)
@@ -97,6 +100,7 @@ internal class XhsChannelMotion(private val anchor: View) {
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     animator = null
+                    closing = false
                     native.listener.onAnimationEnd(native.animation)
                     material?.invalidate()
                 }
@@ -106,6 +110,7 @@ internal class XhsChannelMotion(private val anchor: View) {
         next.start()
     }
     fun restore() {
+        closing = false
         clearWait()
         animator?.removeAllListeners(); animator?.cancel(); animator = null; pending = null
         group?.let { it.scaleX = 1f; it.scaleY = 1f; it.alpha = 1f }

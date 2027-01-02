@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.offlineglass.hook.compat.XposedBridge
 import android.content.SharedPreferences
 import io.github.offlineglass.config.ConfigContract
+import io.github.offlineglass.config.WeChatShortcut
 import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.config.GlassMaterialMode
 import io.github.offlineglass.config.materialDefaultsFor
@@ -22,8 +23,17 @@ object HookConfigReader {
     private var startupPreferenceStatus = "not-read"
     private var writtenStartupPreferenceStatus: String? = null
 
-    private fun pushedConfig(packageName: String): GlassConfig? =
-        TargetAdapterRegistry.forPackage(packageName)?.pushedConfig() ?: committedConfigs.get(packageName)
+    // Route only through a resolved owner. The adapter itself is a process
+    // singleton, but its pushed state can change on every read (e.g. preview).
+    // Do not cache its result or share one package's value with an alias.
+    private class Consumer(val owner: String, val adapter: io.github.offlineglass.hook.adapters.TargetAdapter?)
+    @Volatile private var consumer: Consumer? = null
+    private fun pushedConfig(packageName: String): GlassConfig? {
+        val last = consumer
+        val adapter = if (last?.owner == packageName) last.adapter else TargetAdapterRegistry.forPackage(packageName)
+        return adapter?.pushedConfig() ?: committedConfigs.get(packageName)
+    }
+
     // Separate from the compositor worker: slow provider IPC must not hold up frames.
     private val refreshExecutor = java.util.concurrent.ThreadPoolExecutor(
         0, 1, 10L, java.util.concurrent.TimeUnit.SECONDS,
@@ -35,6 +45,16 @@ object HookConfigReader {
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val pendingReads = HashMap<String, MutableList<(GlassConfig?) -> Unit>>()
 
+    // Best effort only. Startup decisions and hook installation never depend on
+    // completion, even when a device refuses to create a worker thread.
+    internal fun onStartupWorker(task: () -> Unit) {
+        runCatching {
+            refreshExecutor.execute {
+                runCatching(task).onFailure { android.util.Log.w("LiquidTabStartup", "Preparation unavailable", it) }
+            }
+        }.onFailure { android.util.Log.w("LiquidTabStartup", "Worker unavailable", it) }
+    }
+
     fun readFreshAsync(context: Context, packageName: String, complete: (GlassConfig?) -> Unit) {
         synchronized(pendingReads) {
             pendingReads[packageName]?.let { it.add(complete); return }
@@ -42,7 +62,9 @@ object HookConfigReader {
         }
         val appContext = context.applicationContext ?: context
         refreshExecutor.execute {
-            val value = runCatching { readFresh(appContext, packageName) }.getOrNull()
+            val value = runCatching {
+                recentStartup(packageName) ?: readFresh(appContext, packageName)
+            }.getOrNull()
             mainHandler.post {
                 val callbacks = synchronized(pendingReads) {
                     pendingReads.remove(packageName)?.toList().orEmpty()
@@ -54,14 +76,19 @@ object HookConfigReader {
                         }
                     }
                 }
-                deliver(pushedConfig(packageName) ?: value)
-                requestConfigSync(appContext, packageName, ::deliver)
+                val initial = pushedConfig(packageName) ?: value
+                deliver(initial)
+                requestConfigSync(appContext, packageName) { reply ->
+                    if (reply != null && reply != initial) deliver(reply)
+                }
             }
         }
     }
 
     private data class Cached(val packageName: String, val config: GlassConfig, val time: Long)
     @Volatile private var cached: Cached? = null
+    private class ProviderEntry(val owner: String, val id: Long, val revision: Long, val value: GlassConfig)
+    @Volatile private var providerEntry: ProviderEntry? = null
 
     /** Read an available snapshot without polling the provider or disk. */
     fun cachedSnapshot(packageName: String): GlassConfig? =
@@ -92,6 +119,14 @@ object HookConfigReader {
             io.github.offlineglass.rendering.GlassEdgeHighlight.transparency = it.highlightTransparency
         } else null
 
+    /** Worker-only fast path for live-rebindable screens. A normal provider check must follow. */
+    internal fun primeStartupSnapshot(packageName: String): GlassConfig? {
+        check(!android.os.Looper.getMainLooper().isCurrentThread)
+        startupSnapshot(packageName)?.let { return it }
+        readThroughLsposed(packageName, commitStartup = true)
+        return startupSnapshot(packageName)
+    }
+
     fun readStartupConfig(context: Context, packageName: String): GlassConfig? {
         startupSnapshot(packageName)?.let { return it }
         // The module now exports this exact preferences file through LSPosed.
@@ -101,10 +136,12 @@ object HookConfigReader {
             writtenStartupPreferenceStatus = startupPreferenceStatus
             val report = "time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()} pkg=$packageName $startupPreferenceStatus\n"
             android.util.Log.i("LiquidTabStartup", report.trim())
-            runCatching { java.io.File(context.getExternalFilesDir(null), "startup_preferences_status.txt").writeText(report) }
-            // Preserve the existing dedicated diagnostic used by the Douyin workspace.
-            if (TargetAdapterRegistry.forPackage(packageName)?.acceptsVersionedStartupPreferences == true) {
-                runCatching { java.io.File(context.getExternalFilesDir(null), "dy_startup_preferences_status.txt").writeText(report) }
+            val dedicated = TargetAdapterRegistry.forPackage(packageName)?.acceptsVersionedStartupPreferences == true
+            val app = context.applicationContext ?: context
+            onStartupWorker {
+                val directory = app.getExternalFilesDir(null) ?: return@onStartupWorker
+                runCatching { java.io.File(directory, "startup_preferences_status.txt").writeText(report) }
+                if (dedicated) java.io.File(directory, "dy_startup_preferences_status.txt").writeText(report)
             }
         }
         return startupSnapshot(packageName)
@@ -138,38 +175,134 @@ object HookConfigReader {
 
     /** Bypasses the short process-local cache for an already attached glass host. */
     fun readFresh(context: Context, packageName: String): GlassConfig {
-        requestConfigSync(context, packageName)
         val value = readCurrent(context, packageName)
+        // A successful provider call already obtained the ordered receiver's snapshot.
+        requestConfigSync(context, packageName)
         io.github.offlineglass.rendering.GlassEdgeHighlight.transparency = value.highlightTransparency
         cached = Cached(packageName, value, System.currentTimeMillis())
         return value
     }
 
-    @Synchronized
     fun acceptPushedConfig(packageName: String, config: GlassConfig, transient: Boolean = false,
-        revision: Long = -1L): Boolean {
-        if (AppCatalog.forPackage(packageName) == null) return false
-        val value = config.normalized(packageName)
+        revision: Long = -1L): Boolean =
+        acceptSnapshot(packageName, config, transient, revision, committedConfigs.beginRead())
+
+    @Synchronized
+    // Project only runtime copies. Keep the user's preference intact for a return
+    // to the classic lens, and leave the two independent system materials alone.
+    private fun GlassConfig.forRenderer(packageName: String): GlassConfig {
+        if (!postureEffectsEnabled || (liquidGlassEnabled && !solidBarEnabled && !glassmioEnabled) ||
+            io.github.offlineglass.config.GlassMaterialMode.usesIndependentSettings(packageName)) return this
+        return copy(postureEffectsEnabled = false)
+    }
+
+    private fun acceptSnapshot(packageName: String, config: GlassConfig, transient: Boolean,
+        revision: Long, sequence: Long, normalizedReply: Boolean = false): Boolean {
+        val spec = AppCatalog.forPackage(packageName) ?: return false
+        if (!committedConfigs.markRead(packageName, sequence, revision, transient)) return false
+        // Only the two replies below have both checked the exact owner and
+        // passed GlassConfig.fromBundle, which already normalized for it.
+        val value = (if (normalizedReply) config else config.normalized(packageName)).forRenderer(packageName)
         if (!transient && !committedConfigs.acceptVersioned(packageName, value, revision)) return false
+        // A push (including temporary preview) invalidates a conditional poll
+        // even when the persisted revision did not advance.
+        if (providerEntry?.owner == packageName) providerEntry = null
         io.github.offlineglass.rendering.GlassEdgeHighlight.transparency = value.highlightTransparency
         // Adapter-owned storage is optional, not a prerequisite for accepting
         // a committed module snapshot. Otherwise most adapters discarded the
         // push here and the next poll/rebind restored an older fallback value.
-        TargetAdapterRegistry.forPackage(packageName)?.acceptPushedConfig(value)
+        val route = consumer?.takeIf { it.owner == packageName }
+            ?: Consumer(packageName, TargetAdapterRegistry.forSpec(spec)).also { consumer = it }
+        route.adapter?.acceptPushedConfig(value)
         val snapshot = Cached(packageName, value, System.currentTimeMillis())
         cached = snapshot
         fallbackCache = snapshot
         return true
     }
 
-    private val lastSyncRequest = java.util.concurrent.ConcurrentHashMap<String, Long>()
-    private val syncCallbacks = HashMap<String, MutableList<(GlassConfig?) -> Unit>>()
-    private fun deliverSync(packageName: String) {
-        val callbacks = synchronized(this) { syncCallbacks.remove(packageName)?.toList().orEmpty() }
-        callbacks.forEach { it(pushedConfig(packageName)) }
+    // A provider result and an ordered reply both come from LocalSettings.configSnapshot.
+    // Track freshness only, never a second copy of the configuration. Only a successful
+    // startup GET can cover the first asynchronous poll, never the startup gate itself.
+    private class SyncWindow(val at: Long, val provider: Boolean = false, val startup: Boolean = false) {
+        val sequence = if (provider) 0L else committedConfigs.beginRead()
+        var callbacks: MutableList<(GlassConfig?) -> Unit>? = if (provider) null else ArrayList()
+        var confirmedAt: Long? = if (provider) at else null
+    }
+    private val syncWindows = HashMap<String, SyncWindow>()
+
+    private fun recentStartup(packageName: String): GlassConfig? {
+        val window = synchronized(syncWindows) { syncWindows[packageName] } ?: return null
+        if (!window.startup || android.os.SystemClock.uptimeMillis() - window.at >= FIRST_POLL_MS) return null
+        return pushedConfig(packageName)
+    }
+
+    // Only passive GlassHost polling may join a recently completed GET. A
+    // resume, explicit refresh or missed push still uses readFreshAsync.
+    // A window exists only after the provider package and revision passed
+    // validation. Always read the live value so an intervening push wins.
+    internal fun recentHostPoll(packageName: String): GlassConfig? {
+        val window = synchronized(syncWindows) { syncWindows[packageName] } ?: return null
+        if (!window.provider) return null
+        val age = android.os.SystemClock.uptimeMillis() - window.at
+        if (age >= (if (window.startup) FIRST_POLL_MS else FIRST_POLL_MS / 2)) return null
+        return pushedConfig(packageName)
+    }
+
+    private val hostRequests = HashSet<String>()
+
+    // Host registration and activity resume often coincide. Join the ordered
+    // request (or recent provider result) and publish only for missed replies.
+    internal fun requestHostSync(context: Context, complete: (GlassConfig?) -> Unit) {
+        val pkg = context.packageName
+        val app = context.applicationContext ?: context
+        requestConfigSync(app, pkg) { snapshot ->
+            val confirmed = synchronized(syncWindows) { syncWindows[pkg]?.confirmedAt }
+            if (snapshot == null || confirmed == null ||
+                android.os.SystemClock.uptimeMillis() - confirmed >= FIRST_POLL_MS) {
+                requestHostBroadcast(app, pkg)
+            }
+            complete(snapshot)
+        }
+    }
+
+    private fun requestHostBroadcast(context: Context, pkg: String) {
+        if (!synchronized(hostRequests) { hostRequests.add(pkg) }) return
+        runCatching {
+            refreshExecutor.execute {
+                try {
+                    context.sendBroadcast(android.content.Intent(ConfigContract.ACTION_CONFIG_REQUEST)
+                        .setComponent(android.content.ComponentName(MODULE_PACKAGE,
+                            "$MODULE_PACKAGE.config.ConfigRequestReceiver"))
+                        .putExtra(ConfigContract.EXTRA_REQUEST_PACKAGE, pkg))
+                } catch (error: Throwable) {
+                    android.util.Log.w("LiquidTabConfig", "host recovery failed pkg=$pkg", error)
+                } finally {
+                    mainHandler.post { synchronized(hostRequests) { hostRequests.remove(pkg) } }
+                }
+            }
+        }.onFailure {
+            synchronized(hostRequests) { hostRequests.remove(pkg) }
+            android.util.Log.w("LiquidTabConfig", "host recovery unavailable pkg=$pkg", it)
+        }
+    }
+    private fun deliverSync(packageName: String, request: SyncWindow, confirmed: Boolean = false) {
+        val callbacks = synchronized(syncWindows) {
+            if (syncWindows[packageName] !== request) return
+            val pending = request.callbacks ?: return
+            if (confirmed) request.confirmedAt = android.os.SystemClock.uptimeMillis()
+            request.callbacks = null
+            pending
+        }
+        callbacks.forEach { deliverSnapshot(packageName, it) }
+    }
+
+    // A recycled host must not prevent live sibling hosts getting their reply.
+    private fun deliverSnapshot(packageName: String, complete: (GlassConfig?) -> Unit) {
+        runCatching { complete(pushedConfig(packageName)) }.onFailure {
+            android.util.Log.w("LiquidTabConfig", "sync callback failed pkg=$packageName", it)
+        }
     }
     /** Explicit ordered request: recover a missed push without toggling UI settings. */
-    @Synchronized
     fun requestConfigSync(context: Context, packageName: String,
         complete: ((GlassConfig?) -> Unit)? = null) {
         if (AppCatalog.forPackage(packageName) == null) return
@@ -211,13 +344,24 @@ object HookConfigReader {
         return value
     }
 
-    private fun readThroughProvider(context: Context, packageName: String): GlassConfig? =
-        runCatching {
+    private fun readThroughProvider(context: Context, packageName: String, startup: Boolean = false): GlassConfig? {
+        val sequence = committedConfigs.beginRead()
+        val previous = synchronized(syncWindows) { syncWindows[packageName] }
+        val result = runCatching {
+            val known = providerEntry?.takeIf {
+                !startup && it.owner == packageName && pushedConfig(packageName) === it.value
+            }
+            val request = known?.let {
+                android.os.Bundle().apply {
+                    putLong(ConfigContract.KEY_PROVIDER_ENTRY, it.id)
+                    putBoolean(ConfigContract.KEY_SYSTEM_DARK, it.value.systemDark)
+                }
+            }
             val bundle = context.contentResolver.call(
                 ConfigContract.URI,
                 ConfigContract.METHOD_GET,
                 packageName,
-                null,
+                request,
             )
             if (bundle == null) {
                 XposedBridge.log("[OfflineGlass][CfgDiag] provider call returned null bundle")
@@ -231,19 +375,63 @@ object HookConfigReader {
                 return@runCatching null
             }
             if (!bundle.containsKey(ConfigContract.KEY_REVISION)) return@runCatching null
-            val parsed = GlassConfig.fromBundle(bundle)
-            acceptPushedConfig(packageName, parsed,
-                revision = bundle.getLong(ConfigContract.KEY_REVISION, -1L))
-            android.util.Log.i("LiquidTabStartup", "SOURCE provider pkg=$packageName revision=" +
-                bundle.getLong(ConfigContract.KEY_REVISION, -1L))
-            XposedBridge.log(
-                "[OfflineGlass][CfgDiag] provider read for $packageName: " +
-                    "blur=${parsed.blurRadius} enabled=${parsed.enabled}",
-            )
+            val revision = bundle.getLong(ConfigContract.KEY_REVISION, -1L)
+            if (revision < 0L) return@runCatching null
+            val id = bundle.getLong(ConfigContract.KEY_PROVIDER_ENTRY, 0L)
+            val unchanged = bundle.getBoolean(ConfigContract.KEY_PROVIDER_UNCHANGED, false)
+            val parsed = if (unchanged) {
+                // A short reply must never enter fromBundle (missing settings
+                // would be interpreted as defaults). An intervening push wins.
+                if (known == null || id != known.id || revision != known.revision ||
+                    !bundle.containsKey(ConfigContract.KEY_SYSTEM_DARK) ||
+                    bundle.getBoolean(ConfigContract.KEY_SYSTEM_DARK) != known.value.systemDark)
+                    return@runCatching null
+                synchronized(this@HookConfigReader) {
+                    if (providerEntry !== known ||
+                        !committedConfigs.markRead(packageName, sequence, revision, false))
+                        return@runCatching pushedConfig(packageName)
+                }
+                known.value
+            } else {
+                if (!bundle.containsKey(ConfigContract.KEY_ENABLED)) return@runCatching null
+                GlassConfig.fromBundle(bundle).forRenderer(packageName)
+            }
+            val accepted = unchanged || synchronized(this@HookConfigReader) {
+                val committed = acceptSnapshot(packageName, parsed, false, revision, sequence, normalizedReply = true)
+                if (committed && id != 0L && revision > 0L) {
+                    providerEntry = ProviderEntry(packageName, id, revision, parsed)
+                }
+                committed
+            }
+            if (accepted && revision >= 0L) {
+                synchronized(syncWindows) {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val current = syncWindows[packageName]
+                    if (current?.callbacks == null || now - current.at >= SYNC_INTERVAL_MS) {
+                        current?.callbacks = null
+                        syncWindows[packageName] = SyncWindow(now, provider = true, startup = startup)
+                    }
+                }
+            }
+            // Per-second success logs can wake both logd and the framework
+            // logger during transitions. Keep source changes and failures.
+            if (startup || previous?.provider != true) {
+                android.util.Log.i("LiquidTabStartup", "SOURCE provider pkg=$packageName revision=$revision")
+                XposedBridge.log(
+                    "[OfflineGlass][CfgDiag] provider read for $packageName: " +
+                        "blur=${parsed.blurRadius} enabled=${parsed.enabled}",
+                )
+            }
             parsed
         }.onFailure {
             XposedBridge.log("[OfflineGlass][CfgDiag] provider call threw: $it")
         }.getOrNull()
+        if (result == null && previous?.provider == true) synchronized(syncWindows) {
+            // A failed refresh must still be able to use the ordered recovery path.
+            if (syncWindows[packageName] === previous) syncWindows.remove(packageName)
+        }
+        return result
+    }
 
     fun reportActive(context: Context, packageName: String) {
         // Deliberately no cross-package provider wake-up on HyperOS. Settings are
@@ -251,6 +439,7 @@ object HookConfigReader {
     }
 
     private fun readThroughLsposed(packageName: String, commitStartup: Boolean = false): GlassConfig? = runCatching {
+        val sequence = if (commitStartup) committedConfigs.beginRead() else 0L
         val p = io.github.offlineglass.hook.compat.XposedBridge.framework().getRemotePreferences(PREF_FILE)
         // XSharedPreferences may return an empty map without throwing when CE
         // preferences are unreadable. Such a read is not a factory-default choice.
@@ -292,7 +481,7 @@ object HookConfigReader {
         }
         val systemUi = canonicalPackage == "com.android.systemui"
         val scoped = config.copy(
-            enabled = p.getBoolean("app_$canonicalPackage", true),
+            enabled = p.getBoolean("app_$canonicalPackage", ConfigContract.defaultAppEnabled(canonicalPackage)),
             blurRadius = if (independentMaterial) config.blurRadius else global.blurRadius,
             cornerRadiusPercent = 50f,
             cornerSmoothing = if (systemUi) config.cornerSmoothing else global.cornerSmoothing,
@@ -312,7 +501,7 @@ object HookConfigReader {
             darkAlpha = if (systemUi) config.darkAlpha else global.darkAlpha,
             darkBarHighlightStrength = global.darkBarHighlightStrength,
             highlightTransparency = global.highlightTransparency,
-        ).normalized(canonicalPackage)
+        ).normalized(canonicalPackage).forRenderer(canonicalPackage)
         val value = if (canonicalPackage == io.github.offlineglass.hook.adapters.personalassistant.AssistantGlass.PACKAGE) {
             val desktop = DESKTOP_WIDGET_SETTINGS_PACKAGE
             val defaults = global.materialDefaultsFor(desktop)
@@ -324,7 +513,13 @@ object HookConfigReader {
                 .withDesktopWidgetAppearance(home.normalized(desktop))
         } else scoped
         if (commitStartup) {
-            val accepted = acceptPushedConfig(packageName, value, revision = revision)
+            // A framework mirror can be republished between two field reads.
+            // Do not release a mixed payload under the original revision.
+            if (p.getLong("revision", -1L) != revision) {
+                startupPreferenceStatus = "revision-changed-during-read"
+                return@runCatching null
+            }
+            val accepted = acceptSnapshot(packageName, value, false, revision, sequence)
             startupPreferenceStatus = "accepted=$accepted revision=$revision enabled=${value.enabled} " +
                 "detached=${value.detachedPublish} blur=${value.blurRadius} classic=${value.classicNavigation}"
         }
@@ -336,7 +531,7 @@ object HookConfigReader {
         .getOrNull()
 
     private fun readConfig(p: SharedPreferences, prefix: String, defaults: GlassConfig): GlassConfig = GlassConfig(
-        postureEffectsEnabled = p.getBoolean(GLOBAL + ConfigContract.KEY_POSTURE_EFFECTS, false),
+        postureEffectsEnabled = p.getBoolean(GLOBAL + ConfigContract.KEY_POSTURE_EFFECTS, true),
         indicatorInteractionLightEnabled = p.getBoolean(GLOBAL + ConfigContract.KEY_INDICATOR_INTERACTION_LIGHT, true),
         simplifyTabSwitch = p.getBoolean(GLOBAL + ConfigContract.KEY_SIMPLIFY_TAB_SWITCH, true),
         liquidViscosity = p.getFloat(GLOBAL + ConfigContract.KEY_LIQUID_VISCOSITY, 25f),
@@ -344,7 +539,7 @@ object HookConfigReader {
         flowHorizontalStrength = p.getFloat(GLOBAL + ConfigContract.KEY_FLOW_HORIZONTAL, 100f),
         flowVerticalStrength = p.getFloat(GLOBAL + ConfigContract.KEY_FLOW_VERTICAL, 100f),
         classicNavigation = false,
-        bottomBarIconOnly = p.getBoolean(GLOBAL + ConfigContract.KEY_BOTTOM_BAR_ICON_ONLY, true),
+        bottomBarIconOnly = p.getBoolean(GLOBAL + ConfigContract.KEY_BOTTOM_BAR_ICON_ONLY, false),
         topGradientBlurEnabled = p.getBoolean(GLOBAL + ConfigContract.KEY_TOP_GRADIENT_BLUR_ENABLED, false),
         enabled = defaults.enabled,
         themeMode = p.getInt(prefix + ConfigContract.KEY_THEME_MODE, defaults.themeMode),
@@ -405,10 +600,11 @@ object HookConfigReader {
         xhsScrollCollapse = p.getBoolean(prefix + ConfigContract.KEY_XHS_SCROLL_COLLAPSE, defaults.xhsScrollCollapse),
         feedScrollCollapse = p.getBoolean(prefix + ConfigContract.KEY_FEED_SCROLL_COLLAPSE, defaults.feedScrollCollapse),
         douyinAutoCollapse = p.getBoolean(prefix + ConfigContract.KEY_DOUYIN_AUTO_COLLAPSE, defaults.douyinAutoCollapse),
+        horizontalFeedActions = p.getBoolean(prefix + ConfigContract.KEY_HORIZONTAL_FEED_ACTIONS, defaults.horizontalFeedActions),
         douyinCollapseSeconds = p.getInt(prefix + ConfigContract.KEY_DOUYIN_COLLAPSE_SECONDS, defaults.douyinCollapseSeconds),
         xhsDetachedSearch = p.getBoolean(prefix + ConfigContract.KEY_XHS_DETACHED_SEARCH, defaults.xhsDetachedSearch),
         weiboHomeTopBar = p.getBoolean(prefix + ConfigContract.KEY_WEIBO_HOME_TOP_BAR, defaults.weiboHomeTopBar),
-        glassmioEnabled = p.getBoolean(ConfigContract.KEY_GLASSMIO, !p.contains(ConfigContract.KEY_LIQUID_GLASS_ENABLED)),
+        glassmioEnabled = p.getBoolean(ConfigContract.KEY_GLASSMIO, false),
         managerLanguage = io.github.offlineglass.config.ManagerLanguage.fromValue(
             p.getString(ConfigContract.KEY_MANAGER_LANGUAGE, null)),
         managerEnglishNavigationLabels = if (p.contains(ConfigContract.KEY_MANAGER_LANGUAGE))
@@ -417,7 +613,7 @@ object HookConfigReader {
         else p.getBoolean(GLOBAL + ConfigContract.KEY_MANAGER_ENGLISH_LABELS, false),
         tiktokPinnedTabs = p.getString(prefix + ConfigContract.KEY_TIKTOK_PINNED_TABS, defaults.tiktokPinnedTabs).orEmpty(),
         douyinPinnedTabs = p.getString(prefix + ConfigContract.KEY_DOUYIN_PINNED_TABS, defaults.douyinPinnedTabs).orEmpty(),
-        tiktokTallVideoFill = p.getBoolean(prefix + ConfigContract.KEY_TIKTOK_TALL_VIDEO_FILL, defaults.tiktokTallVideoFill),
+        tallVideoFill = p.getBoolean(prefix + ConfigContract.KEY_TALL_VIDEO_FILL, defaults.tallVideoFill),
         customAccentEnabled = p.getBoolean(prefix + ConfigContract.KEY_CUSTOM_ACCENT_ENABLED, defaults.customAccentEnabled),
         customAccentColor = p.getInt(prefix + ConfigContract.KEY_CUSTOM_ACCENT_COLOR, defaults.customAccentColor),
         showChannel = p.getBoolean(prefix + ConfigContract.KEY_SHOW_CHANNEL, defaults.showChannel),
@@ -428,7 +624,8 @@ object HookConfigReader {
         shortVideoBarOpacity = p.getFloat(prefix + ConfigContract.KEY_SHORT_VIDEO_BAR_OPACITY, defaults.shortVideoBarOpacity),
         shortVideoBarCustom = p.getBoolean(prefix + ConfigContract.KEY_SHORT_VIDEO_BAR_CUSTOM, defaults.shortVideoBarCustom),
         spotifyProgressFill = p.getBoolean(prefix + ConfigContract.KEY_SPOTIFY_PROGRESS_FILL, defaults.spotifyProgressFill),
-        wechatDetachedFoldButton = p.getBoolean(prefix + ConfigContract.KEY_WECHAT_DETACHED_FOLD_BUTTON, defaults.wechatDetachedFoldButton),
+        wechatShortcut = p.getInt(prefix + ConfigContract.KEY_WECHAT_SHORTCUT,
+            if (p.getBoolean(prefix + ConfigContract.KEY_WECHAT_DETACHED_FOLD_BUTTON, false)) WeChatShortcut.RETURN_TOP else defaults.wechatShortcut),
         wechatRebuildMenu = p.getBoolean(prefix + ConfigContract.KEY_WECHAT_REBUILD_MENU, defaults.wechatRebuildMenu),
         wechatSecondaryUi = p.getBoolean(prefix + ConfigContract.KEY_WECHAT_SECONDARY_UI, defaults.wechatSecondaryUi),
         appleMusicClassicAccent = p.getBoolean(prefix + ConfigContract.KEY_APPLE_MUSIC_CLASSIC_ACCENT, defaults.appleMusicClassicAccent),
@@ -448,5 +645,7 @@ object HookConfigReader {
     private const val QQ_PACKAGE = "com.tencent.mobileqq"
     private const val PREF_FILE = "offline_glass"
     private const val GLOBAL = "glass_"
+    private const val FIRST_POLL_MS = 1_000L
+    private const val SYNC_INTERVAL_MS = 5_000L
     private const val PROVIDER_FAILURE_BACKOFF_MS = 5_000L
 }

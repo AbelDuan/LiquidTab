@@ -15,6 +15,8 @@ internal object TiebaNativeTabAnimation {
     private val animationUntil = WeakHashMap<ViewGroup, Long>()
     internal data class IconResources(var idle: Int = 0, var selected: Int = 0, var skin: Int = 0)
     private val icons = WeakHashMap<View, IconResources>()
+    var resourceRevision = 0L
+        private set
     private var skinDrawable: java.lang.reflect.Method? = null
     private var skinColor: java.lang.reflect.Method? = null
 
@@ -71,6 +73,7 @@ internal object TiebaNativeTabAnimation {
                         if (param.hasThrowable()) return
                         val view = param.thisObject as? View ?: return
                         update(icons.getOrPut(view) { IconResources() }, param.args[0] as Int)
+                        resourceRevision++
                     }
                 })
             }

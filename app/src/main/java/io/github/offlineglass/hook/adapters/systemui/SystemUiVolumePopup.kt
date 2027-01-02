@@ -15,8 +15,10 @@ internal object SystemUiVolumePopup {
     private val buttons = WeakHashMap<View, Metrics>()
     private var dimensions: List<Method> = emptyList()
     private val ratio = ThreadLocal<Float>()
-    private class Request(val args: IntArray, val ratio: Float)
+    private class Request(val args: IntArray, var ratio: Float)
     private val requests = WeakHashMap<View, MutableMap<Method, Request>>()
+    private val platformRequests = WeakHashMap<android.view.Window, Int>()
+    private val platformRoots = WeakHashMap<View, Boolean>()
     private class BlurStep(var target: Int = -1, var pixel: Int = -1, var phase: Int = -1)
     private val blurSteps = WeakHashMap<View, BlurStep>()
     private var replay = false
@@ -33,6 +35,7 @@ internal object SystemUiVolumePopup {
             View::class.java, Float::class.javaPrimitiveType, Float::class.javaPrimitiveType)
         val handle = XposedBridge.framework().hook(animate)
             .setExceptionMode(io.github.libxposed.api.XposedInterface.ExceptionMode.PASSTHROUGH).intercept { chain ->
+                if (SystemUiGlass.config?.controlsVolume != true) return@intercept chain.proceed()
                 val view = chain.args[0] as? View ?: return@intercept chain.proceed()
                 val progress = (chain.args[1] as Float).coerceIn(0f, 1f)
                 val target = targetPx()
@@ -41,15 +44,14 @@ internal object SystemUiVolumePopup {
                 // Preserve its endpoint cleanup even when the configured radius is zero.
                 val phase = (if ((chain.args[2] as Float) != 0f) 3 else 0) +
                     when (progress) { 0f -> 0; 1f -> 2; else -> 1 }
-                val step = if (SystemUiGlass.enabled(SystemUiScope.Mode.POPUP) && SystemUiBlur.activeMaximum > 0)
-                    blurSteps.getOrPut(view) { BlurStep() } else null
-                if (step != null && progress > 0f && progress < 1f && step.pixel == pixel &&
+                val step = blurSteps.getOrPut(view) { BlurStep() }
+                if (progress > 0f && progress < 1f && step.pixel == pixel &&
                     step.phase == phase && step.target == target) return@intercept null
                 val previous = ratio.get()
                 ratio.set(progress)
                 try {
                     chain.proceed().also {
-                        if (step != null) { step.pixel = pixel; step.phase = phase; step.target = target }
+                        step.pixel = pixel; step.phase = phase; step.target = target
                     }
                 } finally { if (previous == null) ratio.remove() else ratio.set(previous) }
             }
@@ -74,7 +76,7 @@ internal object SystemUiVolumePopup {
     fun radius(view: View): Float? {
         val native = buttons[view] ?: return null
         val config = SystemUiGlass.config ?: return null
-        if (!config.enabled || view.width <= 0 || view.height <= 0) return null
+        if (!config.controlsVolume || view.width <= 0 || view.height <= 0) return null
         val half = minOf(view.width, view.height) * .5f
         val collapsed = ((view.width - view.height).toFloat() / native.gap).coerceIn(0f, 1f)
         val scaled = (native.radius * config.systemUiShadeCornerPercent / 100f).coerceIn(0f, half)
@@ -89,36 +91,70 @@ internal object SystemUiVolumePopup {
         return true
     }
 
-    fun targetPx(): Int = (SystemUiBlur.activeMaximum * SystemUiBlur.fraction(SystemUiGlass.config)).roundToInt()
+    fun targetPx(): Int = SystemUiBlurPolicy.scaledRadius(volumeBlurMaximum(SystemUiBlur.activeMaximum),
+        SystemUiGlass.config?.systemUiVolumeBlurFraction ?: 1f)
 
-    private fun adjusted(args: IntArray, progress: Float): IntArray {
-        if (!SystemUiGlass.enabled(SystemUiScope.Mode.POPUP) || SystemUiBlur.activeMaximum <= 0) return args
-        val value = (targetPx() * progress).roundToInt()
+    // Apply a local filter only if neither the decor nor the expanded plate
+    // already has a native blur owner. Avoid a second pass during animation.
+    fun localBlurPx(view: View): Float {
+        val root = view.rootView
+        return if (requests.containsKey(root) || requests.containsKey(view) || platformRoots.containsKey(root))
+            0f else targetPx().toFloat()
+    }
+
+    fun platformRadius(window: android.view.Window, values: Array<Any?>) {
+        if (replay) return
+        val native = values[0] as Int
+        platformRequests[window] = native
+        window.peekDecorView()?.let { platformRoots[it] = true }
+        values[0] = SystemUiBlurPolicy.volumePlatformRadius(native, targetPx())
+    }
+
+    private fun applyRadius(request: Request, values: Array<Any?>) {
+        val value = (targetPx() * request.ratio).roundToInt()
         lastBlur = value
-        return IntArray(args.size) { if (args[it] > 0) value else 0 }
+        for (i in values.indices) values[i] = if (request.args[i] > 0) value else 0
     }
 
     fun windowRadius(view: View, method: Method, values: Array<Any?>) {
-        if (replay) return
-        if (ratio.get() == null) blurSteps.remove(view)
-        val args = IntArray(values.size) { values[it] as Int }
-        val progress = ratio.get() ?: 1f
-        requests.getOrPut(view) { mutableMapOf() }[method] = Request(args, progress)
-        val effective = adjusted(args, progress)
-        for (i in effective.indices) values[i] = effective[i]
+        if (replay || SystemUiGlass.config?.controlsVolume != true) return
+        val progress = ratio.get()
+        if (progress == null) blurSteps.remove(view)
+        val request = requests.getOrPut(view) { mutableMapOf() }
+            .getOrPut(method) { Request(IntArray(values.size), 1f) }
+        request.ratio = progress ?: 1f
+        for (i in values.indices) request.args[i] = values[i] as Int
+        applyRadius(request, values)
     }
 
-    fun configChanged() {
+    fun configChanged(geometry: Boolean = true) {
         blurSteps.clear()
         replay = true
         try {
+            platformRequests.forEach { (window, original) ->
+                if (window.peekDecorView()?.isAttachedToWindow == true) runCatching {
+                    window.setBackgroundBlurRadius(if (SystemUiGlass.config?.controlsVolume == true)
+                        SystemUiBlurPolicy.volumePlatformRadius(original, targetPx()) else original)
+                }.onFailure { SystemUiGlass.diagnostic("volume window blur: ${it.message}") }
+            }
             requests.forEach { (view, methods) ->
                 if (view.isAttachedToWindow) methods.forEach { (method, req) ->
-                    method.invoke(view, *adjusted(req.args, req.ratio).toTypedArray())
+                    runCatching {
+                        val values = Array<Any?>(req.args.size) { req.args[it] }
+                        if (SystemUiGlass.config?.controlsVolume == true) applyRadius(req, values)
+                        method.invoke(view, *values)
+                    }.onFailure { SystemUiGlass.diagnostic("volume blur restore: ${it.message}") }
                 }
             }
-        } finally { replay = false }
-        buttons.keys.forEach { it.invalidateOutline(); it.invalidate() }
+        } finally {
+            replay = false
+            if (SystemUiGlass.config?.controlsVolume != true) {
+                requests.clear()
+                platformRequests.clear()
+                platformRoots.clear()
+            }
+        }
+        if (geometry) buttons.keys.forEach { it.invalidateOutline(); it.invalidate() }
     }
 
     fun status() = "popupBlur=${lastBlur}/${targetPx()} popupShape=" + buttons.keys

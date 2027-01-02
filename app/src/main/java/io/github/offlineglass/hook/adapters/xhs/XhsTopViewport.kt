@@ -14,11 +14,60 @@ internal class XhsTopViewport {
     private val padding = LinkedHashMap<ViewGroup, Padding>()
     private var targets = emptyList<View>()
     private var lists = emptyList<ViewGroup>()
+    private var pager: ViewGroup? = null
+    private val channels = LinkedHashMap<View, ViewGroup?>()
+    private var checkPages = true
+
+    fun layoutChanged() { checkPages = true }
+
+    // Each Explore page has its own refresh container. Ordinary channels and live
+    // use a plain RecyclerView. Never descend into cards or the panel's list.
+    private fun channelList(page: View): ViewGroup? {
+        var remaining = 64
+        var match: ViewGroup? = null
+        fun visit(view: View, depth: Int): Boolean {
+            if (--remaining < 0 || depth > 10) return false
+            if (view !is ViewGroup || XhsTopBinding.isRecycler(view)) return true
+            if (generateSequence(view.javaClass as Class<*>?) { it.superclass }
+                    .any { it.name == "androidx.swiperefreshlayout.widget.SwipeRefreshLayout" }) {
+                for (index in 0 until view.childCount) {
+                    val child = view.getChildAt(index) as? ViewGroup ?: continue
+                    if (!XhsTopBinding.isRecycler(child)) continue
+                    if (match != null) return false
+                    match = child
+                }
+                return true
+            }
+            for (index in 0 until view.childCount) if (!visit(view.getChildAt(index), depth + 1)) return false
+            return true
+        }
+        return if (visit(page, 0)) match else null
+    }
+
+    private fun updatePages() {
+        if (!checkPages) return
+        checkPages = false
+        val owner = pager?.takeIf { it.isAttachedToWindow }
+        channels.keys.removeAll { owner == null || it.parent !== owner }
+        if (owner != null) for (index in 0 until owner.childCount) {
+            val page = owner.getChildAt(index)
+            if (channels[page]?.isAttachedToWindow != true) channels[page] = channelList(page)
+        }
+        val iterator = padding.entries.iterator()
+        while (iterator.hasNext()) {
+            val (view, saved) = iterator.next()
+            if (view !in lists && view !in channels.values) {
+                restorePadding(view, saved)
+                iterator.remove()
+            }
+        }
+    }
     private data class Constraints(val top: java.lang.reflect.Field, val below: java.lang.reflect.Field)
     private val constraints = HashMap<Class<*>, Constraints?>()
     fun discover(root: ViewGroup) {
         val found = ArrayList<View>()
         val scrolling = ArrayList<ViewGroup>()
+        var explore: ViewGroup? = null
         fun walk(view: View) {
             if (view is io.github.offlineglass.hook.adapters.AdapterOwnedOverlay || view is io.github.offlineglass.hook.GlassHostLayout) return
             when (view.javaClass.name) {
@@ -26,6 +75,10 @@ internal class XhsTopViewport {
                     XhsTopBinding.find(view) { it.javaClass.name == "androidx.coordinatorlayout.widget.CoordinatorLayout" }
                         ?.let(found::add)
                 "com.xingin.xhs.homepage.followfeed.page.feed.BiserialFollowView" -> found.add(view)
+                "com.xingin.xhs.homepage.homechannel.viewpager.ExploreViewPager" -> {
+                    explore = view as? ViewGroup
+                    return
+                }
                 "com.xingin.xhs.homepage.explorefeed.mainfeed.view.FeedRecyclerView",
                 "com.xingin.xhs.homepage.followfeed.widgets.view.FollowFeedRecyclerView" ->
                     (view as? ViewGroup)?.let(scrolling::add)
@@ -34,6 +87,9 @@ internal class XhsTopViewport {
                 for (i in 0 until view.childCount) walk(view.getChildAt(i))
         }
         walk(root); targets = found; lists = scrolling
+        pager = explore
+        channels.clear()
+        checkPages = true
     }
     fun update(headerBottom: Int) {
         for (view in targets) {
@@ -57,12 +113,19 @@ internal class XhsTopViewport {
             }
             if (changed) view.layoutParams = lp
         }
-        for (list in lists) {
-            val saved = padding.getOrPut(list) { Padding(list.paddingTop, list.clipToPadding) }
-            val top = saved.top + headerBottom
-            if (list.paddingTop != top) list.setPadding(list.paddingLeft, top, list.paddingRight, list.paddingBottom)
-            if (list.clipToPadding) list.clipToPadding = false
-        }
+        updatePages()
+        for (list in lists) applyInset(list, headerBottom)
+        for (list in channels.values) if (list != null) applyInset(list, headerBottom)
+    }
+    private fun applyInset(list: ViewGroup, headerBottom: Int) {
+        if (!list.isAttachedToWindow) return
+        val saved = padding.getOrPut(list) { Padding(list.paddingTop, list.clipToPadding) }
+        XhsFeedInset.apply(list, saved.top + headerBottom)
+        if (list.clipToPadding) list.clipToPadding = false
+    }
+    private fun restorePadding(view: ViewGroup, saved: Padding) {
+        view.setPadding(view.paddingLeft, saved.top, view.paddingRight, view.paddingBottom)
+        view.clipToPadding = saved.clip
     }
     fun restore() {
         layouts.forEach { (view, saved) ->
@@ -76,7 +139,9 @@ internal class XhsTopViewport {
             view.layoutParams = params
         }
         layouts.clear()
-        padding.forEach { (v, p) -> v.setPadding(v.paddingLeft, p.top, v.paddingRight, v.paddingBottom); v.clipToPadding = p.clip }
+        padding.forEach(::restorePadding)
+        channels.clear()
+        checkPages = true
         padding.clear()
     }
 }

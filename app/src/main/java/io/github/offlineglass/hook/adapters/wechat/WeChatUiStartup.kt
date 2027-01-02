@@ -126,6 +126,7 @@ internal object WeChatUiStartup {
             } else {
                 // These binders check the page type and reuse existing instances.
                 recoverOwner(activity.javaClass, activity.classLoader)
+                attempt("subscription timeline") { WeChatSubscriptionBar.bind(activity) }
                 attempt("details") { WeChatFriendProfile.bindExisting(activity) }
                 attempt("moments") { WeChatMomentsTopGradient.bindExisting(activity) }
                 attempt("standalone chat") { WeChatChatRecovery.standalone(activity, window) }

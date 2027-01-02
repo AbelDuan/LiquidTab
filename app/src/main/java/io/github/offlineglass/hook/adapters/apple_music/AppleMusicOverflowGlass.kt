@@ -44,6 +44,7 @@ internal class AppleMusicOverflowGlass(private val context: Context) {
     private var menuRenderer: AppleMusicOverflowMenu? = null
     private val searchGlass = AppleMusicSearchGlass(context)
     private val detailsToolbar = AppleMusicLibraryDetailsToolbar(context, this)
+    val libraryDetailsScene get() = detailsToolbar.liveScene
     private val overflowMenu get() = checkNotNull(menuRenderer)
     private val resources = context.resources
     private val packageName = targetSpec.packageName
@@ -51,6 +52,9 @@ internal class AppleMusicOverflowGlass(private val context: Context) {
     private val contentId = id("content_container")
     private val backdropId = id("blur_target")
     private val navId = id("bottom_nav_view")
+    private val coordinatorId = id("player_coordinator")
+    private val sheetId = id("player_sheet_container")
+    private var playerCovered = false
     private val fragmentTag = id("fragment_container_view_tag")
     private val nativeBlurId = id("option_button_blur")
     private val appBarId = id("floating_app_bar_container")
@@ -305,6 +309,25 @@ internal class AppleMusicOverflowGlass(private val context: Context) {
         val now = SystemClock.uptimeMillis()
         val liveContent = content ?: sourceContent?.takeIf { glassEnabled && it.isAttachedToWindow }
         if (sourceContent !== liveContent || scope?.isAttachedToWindow != true && liveContent != null) setScope(liveContent)
+        val covered = glassEnabled && liveContent?.playerCoversToolbar(coordinatorId, sheetId) == true
+        if (playerCovered != covered) {
+            playerCovered = covered
+            detailsToolbar.setPlayerCovered(covered)
+            if (covered) {
+                panelOccluded = true
+                panel?.visibility = View.INVISIBLE
+                panelAmbient?.refresh(bottom.isDarkGlass(), 0f)
+                overflowMenu.update(null, null, null)
+            } else {
+                panelOccluded = false
+                restorePanelScene = true
+                detailsLayoutChanged = true
+                verifyBinding = true
+                retry()
+            }
+        }
+        // Keep the native drawing masks in place behind the moving sheet.
+        if (covered) return
         if (glassEnabled) searchGlass.update(bottom.rootView, bottom) else searchGlass.clear()
         val tabHost = scope
         val detailsActive = if (glassEnabled && tabHost != null) {
@@ -648,6 +671,7 @@ internal class AppleMusicOverflowGlass(private val context: Context) {
         if (button == null) {
             clearOpticalScene()
             val glass = panel
+            if (!panelVisible && !panelRetiring && glass?.visibility != View.VISIBLE && libraryPlaylist == null) return
             if (glass == null || handedOff || glass.visibility != View.VISIBLE) {
                 glass?.animate()?.cancel()
                 finishPanelExit()
@@ -740,13 +764,14 @@ internal class AppleMusicOverflowGlass(private val context: Context) {
     private fun finishPanelExit() {
         clearLibraryPair()
         panelVisible = false
-        panelOccluded = false
+        panelOccluded = playerCovered
         pendingPageMotion = false
         panelRetiring = false
         stopPageMotion()
         panel?.let { glass ->
             glass.animate().setUpdateListener(null)
             glass.visibility = View.GONE
+            panelAmbient?.refresh(glass.isDarkGlass(), 0f)
             glass.alpha = 1f
         }
     }
@@ -942,9 +967,10 @@ internal class AppleMusicOverflowGlass(private val context: Context) {
         displayedBounds.set(screenPosition[0], screenPosition[1],
             screenPosition[0] + (glass.width * glass.scaleX).roundToInt(),
             screenPosition[1] + (glass.height * glass.scaleY).roundToInt())
-        panelOccluded = destination == searchDestination && searchGlass.overlaps(displayedBounds)
+        panelOccluded = playerCovered || destination == searchDestination && searchGlass.overlaps(displayedBounds)
         val wanted = if (panelOccluded) View.INVISIBLE else View.VISIBLE
         if (glass.visibility != wanted) glass.visibility = wanted
+        if (panelOccluded) panelAmbient?.refresh(glass.isDarkGlass(), 0f)
     }
 
     private fun movePanel(glass: GlassHostLayout, targetX: Int, targetY: Int, targetWidth: Int,

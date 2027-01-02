@@ -33,16 +33,48 @@ internal object SystemUiMediaCardCorners {
         private val device = WeakReference(device)
         private var nativeLeft = device.left
         private var nativeTop = device.top
-        private var coverGlasmio = false
         private var appliedCoverRadius: Float? = null
         private var nativeCoverOutline: ViewOutlineProvider? = null
         private val wideOutline = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
                 val radius = appliedCoverRadius ?: return
                 if (view.width <= 0 || view.height <= 0) return
-                outline.setPath(SystemUiGlassCurve.contour(view.width.toFloat(), view.height.toFloat(), radius, slider = true, glasmio = coverGlasmio))
+                outline.setPath(SystemUiGlasmioCurve.contour(view.width.toFloat(), view.height.toFloat(), radius))
             }
         }
+        // The plugin deliberately hides the cover (and may retain its previous bitmap)
+        // when metadata is null. Display the plugin's own placeholder independently,
+        // without exposing stale artwork or changing click and expansion semantics.
+        private var emptyCover: Drawable? = null
+        private var emptyCoverShown = false
+        private val emptyState = WeakReference((0 until root.childCount).map { root.getChildAt(it) }
+            .singleOrNull { it is TextView && named(it, "empty_state") })
+
+        fun updateEmptyCover() {
+            val panel = host.get() ?: return
+            val image = cover.get()
+            val empty = emptyState.get()
+            if (appliedCoverRadius == null || image == null || image.parent !== panel ||
+                image.visibility != View.INVISIBLE || empty?.parent !== panel || empty.visibility != View.VISIBLE ||
+                image.width <= 0 || image.height <= 0 || !panel.isAttachedToWindow) {
+                if (emptyCoverShown) {
+                    emptyCover?.let { panel.overlay.remove(it) }
+                    emptyCoverShown = false
+                }
+                return
+            }
+            val placeholder = emptyCover ?: runCatching {
+                val id = panel.resources.getIdentifier("miplay_cover_default", "drawable", PLUGIN)
+                if (id == 0) return
+                panel.resources.getDrawable(id, panel.context.theme).mutate()
+            }.getOrNull()?.also { emptyCover = it } ?: return
+            placeholder.setBounds(image.left, image.top, image.right, image.bottom)
+            if (!emptyCoverShown) {
+                panel.overlay.add(placeholder)
+                emptyCoverShown = true
+            }
+        }
+
         private var stockCoverBackground: Drawable? = null
         private var wideCoverBackground: Drawable? = null
         var expandedMetrics = ControlCenterExpandedCardMetrics.read(root.resources)
@@ -99,7 +131,7 @@ internal object SystemUiMediaCardCorners {
         }
 
         fun layoutWide() {
-            if (!wide) return
+            if (!wide) return updateEmptyCover()
             val root = host.get() ?: return
             val geometry = metrics.wideLayout(root.width, root.height) ?: return
             place(root, cover.get(), geometry.inset, geometry.inset)
@@ -138,6 +170,7 @@ internal object SystemUiMediaCardCorners {
         }
 
         fun update(restore: Boolean = false) {
+            if (SystemUiGlass.config?.controlsShade != true && appliedCoverRadius == null && !wide) return
             val root = host.get() ?: return
             val output = device.get()?.takeIf { it.parent === root } ?: return
             val artwork = cover.get()?.takeIf { it.parent === root } ?: return
@@ -153,12 +186,11 @@ internal object SystemUiMediaCardCorners {
                 artwork.outlineProvider = nativeCoverOutline
                 nativeCoverOutline = null
             }
-            val glasmio = continuous && SystemUiGlass.config?.systemUiGlasmioCurve == true
-            if (appliedCoverRadius != artworkRadius || coverGlasmio != glasmio) {
-                coverGlasmio = glasmio
+            if (appliedCoverRadius != artworkRadius) {
                 appliedCoverRadius = artworkRadius
                 artwork.invalidateOutline()
             }
+            updateEmptyCover()
             if (output.width <= 0 || output.height <= 0) return
             val inset = radius?.let(metrics::deviceCenterInset)
             val left = if (inset == null) nativeLeft else if (root.layoutDirection == View.LAYOUT_DIRECTION_RTL)
@@ -172,7 +204,7 @@ internal object SystemUiMediaCardCorners {
 
     fun limit(view: View): Float? {
         val entry = entries[view] ?: return null
-        if (SystemUiGlass.config?.enabled != true || !view.isAttachedToWindow ||
+        if (SystemUiGlass.config?.controlsShade != true || !view.isAttachedToWindow ||
             view.width <= 0 || view.height <= 0 || SystemUiScope.mainPanel(view) == null) return null
         return expandedMetrics(view)?.maxRadius(view.width.toFloat(), view.height.toFloat())
             ?: entry.metrics.maxRadius(view.width.toFloat(), view.height.toFloat(), entry.wide)
@@ -186,7 +218,11 @@ internal object SystemUiMediaCardCorners {
     fun setWide(view: View, wide: Boolean) = entries[view]?.setWide(wide) == true
 
     fun refresh() {
-        entries.values.toList().forEach { it.update() }
+        val enabled = SystemUiGlass.config?.controlsShade == true
+        entries.values.toList().forEach {
+            if (!enabled) it.setWide(false)
+            it.update()
+        }
     }
 
     fun install(holder: Class<*>, handles: MutableList<XC_MethodHook.Unhook>) {
@@ -237,6 +273,18 @@ internal object SystemUiMediaCardCorners {
                     entry.update()
                 }
             })
+            // Also handle a metadata change with no change in panel bounds.
+            runCatching {
+                val metadata = loader.loadClass("miui.systemui.controlcenter.media.MediaPlayerMetaData")
+                val bindMedia = SystemUiMemberContract.unique(holder, "updateMetaData", Void.TYPE, metadata)
+                hooks += XposedBridge.hookMethod(bindMedia, object : XC_MethodHook() {
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        if (p.hasThrowable()) return
+                        val panel = roots[p.thisObject]?.get() ?: return
+                        entries[panel]?.updateEmptyCover()
+                    }
+                })
+            }.onFailure { SystemUiGlass.diagnostic("media empty cover: ${it.javaClass.simpleName}") }
             hooks += XposedBridge.hookMethod(coverRadius, object : XC_MethodHook() {
                 override fun afterHookedMethod(p: MethodHookParam) {
                     if (p.hasThrowable()) return

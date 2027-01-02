@@ -22,13 +22,6 @@ internal object ControlCenterLayout {
         return key.substringBefore(':') + ":" + resolved
     }
 
-    fun usesSliderCurve(key: String): Boolean =
-        key == "brightness" || key == "volume" || key == "media" || key.startsWith(ControlCenterStack.PREFIX) ||
-            usesSliderCardCurve(key)
-
-    fun usesSliderCardCurve(key: String): Boolean =
-        key == "fusion" || isNetworkCard(key) || ControlCenterStack.isDetailCornerGroup(key)
-
     fun isNetworkCard(key: String) = key == "card:wifi" || key == "card:cell"
 
     // Use the native grid spans, which stay stable when spacing, alignment or
@@ -396,15 +389,6 @@ internal object ControlCenterLayout {
         val devicesKey = deviceStack.stacks.single().key
         check(deviceStack.stackedKeys == setOf("fusion", first.key))
         check(ControlCenterArrangement.decode(deviceStack.encode()) == deviceStack)
-        for (source in listOf(staging, deviceStack)) {
-            val off = checkNotNull(source.withoutDeviceCenter())
-            check(off.visible.none { it.key == "fusion" } && "fusion" !in off.stackedKeys)
-            check(off.visible.any { it.key == first.key })
-            check(off.withoutDeviceCenter() == off)
-            val restored = checkNotNull(off.forStorage())
-            check(restored.visible.any { it.key == "fusion" })
-            check(ControlCenterArrangement.decode(restored.encode()) == restored)
-        }
         val twoGroups = checkNotNull(deviceStack.stackWith(other.key, "tile:stack_test_0"))
         val targetKey = twoGroups.stacks.single { it.key != devicesKey }.key
         val combined = checkNotNull(twoGroups.stackWith(devicesKey, targetKey))
@@ -478,4 +462,3 @@ internal object ControlCenterLayout {
     }
 
 }
-

@@ -25,6 +25,8 @@ internal class TaobaoBadge {
     private var cachedRoot: WeakReference<View>? = null
     private var cachedBadge: WeakReference<TextView>? = null
     private var lastValidLayoutAt = 0L
+    private val nativeRect = RectF() // UI only
+    private val drawRect = RectF() // guarded by draw()
     private val countPattern = Regex("\\d{1,3}\\+?")
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFFF5000.toInt()
@@ -67,7 +69,7 @@ internal class TaobaoBadge {
             current = current.parent as? View ?: return unavailable(now)
         }
         val inset = 1.5f * density / sourceScale
-        val nativeRect = RectF(
+        nativeRect.set(
             x - inset, y - inset, x + badge.width + inset, y + badge.height + inset,
         )
         val centerX = dx + nativeRect.centerX() * scale
@@ -92,7 +94,8 @@ internal class TaobaoBadge {
 
     @Synchronized fun draw(canvas: Canvas, contentScale: Float, minTop: Float) {
         val state = snapshot ?: return
-        val rect = RectF(state.centerX - state.halfWidth, state.centerY - state.halfHeight,
+        val rect = drawRect
+        rect.set(state.centerX - state.halfWidth, state.centerY - state.halfHeight,
             state.centerX + state.halfWidth, state.centerY + state.halfHeight)
         val saved = canvas.save()
         if (rect.top < minTop) canvas.translate(0f, minTop - rect.top)

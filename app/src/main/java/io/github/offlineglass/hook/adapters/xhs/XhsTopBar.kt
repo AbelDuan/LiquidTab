@@ -87,6 +87,7 @@ internal object XhsTopBar {
     }
     private class TabInk(context: Context) : LinearLayout(context) {
         private val channelMeasure = io.github.offlineglass.hook.topbar.TopBarTabMeasure()
+        private val measuredTitles = ArrayList<String>()
         private var tabLayout: io.github.offlineglass.hook.topbar.TopBarTabLayout? = null
         var material: GlassHostLayout? = null
             set(value) {
@@ -95,10 +96,15 @@ internal object XhsTopBar {
             }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val labels = (0 until childCount).map { getChildAt(it) as TextView }
+            measuredTitles.clear()
+            var textPx = 0f
+            for (i in 0 until childCount) {
+                val label = getChildAt(i) as TextView
+                measuredTitles.add(label.text.toString())
+                textPx = maxOf(textPx, label.textSize)
+            }
             val density = resources.displayMetrics.density
-            val measure = channelMeasure.update(labels.map { it.text.toString() }, density,
-                labels.maxOfOrNull { it.textSize } ?: 0f)
+            val measure = channelMeasure.update(measuredTitles, density, textPx)
             if (measure == null) {
                 super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                 return
@@ -110,8 +116,8 @@ internal object XhsTopBar {
             val width = resolveSize(kotlin.math.ceil(measure.desiredWidth).toInt(), widthMeasureSpec)
             val inset = (4f * density).roundToInt()
             if (paddingLeft != inset || paddingRight != inset) setPadding(inset, paddingTop, inset, paddingBottom)
-            labels.forEachIndexed { index, label ->
-                val lp = label.layoutParams as LayoutParams
+            for (index in 0 until childCount) {
+                val lp = getChildAt(index).layoutParams as LayoutParams
                 lp.width = measure.slotPixels(index, width, inset.toFloat()).coerceAtLeast(1)
             }
             super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightMeasureSpec)
@@ -142,15 +148,17 @@ internal object XhsTopBar {
         private val foregroundUpdate = Runnable { if (!stopped) recoverForegroundMaterial() }
         private fun foreground(): Boolean = activity.hasWindowFocus() && root.windowVisibility == View.VISIBLE &&
             overlay.isShown && nativeTabs.isShown && config.enabled
-        private fun recoverForegroundMaterial() {
+        private fun recoverForegroundMaterial(scannedThisFrame: Boolean = false) {
             val active = foreground()
             if (!active) {
                 settledRecovery?.let(root::removeCallbacks); settledRecovery = null
             }
             if (!foregroundEpoch.update(active, topHosts.isNotEmpty())) return
             val epoch = foregroundEpoch.generation()
-            scanAt = 0L
-            scanDirty = true
+            if (!scannedThisFrame) {
+                scanAt = 0L
+                scanDirty = true
+            }
             fun refresh(host: GlassHostLayout) {
                 if (!host.isAttachedToWindow) return
                 // Rebuild all derived GPU state, not only the View's display
@@ -216,7 +224,10 @@ internal object XhsTopBar {
         var night = false
         var channelPendingUntil = 0L
         private var scanDirty = true
-        val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { scanDirty = true }
+        val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+            scanDirty = true
+            viewport.layoutChanged()
+        }
         val left = Action(activity, 0) { openSidebar() }
         // 顶栏的放大镜是模块自己画的键，点击应直接走应用自己的路由入口；
         // 原生那个搜索视图只是布局细节（还可能被 XhsSearchChrome 隐藏），
@@ -272,14 +283,69 @@ internal object XhsTopBar {
         fun channelSheet(): ViewGroup? {
             return XhsTopBinding.sheet(root, panel)
         }
+        private var backSheet: ViewGroup? = null
+        private var backKeys: XC_MethodHook.Unhook? = null
+        private var legacyBack: XC_MethodHook.Unhook? = null
+        private fun dismissSheet() {
+            val sheet = backSheet ?: return
+            if (sheet === channelSheet() && !channelMotion.closing) click(XhsTopBinding.spacer(sheet))
+        }
+        private val dismissChannel = android.window.OnBackInvokedCallback {
+            dismissSheet()
+        }
+        // The native home activity can handle the legacy back key before the
+        // window dispatcher. Consume the key pair only for this sheet's window.
+        private val sheetBack = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                if (param.thisObject !== activity || backSheet == null || !activity.hasWindowFocus() ||
+                    backSheet !== channelSheet()) return
+                val event = param.args.firstOrNull() as? android.view.KeyEvent
+                if (event == null) {
+                    param.result = null
+                    dismissSheet()
+                } else if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+                    param.result = true
+                    if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled) dismissSheet()
+                }
+            }
+        }
+        private val sheetDetach = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                if (backSheet === v) bindChannelBack(null)
+            }
+        }
+        private fun bindChannelBack(sheet: ViewGroup?) {
+            if (backSheet === sheet) return
+            val dispatcher = activity.onBackInvokedDispatcher
+            backSheet?.let {
+                it.removeOnAttachStateChangeListener(sheetDetach)
+                dispatcher.unregisterOnBackInvokedCallback(dismissChannel)
+                backKeys?.unhook()
+                legacyBack?.unhook()
+                backKeys = null
+                legacyBack = null
+            }
+            backSheet = sheet
+            if (sheet != null) {
+                sheet.addOnAttachStateChangeListener(sheetDetach)
+                backKeys = runCatching { XposedBridge.hookMethod(
+                    activity.javaClass.getMethod("dispatchKeyEvent", android.view.KeyEvent::class.java), sheetBack)
+                }.getOrNull()
+                legacyBack = runCatching { XposedBridge.hookMethod(
+                    activity.javaClass.getMethod("onBackPressed"), sheetBack)
+                }.getOrNull()
+                dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, dismissChannel)
+            }
+        }
         fun toggleChannel() {
             val now = SystemClock.uptimeMillis()
             if (now < channelPendingUntil) return
             channelPendingUntil = now + 350L
             val sheet = channelSheet()
             if (sheet != null) {
-                // x8d.b case19 installs this click as t6d.r.v0(): native close,
-                // animation, detach and channel controller cleanup stay together.
+                // The native spacer click closes the sheet, animates it and cleans up the controller.
                 click(XhsTopBinding.spacer(sheet))
             } else click(channelSource)
             scanAt = 0L
@@ -376,11 +442,37 @@ internal object XhsTopBar {
             viewport.discover(root)
             refreshIndicator.discover(root)
             ready = nativeCells.size == 3 && searchSource != null
+            if (initialLayoutHandled) return
+            if (ready) finishInitialLayoutWatch()
+            else if (initialLayoutOwner == null && config.enabled) {
+                // Watch only the native header. Hiding our own empty overlay can also
+                // cause a global layout before the channel cells or search icon exist.
+                initialLayoutOwner = (nativeTabs.parent as? View ?: nativeTabs).also {
+                    it.addOnLayoutChangeListener(initialLayoutListener)
+                }
+            }
+        }
+        private var initialLayoutOwner: View? = null
+        private var initialLayoutHandled = false
+        private var retryInitialScan = false
+        private val initialLayoutListener = View.OnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            if (view === initialLayoutOwner && !stopped && config.enabled &&
+                root.windowVisibility == View.VISIBLE && nativeTabs.isShown && nativeTabs.width > 0 &&
+                nativeTabs.height > 0 && nativeTabs.childCount > 0) {
+                finishInitialLayoutWatch()
+                retryInitialScan = true
+            }
+        }
+        private fun finishInitialLayoutWatch() {
+            initialLayoutOwner?.removeOnLayoutChangeListener(initialLayoutListener)
+            initialLayoutOwner = null
+            initialLayoutHandled = true
+            retryInitialScan = false
         }
         fun ensureHosts() {
             if (topHosts.isNotEmpty()) return
             repeat(4) { role ->
-                val host = XhsTopMaterial.create(activity, config, root, backdrop, if (role == 1) 3 else 1,
+                val host = XhsTopMaterial.create(activity, config, root, { backdrop.views() }, if (role == 1) 3 else 1,
                     selected = { if (role == 1) selection.coerceAtLeast(0) else 0 },
                     onSelect = if (role == 1) { index ->
                         val target = nativeCells.getOrNull(index)
@@ -394,7 +486,10 @@ internal object XhsTopBar {
                     } else null)
                 topHosts.add(host)
                 controls.mountGlass(role, host)
-                if (role == 1) tabInk.material = host
+                if (role == 1) {
+                    tabInk.material = host
+                    host.channelDrag?.externalMenu = channel
+                }
             }
         }
         override fun onPreDraw(): Boolean {
@@ -403,33 +498,46 @@ internal object XhsTopBar {
             val now = SystemClock.uptimeMillis()
             if (!configPending && now - configAt > 1000L) {
                 configPending = true; configAt = now
-                worker.execute {
+                xhsConfigWorker.execute {
                     val value = runCatching { HookConfigReader.read(activity, activity.packageName) }.getOrNull()
-                    root.post { if (!stopped && value != null && (!config.glassmioEnabled || value != config)) { config = value; root.invalidate() }; configPending = false }
+                    root.post { if (!stopped && value != null && value != config) { config = value; root.invalidate() }; configPending = false }
                 }
             }
             // Layout events are hints, not permission to rescan for every
             // layout in a native page-switch transaction.
-            val scanned = (scanDirty || !ready || panel?.isAttachedToWindow == false) && now - scanAt > 350L
+            val due = (scanDirty || !ready || panel?.isAttachedToWindow == false) && now - scanAt > 350L
+            val scanned = due || (retryInitialScan && config.enabled && nativeTabs.isShown &&
+                homeTab?.takeIf { it.isAttachedToWindow }?.isSelected != false)
+            retryInitialScan = false
             if (scanned) {
-                scanAt = now; scan()
+                if (due) scanAt = now
+                scan()
             }
             var parent = nativeTabs.parent as? View
             var visible = nativeTabs.isShown
             while (parent != null && parent !== root) { if (parent.alpha < .01f) visible = false; parent = parent.parent as? View }
             val home = homeTab?.takeIf { it.isAttachedToWindow }
             if (!config.enabled) {
+                if (initialLayoutOwner != null) finishInitialLayoutWatch()
                 overlay.visibility = View.GONE; restoreNative(); return true
             }
             if (scanned || !marketBackdrop.discovered) marketBackdrop.discover()
-            val active = visible && (home == null || home.isSelected)
+            // During a deferred tab change the native cell can be selected
+            // while the home page is still the only content on screen.
+            val homePage = nativeTabs.parent as? ViewGroup
+            val pager = homePage?.parent as? ViewGroup
+            val atHome = if (pager != null && pager.javaClass.name == "com.xingin.redview.viewpage.ExploreScrollableViewPager" &&
+                pager.width > 0 && homePage.width == pager.width && pager.scrollX % pager.width == 0)
+                pager.scrollX == homePage.left else home == null || home.isSelected
+            val active = visible && atHome
             if (!active || (!ready && topHosts.isEmpty())) {
+                bindChannelBack(null)
                 controls.resetMotion()
                 overlay.visibility = View.GONE; recoverForegroundMaterial(); return true
             }
             ensureHosts()
             overlay.visibility = View.VISIBLE
-            recoverForegroundMaterial()
+            recoverForegroundMaterial(scannedThisFrame = scanned)
             val nativeIndex = runCatching { selectedTab?.invoke(nativeTabs) as? Int }.getOrNull()
             val current = nativeIndex?.let { nativeCells.indexOf(nativeOrder.getOrNull(it)) }
             if (current != null && current in 0..2) selection = current
@@ -463,7 +571,9 @@ internal object XhsTopBar {
             val color = if (night) Color.WHITE else Color.BLACK
             left.ink = color; right.ink = color
             channel.ink = color
-            channel.expanded = channelSheet() != null
+            val sheet = channelSheet()
+            channel.expanded = sheet != null
+            bindChannelBack(sheet?.takeIf { discovery && XhsTopBinding.spacer(it)?.isEnabled == true })
             val channelWidth = if (discovery) channel.preferredWidth((root.width - dp(260)).coerceAtLeast(dp(66))) else 0
             val searchAtBottom = config.xhsDetachedSearch && bottomHosts.any { host ->
                 host.isAttachedToWindow && XhsAdapter.barLayout(host.config, host.width, host.height, d,
@@ -573,7 +683,7 @@ internal object XhsTopBar {
                 if (parent != null && body.width > 0 && body.height > 0) {
                     unclip(parent)
                     val host = surfaces.getOrPut(body) {
-                        XhsTopMaterial.create(activity, config, root, backdrop, panel = true, panelCorners = 6f).also {
+                        XhsTopMaterial.create(activity, config, root, { backdrop.views() }, panel = true, panelCorners = 6f).also {
                             parent.addView(it, parent.indexOfChild(category).coerceAtLeast(0), FrameLayout.LayoutParams(1, 1))
                             it.post { if (!stopped) { it.invalidate(); root.invalidate() } }
                         }
@@ -589,6 +699,7 @@ internal object XhsTopBar {
             root.getLocationInWindow(rootPosition)
         }
         fun restoreNative() {
+            bindChannelBack(null)
             controls.resetMotion()
             XhsTopNotifications.restore(root)
             channelMotion.restore()
@@ -643,6 +754,7 @@ internal object XhsTopBar {
         fun stop() {
             if (stopped) return
             stopped = true
+            finishInitialLayoutWatch()
             foregroundEpoch.stop()
             overlay.foregroundChanged = null
             root.removeCallbacks(foregroundUpdate)
@@ -658,7 +770,6 @@ internal object XhsTopBar {
             }
         }
     }
-    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "LiquidTab-XhsTopConfig").apply { isDaemon = true } }
     private class ChannelAction(context: Context) : View(context) {
         private val paint = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG)
         private val chevron = android.graphics.Path()

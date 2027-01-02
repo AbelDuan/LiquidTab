@@ -8,6 +8,8 @@ import android.view.ViewTreeObserver
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 import io.github.offlineglass.hook.HookConfigReader
+import io.github.offlineglass.config.GlassConfig
+import io.github.libxposed.api.XposedInterface
 import io.github.offlineglass.rendering.LiquidMotion
 import io.github.offlineglass.rendering.PostureGlass
 import java.lang.ref.WeakReference
@@ -16,6 +18,17 @@ import kotlin.math.abs
 
 /** X reply composer only. Preserve the native editor, gestures and dynamic layout. */
 internal object XReplyComposerGlass {
+    private var nextSyncAt = 0L
+
+    // Compose may draw the mask, native border and optical material separately.
+    // Keep each pass current without reserving a sync request on each draw.
+    fun snapshot(context: android.content.Context): GlassConfig {
+        val now = SystemClock.uptimeMillis()
+        if (now < nextSyncAt) HookConfigReader.cachedSnapshot(XAdapter.PACKAGE_NAME)?.let { return it }
+        nextSyncAt = now + 5_000L
+        return HookConfigReader.read(context, XAdapter.PACKAGE_NAME)
+    }
+
     private const val TAG="OfflineGlassXReply"
     private var bridge: XComposeBridge?=null
     private var activityRef: WeakReference<Activity>?=null
@@ -25,7 +38,6 @@ internal object XReplyComposerGlass {
     private data class Observed(val coordinate: WeakReference<Any>,val width: Float,val height: Float)
     private val observed=WeakHashMap<Any,Observed>()
     private val boundCoordinates=WeakHashMap<Any,WeakReference<Any>>()
-    private var scheduled=false
     private var lastError=0L
 
     fun install(bindings: XBindingResolver.Bindings) {
@@ -36,21 +48,13 @@ internal object XReplyComposerGlass {
         val stateType=surface.parameterTypes.single { it.name.startsWith("dev.chrisbanes.haze.") }
         val stateIndex=surface.parameterTypes.indices.single { surface.parameterTypes[it]==stateType }
         hook(surface,object: XC_MethodHook() {
-            override fun beforeHookedMethod(p: MethodHookParam) { p.args[stateIndex]?.let(binding::rememberReplyState) }
+            override fun beforeHookedMethod(p: MethodHookParam) {
+                val state=p.args[stateIndex] ?: return
+                binding.rememberReplyState(state)
+                // The first native recording can precede the accessibility tree.
+                active=true
+            }
             override fun afterHookedMethod(p: MethodHookParam) { if(nodes.isEmpty()) schedule() }
-        })
-        XposedBridge.hookAllMethods(Activity::class.java,"onPostResume",object: XC_MethodHook() {
-            override fun afterHookedMethod(p: MethodHookParam) {
-                val activity=p.thisObject as? Activity ?: return
-                if(activity.packageName!=XAdapter.PACKAGE_NAME) return
-                onHostReady(activity)
-            }
-        })
-        XposedBridge.hookAllMethods(Activity::class.java,"onDestroy",object: XC_MethodHook() {
-            override fun afterHookedMethod(p: MethodHookParam) {
-                val activity=p.thisObject as? Activity ?: return
-                if(activity===activityRef?.get()) { controllers.values.toList().forEach { it.close() };controllers.clear();nodes.clear();observed.clear();binding.resetScene() }
-            }
         })
         data class Pass(val hook: XC_MethodHook.MethodHookParam,val scope: Any,val frame: XComposeBridge.Frame,
                         val coordinate: Any,var controller: Controller?=null,var shape: XComposeBridge.Shape?=null,
@@ -58,7 +62,6 @@ internal object XReplyComposerGlass {
             val node: Any get() = hook.thisObject
         }
         val passes=ThreadLocal.withInitial { ArrayDeque<Pass>() }
-        val saved=WeakHashMap<XC_MethodHook.MethodHookParam,Pair<android.graphics.Canvas,Int>>()
         hook(binding.drawMethod,object: XC_MethodHook() {
             override fun beforeHookedMethod(p: MethodHookParam) {
                 if(!active) return
@@ -70,20 +73,18 @@ internal object XReplyComposerGlass {
                     val coordinate=binding.coordinator(p.thisObject) ?: return
                     val pass=Pass(p,scope,frame,coordinate)
                     passes.get()?.addLast(pass)
-                    observed[p.thisObject]=Observed(WeakReference(coordinate),frame.width,frame.height)
-                    val rect=binding.bounds(coordinate) ?: return
-                    val controller=uniqueController(binding,p.thisObject,coordinate,rect,frame.width,frame.height)
+                    val controller=resolveOwner(binding,p.thisObject,coordinate,frame)
                     if(controller==null) { if(controllers.isEmpty()) schedule();return }
-                    nodes[p.thisObject]=controller;boundCoordinates[p.thisObject]=WeakReference(coordinate)
-                    val config=HookConfigReader.read(controller.anchor.context,XAdapter.PACKAGE_NAME)
-                    if(!config.enabled || !config.backdropCapture) return
-                    val shape=binding.shape(p.thisObject,scope,frame)
+                    if(!controller.windowReady) return
+                    val config=snapshot(controller.anchor.context)
+                    if(!config.enabled || (!config.backdropCapture && !config.solidBarEnabled)) return
                     pass.controller=controller
+                    // Keep the old exterior stroke out of the clipped native
+                    // recording. The inset rim and foreground share this clip.
+                    val continuous=config.glassmioEnabled && config.liquidGlassEnabled && !config.solidBarEnabled
+                    val shape=if(continuous) binding.defaultShape else binding.shape(p.thisObject,scope,frame)
                     pass.shape=shape
-                    // The native outline pass owns its outer rim. Only clip the
-                    // foreground in drawContent, after painting the glass.
-                    if(config.glassmioEnabled && config.liquidGlassEnabled && !config.solidBarEnabled) return
-                    val contour=controller.material.prepareContour(frame,shape)
+                    val contour=controller.material.prepareContour(frame,shape,continuous)
                     pass.outerClip=frame.canvas.save()
                     frame.canvas.clipPath(contour)
                 }.onFailure(::failure)
@@ -98,39 +99,45 @@ internal object XReplyComposerGlass {
         })
         // Material is inserted immediately before native foreground content.
         // The original Haze draw and its try/finally lifecycle always run normally.
-        hook(binding.contentMethod,object: XC_MethodHook() {
-            override fun beforeHookedMethod(p: MethodHookParam) {
-                val pass=passes.get()?.lastOrNull() ?: return
-                if(pass.painted || pass.scope!==p.thisObject || !binding.isDrawing(p.thisObject,pass.node)) return
-                val node=pass.node
-                try {
-                    val frame=binding.frame(p.thisObject) ?: return
-                    // A renderer may record its foreground into a different layer.
-                    // Do not put a backdrop into that recording or redraw its content.
-                    if(frame.canvas!==pass.frame.canvas || !frame.canvas.isHardwareAccelerated) return
-                    val coordinate=binding.coordinator(node) ?: return
-                    val sameGeometry=coordinate===pass.coordinate && frame.size==pass.frame.size
-                    val controller=(if(sameGeometry) pass.controller else null) ?: run {
-                        if(!binding.ownsReply(node)) return
-                        observed[node]=Observed(WeakReference(coordinate),frame.width,frame.height)
-                        val rect=binding.bounds(coordinate) ?: return
-                        val found=uniqueController(binding,node,coordinate,rect,frame.width,frame.height) ?: return
-                        nodes[node]=found;boundCoordinates[node]=WeakReference(coordinate)
-                        found
-                    }
-                    val shape=(if(sameGeometry) pass.shape else null) ?: binding.shape(node,p.thisObject,frame)
-                    pass.painted=true
-                    if(!controller.render(node,coordinate,frame,shape)) return
-                    if(sameGeometry && pass.outerClip>=0) return
-                    val save=frame.canvas.save()
-                    frame.canvas.clipPath(controller.material.contour)
-                    saved[p]=frame.canvas to save
-                } catch(error: Throwable) { failure(error) }
+        fun paint(pass: Pass): Int {
+            val node=pass.node
+            if(!binding.isDrawing(pass.scope,node)) return -1
+            val frame=binding.frame(pass.scope) ?: return -1
+            // A renderer may record its foreground into a different layer.
+            if(frame.canvas!==pass.frame.canvas || !frame.canvas.isHardwareAccelerated) return -1
+            val coordinate=binding.coordinator(node) ?: return -1
+            val sameGeometry=coordinate===pass.coordinate && frame.size==pass.frame.size
+            val controller=if(sameGeometry) pass.controller ?: return -1 else {
+                if(!binding.ownsReply(node)) return -1
+                resolveOwner(binding,node,coordinate,frame) ?: return -1
             }
-            override fun afterHookedMethod(p: MethodHookParam) {
-                saved.remove(p)?.let { (canvas,save) -> canvas.restoreToCount(save) }
+            if(!controller.windowReady) return -1
+            val shape=(if(sameGeometry) pass.shape else null) ?: binding.shape(node,pass.scope,frame)
+            pass.painted=true
+            if(!controller.render(node,coordinate,frame,shape) || (sameGeometry && pass.outerClip>=0)) return -1
+            val save=frame.canvas.save()
+            try { frame.canvas.clipPath(controller.material.contour) }
+            catch(error: Throwable) { frame.canvas.restoreToCount(save);throw error }
+            return save
+        }
+        // drawContent runs for the entire Compose tree. Unrelated draws need
+        // neither a compatibility callback object nor a per-call clip map.
+        XposedBridge.framework().hook(binding.contentMethod)
+            .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH).intercept { chain ->
+                if(!active) return@intercept chain.proceed()
+                val pass=passes.get()?.lastOrNull() ?: return@intercept chain.proceed()
+                if(pass.painted || pass.scope!==chain.thisObject) return@intercept chain.proceed()
+                val clip=try { paint(pass) } catch(error: Throwable) { failure(error);-1 }
+                try { chain.proceed() } finally {
+                    if(clip>=0) pass.frame.canvas.restoreToCount(clip)
+                }
             }
-        })
+    }
+    fun onHostDestroyed(activity: Activity) {
+        if(activity!==activityRef?.get()) return
+        controllers.values.toList().forEach { it.close() }
+        controllers.clear();nodes.clear();boundCoordinates.clear();observed.clear()
+        bridge?.resetScene();activityRef=null;active=false
     }
     fun onHostReady(activity: Activity) {
         if(bridge==null || activity.packageName!=XAdapter.PACKAGE_NAME || activity.isDestroyed) return
@@ -142,25 +149,35 @@ internal object XReplyComposerGlass {
     fun onDetailChanged(enabled: Boolean) {
         // Decompose hints can arrive out of order during expansion/navigation.
         // Visible semantic ownership and native coordinate lifetime are decisive.
-        if(enabled) active=true
+        active=enabled || controllers.values.any { it.target!=null }
         schedule()
     }
     private fun schedule() { activityRef?.get()?.window?.decorView?.let(XPageSemantics::request) }
-    private fun uniqueController(binding: XComposeBridge,node: Any,coordinate: Any,rect: RectF,w: Float,h: Float): Controller? {
+    private fun resolveOwner(binding: XComposeBridge,node: Any,coordinate: Any,frame: XComposeBridge.Frame): Controller? {
+        val previous=observed[node]
+        if(previous==null || previous.coordinate.get()!==coordinate || previous.width!=frame.width || previous.height!=frame.height)
+            observed[node]=Observed(WeakReference(coordinate),frame.width,frame.height)
+        // The caller has already checked native Haze ownership on this draw.
         nodes[node]?.let { current ->
             if(current.anchor.isAttachedToWindow && current.anchor.isShown &&
-                boundCoordinates[node]?.get()===coordinate && binding.ownsReply(node)) return current
+                boundCoordinates[node]?.get()===coordinate) return current
             nodes.remove(node);boundCoordinates.remove(node)
         }
+        val rect=binding.bounds(coordinate) ?: return null
         val controller=controllers.values.singleOrNull {
-            it.anchor.isAttachedToWindow && it.anchor.isShown && it.matches(coordinate,rect,w,h)
+            it.anchor.isAttachedToWindow && it.anchor.isShown && it.matches(coordinate,rect,frame.width,frame.height)
         } ?: return null
-        val owners=observed.entries.filter { (candidate,seen) ->
-            val position=seen.coordinate.get() ?: return@filter false
-            val bounds=binding.bounds(position) ?: return@filter false
-            binding.ownsReply(candidate) && controller.matches(position,bounds,seen.width,seen.height)
+        for((candidate,seen) in observed) {
+            if(candidate===node || !binding.ownsReply(candidate)) continue
+            val position=seen.coordinate.get() ?: continue
+            val bounds=binding.bounds(position) ?: continue
+            if(controller.matches(position,bounds,seen.width,seen.height)) {
+                if(nodes.remove(candidate)!=null) boundCoordinates.remove(candidate)
+                return null
+            }
         }
-        return controller.takeIf { owners.size==1 && owners.single().key===node }
+        nodes[node]=controller;boundCoordinates[node]=WeakReference(coordinate)
+        return controller
     }
     fun onSemantics(anchor: View,target: RectF?) {
         val binding=bridge ?: return
@@ -174,8 +191,7 @@ internal object XReplyComposerGlass {
         lastError=now
         android.util.Log.w(TAG,"Native composer retained",error)
         val context=activityRef?.get() ?: return
-        runCatching { java.io.File(context.getExternalFilesDir(null),"liquidtab-x-reply.txt")
-            .writeText(error.stackTraceToString().take(6000)) }
+        XBottomBarHooks.writePageReport(context, "liquidtab-x-reply.txt", error.stackTraceToString().take(6000))
     }
     private fun hook(method: java.lang.reflect.Method,callback: XC_MethodHook) {
         XposedBridge::class.java.getMethod("hookMethod",java.lang.reflect.Member::class.java,XC_MethodHook::class.java)
@@ -189,21 +205,36 @@ internal object XReplyComposerGlass {
         private var lastReportAt=0L
         private var lastPose=Long.MIN_VALUE
         private var moving=false
-        private var lastConfigHash=0
+        private var lastConfig: GlassConfig?=null
         private var renderOutcome="awaiting native draw"
         private var observer: ViewTreeObserver?=null
         private var missingSince=0L
+        // A restored post can be the first frame of a cold process. Let the
+        // window finish dispatching focus before mounting a nested ComposeView.
+        var windowReady=false
+            private set
+        private val readyAfterFocus=Runnable {
+            if(!windowReady && anchor.isAttachedToWindow && anchor.hasWindowFocus()) {
+                windowReady=true
+                if(target!=null && missingSince==0L) invalidate()
+            }
+        }
+        private val focusListener=ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            if(!windowReady) {
+                anchor.removeCallbacks(readyAfterFocus)
+                if(focused) anchor.post(readyAfterFocus)
+            }
+        }
         private val confirmMissing=Runnable {
             if(missingSince!=0L && SystemClock.uptimeMillis()-missingSince>=350L) releaseBindings()
         }
         private val preDraw=ViewTreeObserver.OnPreDrawListener {
-            if(active && target!=null) {
-                val cfg=HookConfigReader.read(anchor.context,XAdapter.PACKAGE_NAME)
-                val hash=cfg.hashCode()
-                var repaint=lastConfigHash!=hash
-                lastConfigHash=hash
+            if(active && windowReady && target!=null && missingSince==0L) {
+                val cfg=snapshot(anchor.context)
+                var repaint=lastConfig!=cfg
+                lastConfig=cfg
                 if(cfg.enabled && cfg.glassmioEnabled && cfg.liquidGlassEnabled && !cfg.solidBarEnabled && cfg.backdropCapture) {
-                    repaint=material.prepareEmbeddedFrame() || repaint
+                    repaint=repaint || material.needsNativeDraw()
                     moving=false
                 } else {
                     val enabled=cfg.enabled && cfg.postureEffectsEnabled
@@ -217,8 +248,8 @@ internal object XReplyComposerGlass {
             true
         }
         private val attachment=object: View.OnAttachStateChangeListener {
-            override fun onViewDetachedFromWindow(view: View) { clear();detachObserver() }
-            override fun onViewAttachedToWindow(view: View) { attachObserver();XPageSemantics.request(anchor) }
+            override fun onViewDetachedFromWindow(view: View) { controllers.remove(view);close() }
+            override fun onViewAttachedToWindow(view: View) = Unit
         }
         init {
             anchor.addOnAttachStateChangeListener(attachment)
@@ -229,12 +260,14 @@ internal object XReplyComposerGlass {
             val current=anchor.viewTreeObserver
             if(observer===current) return
             detachObserver();observer=current
-
+            current.addOnWindowFocusChangeListener(focusListener)
+            if(anchor.hasWindowFocus()) anchor.post(readyAfterFocus)
             current.addOnPreDrawListener(preDraw)
         }
         private fun detachObserver() {
+            anchor.removeCallbacks(readyAfterFocus)
             observer?.takeIf { it.isAlive }?.let {
-
+                it.removeOnWindowFocusChangeListener(focusListener)
                 it.removeOnPreDrawListener(preDraw)
             }
             observer=null
@@ -254,7 +287,7 @@ internal object XReplyComposerGlass {
             val firstRender=rendered && !renderOutcome.startsWith("rendered=true")
             if(!firstRender && SystemClock.uptimeMillis()-lastReportAt<2000L) return rendered
             renderOutcome="rendered=$rendered; ${material.diagnostic}"
-            report("target=$target; rendered=$rendered; nativeBordersRemoved=${XReplyNativeBorder.removed}; footerMasksRemoved=${XReplyBackdropMask.removed}; ${material.diagnostic}; ${source.diagnostic}", firstRender)
+            report("target=$target; $renderOutcome; nativeBordersRemoved=${XReplyNativeBorder.removed}; footerMasksRemoved=${XReplyBackdropMask.removed}", firstRender)
             return rendered
         }
         fun invalidate() {
@@ -272,6 +305,7 @@ internal object XReplyComposerGlass {
                 return
             }
             val changed=target!=found || missingSince!=0L
+            if(!changed && nodes.containsValue(this)) return
             missingSince=0L;anchor.removeCallbacks(confirmMissing)
             target=found
             // Reject duplicate native draw owners instead of selecting by order.
@@ -293,29 +327,34 @@ internal object XReplyComposerGlass {
                     boundCoordinates.remove(node)
                 }
             }
-            val evidence=if(found!=null && candidates.isEmpty()) observed.entries.take(6).joinToString { (node,seen) ->
+            if(changed) invalidate()
+            if(SystemClock.uptimeMillis()-lastReportAt<2000L) return
+            val evidence=if(candidates.isEmpty()) observed.entries.take(6).joinToString { (node,seen) ->
                 "${seen.width.toInt()}x${seen.height.toInt()}/${seen.coordinate.get()?.let(bridge::bounds)}/owned=${bridge.ownsReply(node)}"
             } else ""
             report("semantics target=$found; nativeCandidates=${candidates.size}; bound=${nodes.values.count { it===this }}; $renderOutcome; observed=[$evidence]; source=${source.diagnostic}")
-            if(changed) invalidate()
         }
         private fun report(text: String, immediate: Boolean=false) {
             val now=SystemClock.uptimeMillis()
             if(text==lastReport || (!immediate && now-lastReportAt<2000L)) return
             lastReportAt=now
             lastReport=text
-            runCatching { java.io.File(anchor.context.getExternalFilesDir(null),"liquidtab-x-reply.txt").writeText(text) }
+            XBottomBarHooks.writePageReport(anchor.context, "liquidtab-x-reply.txt", text)
         }
         fun clear() {
             anchor.removeCallbacks(confirmMissing);missingSince=0L
             releaseBindings()
             source.clear()
-            observed.clear()
         }
         private fun releaseBindings() {
             val mine=nodes.entries.filter { it.value===this }.map { it.key }
-            mine.forEach { runCatching { bridge.invalidate(it) };nodes.remove(it);boundCoordinates.remove(it) }
+            mine.forEach { runCatching { bridge.invalidate(it) };nodes.remove(it);boundCoordinates.remove(it);observed.remove(it) }
             target=null;renderOutcome="no visible reply editor";material.close()
+            if(controllers.values.none { it.target!=null }) {
+                active=false
+                observed.clear()
+                bridge.resetScene()
+            }
         }
         fun close() {
             anchor.removeOnAttachStateChangeListener(attachment)

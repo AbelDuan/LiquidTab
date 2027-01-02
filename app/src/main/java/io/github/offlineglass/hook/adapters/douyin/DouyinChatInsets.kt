@@ -183,6 +183,10 @@ internal object DouyinChatInsets {
 
     fun watch(activity: Activity) {
         val root = activity.window.decorView
+        if (DouyinPhotoPage.watch(activity, root)) {
+            installTouchObserver(root)
+            return
+        }
         sessions.getOrPut(root) { Session(activity, root).also { it.start() } }
         installNavigationColorGuard(activity.window)
         installNavigationInsetsGuard(root)
@@ -210,8 +214,9 @@ internal object DouyinChatInsets {
             if (!watchedTouchTypes.add(dispatch.declaringClass)) return
             XposedBridge.hookMethod(dispatch, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    val session = sessions[param.thisObject as? View ?: return] ?: return
-                    session.observeTouch(param.args[0] as? MotionEvent ?: return)
+                    val root = param.thisObject as? View ?: return
+                    val event = param.args[0] as? MotionEvent ?: return
+                    sessions[root]?.observeTouch(event) ?: DouyinPhotoPage.touch(root, event)
                 }
             })
         }.onFailure { XposedBridge.log("[LiquidTab] IM press feedback binding unavailable: $it") }
@@ -656,10 +661,8 @@ internal object DouyinChatInsets {
             if (column.paddingBottom != appliedPadding) setBottomPadding(column, appliedPadding)
             if (!reported && io.github.offlineglass.BuildConfig.DEBUG) {
                 reported = true
-                runCatching {
-                    java.io.File(activity.getExternalFilesDir(null), "dy_chat_insets_status.txt")
-                        .writeText("time=${System.currentTimeMillis()} inset=$bottomInset lift=$overlap color=$footerColor")
-                }
+                writePageReport(activity, "dy_chat_insets_status.txt",
+                    "time=${System.currentTimeMillis()} inset=$bottomInset lift=$overlap color=$footerColor")
             }
             return true
         }

@@ -105,6 +105,9 @@ internal object ClassicalNavigationSemantics {
                 }
             }
             if (view is ViewGroup) {
+                // Every queued view consumes one budget slot. An incomplete
+                // walk cannot prove that the row is unique.
+                if (view.childCount > budget - pending.size) return null
                 for (index in 0 until view.childCount) pending.add(view.getChildAt(index))
             }
         }
@@ -140,10 +143,15 @@ internal object ClassicalNavigationSemantics {
             val node = provider.createAccessibilityNodeInfo(id) ?: continue
             try {
                 if (!node.isVisibleToUser && id != AccessibilityNodeProvider.HOST_VIEW_ID) continue
-                boxes[id] = Rect().also(node::getBoundsInScreen)
-                childCounts[id] = node.childCount
+                val children = node.childCount
+                if (children > budget - pending.size) return null
+                val rect = Rect().also(node::getBoundsInScreen)
+                boxes[id] = rect
+                childCounts[id] = children
                 val tag = node.viewIdResourceName
-                if (node.contentDescription?.toString() in castLabels) castNodes.add(id)
+                val description = node.contentDescription?.toString()
+                val text = node.text?.toString()
+                if (description in castLabels) castNodes.add(id)
                 if (tag == "more_options" && node.isClickable) overflowNodes.add(id)
                 if (tag == "topBarBackButton") backNodes.add(id)
                 if (node.isClickable && node.isLongClickable && tag.isNullOrEmpty()) clickable.add(id)
@@ -151,17 +159,15 @@ internal object ClassicalNavigationSemantics {
                     tag == "miniPlayerPlay" || tag == "miniPlayerNext") {
                     if (playerTags.put(tag, id) != null) playerTags[tag] = Int.MIN_VALUE
                 }
-                if (!node.text.isNullOrEmpty() || !node.contentDescription.isNullOrEmpty()) {
-                    fingerprints[id] = 31 * (node.text?.toString()?.hashCode() ?: 0) +
-                        (node.contentDescription?.toString()?.hashCode() ?: 0)
+                if (!text.isNullOrEmpty() || !description.isNullOrEmpty()) {
+                    fingerprints[id] = 31 * (text?.hashCode() ?: 0) + (description?.hashCode() ?: 0)
                 }
                 if (tag in tags) {
                     if (!node.isSelected && !node.isClickable) return null
-                    val rect = Rect().also(node::getBoundsInScreen)
                     if (rect.isEmpty || !node.isEnabled || tabs.any { it.tag == tag }) return null
                     tabs.add(Tab(requireNotNull(tag), id, rect, node.isSelected))
                 }
-                for (index in 0 until node.childCount) {
+                for (index in 0 until children) {
                     val packed = readChildId.invoke(node, index) as Long
                     val child = (packed shr 32).toInt()
                     if (parents.put(child, id) != null) return null
@@ -211,8 +217,13 @@ internal object ClassicalNavigationSemantics {
             } ?: return@run null
             var revision = 0
             for ((id, hash) in fingerprints) {
-                if (generateSequence(id) { parents[it] }.take(12).any { it == body || it == artwork }) {
-                    revision += 31 * id + hash
+                var ancestor = id
+                for (depth in 0 until 12) {
+                    if (ancestor == body || ancestor == artwork) {
+                        revision += 31 * id + hash
+                        break
+                    }
+                    ancestor = parents[ancestor] ?: break
                 }
             }
             Player(body, artwork, touch, play, next, Rect(boxes.getValue(touch)), boxes.getValue(play),

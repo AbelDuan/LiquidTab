@@ -646,19 +646,22 @@ layout_drag_placeholder_y_hook:
 .section .note.GNU-stack,"",%progbits
 
 .text
-.macro DOCK_HORIZONTAL_HOOK name, resume, stride
+.macro DOCK_HORIZONTAL_HOOK name, resume, stride, slot=-1
 .global \name
 .hidden \name
 .type \name,%function
 \name:
- sub sp,sp,#128
- stp x9,x10,[sp]
- stp x11,x12,[sp,#16]
- stp q1,q2,[sp,#32]
- stp q3,q4,[sp,#64]
- str q5,[sp,#96]
+ sub sp,sp,#176
+ stp x9,x10,[sp,#128]
+ stp x11,x12,[sp,#144]
+ stp q0,q1,[sp]
+ stp q2,q3,[sp,#32]
+ stp q4,q5,[sp,#64]
+ .if \slot >= 0
+ stp q6,q7,[sp,#96]
+ .endif
  mrs x9,nzcv
- str x9,[sp,#112]
+ str x9,[sp,#160]
  adrp x9,layout_active
  ldr x10,[x9,:lo12:layout_active]
  cbz x10,.Lx_done\@
@@ -686,7 +689,12 @@ layout_drag_placeholder_y_hook:
 .Lx_multiple\@:
  cmp x10,#2
  b.lt .Lx_done\@
+ .if \slot >= 0
+ // Visual index after the controller's RTL conversion.
+ mov x11,x2
+ .else
  ldur x11,[x29,#-24]
+ .endif
  cmp x11,#0
  b.lt .Lx_done\@
  cmp x11,x10
@@ -697,13 +705,28 @@ layout_drag_placeholder_y_hook:
  fdiv d2,d2,d1
  fmov d3,#0.5
  fsub d2,d2,d3
+ .if \slot >= 0
+ // Operate on the native product, before Home adds the cell origin.
+ // The stride is live here even if the compiler never spills it.
+ adrp x9,layout_x_registers
+ add x9,x9,:lo12:layout_x_registers
+ ldp w9,w12,[x9,#(\slot*8)]
+ ldr d3,[sp,x9]
+ ldr d0,[sp,x12]
+ .else
  ldur d3,[x29,#-\stride]
+ .endif
  fmul d4,d1,d3
  adrp x9,layout_span
  ldr d5,[x9,:lo12:layout_span]
  fsub d4,d5,d4
  fmul d4,d4,d2
  fadd d0,d0,d4
+ .if \slot >= 0
+ str d0,[sp,x12]
+ .else
+ str d0,[sp]
+ .endif
  ldr x12,[x29,#8]
  adrp x9,layout_drag_placeholder_x_return
  ldr x9,[x9,:lo12:layout_drag_placeholder_x_return]
@@ -722,19 +745,27 @@ layout_drag_placeholder_y_hook:
  add x12,x10,#1
  str x12,[x9,#120]
 .Lx_done\@:
- ldr x9,[sp,#112]
+ ldr x9,[sp,#160]
  msr nzcv,x9
- ldr q5,[sp,#96]
- ldp q3,q4,[sp,#64]
- ldp q1,q2,[sp,#32]
- ldp x11,x12,[sp,#16]
- ldp x9,x10,[sp]
- add sp,sp,#128
+ .if \slot >= 0
+ ldp q6,q7,[sp,#96]
+ .endif
+ ldp q4,q5,[sp,#64]
+ ldp q2,q3,[sp,#32]
+ ldp q0,q1,[sp]
+ ldp x11,x12,[sp,#144]
+ ldp x9,x10,[sp,#128]
+ add sp,sp,#176
  adrp x17,\resume
  ldr x17,[x17,:lo12:\resume]
  br x17
 .size \name,.-\name
 .endm
+#ifdef LIQUIDTAB_LSP_INPROCESS
+DOCK_HORIZONTAL_HOOK layout_x_product0_hook,layout_x_product0_resume,0,0
+DOCK_HORIZONTAL_HOOK layout_x_product1_hook,layout_x_product1_resume,0,1
+DOCK_HORIZONTAL_HOOK layout_x_product2_hook,layout_x_product2_resume,0,2
+#endif
 DOCK_HORIZONTAL_HOOK layout_x_full_hook,layout_x_full_resume,64
 DOCK_HORIZONTAL_HOOK layout_x_packed_hook,layout_x_packed_resume,48
 

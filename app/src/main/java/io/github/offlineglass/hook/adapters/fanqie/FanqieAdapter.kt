@@ -8,10 +8,12 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.NavigationCandidate
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
+import io.github.offlineglass.hook.adapters.NavigationLabelLocalization
 import io.github.offlineglass.hook.adapters.localizeNavigationLabel
 import io.github.offlineglass.hook.navigation.TextNavigationStyle
 import io.github.offlineglass.targets.TargetSpec
@@ -47,48 +49,93 @@ private class FanqieState : AppNavigationState {
     private val paint = TextNavigationStyle.labelPaint()
     private var originalAlpha = 1f
     private var nextProbe = 0L
+    private var probeSource: ViewGroup? = null
+    private var pending: FanqieBinding? = null
     private var artwork = 0
+    private var tabTitles = emptyList<String>()
+    private var panel: GlassHostLayout? = null
+    private var inkKey: Any? = null
+    private var inkLanguage = NavigationLabelLocalization.language
+    private var english = false
+    private var scaledDensity = 0f
+
+    override fun glasmioArtworkKey(): Any? {
+        val host = panel ?: return null
+        val tabs = home?.tabs ?: return null
+        if (tabs.size != tabTitles.size) return null
+        // Native badges can animate independently. Cache only the static text passes.
+        for (i in tabs.indices) {
+            val tab = tabs[i]
+            if (tab.dot?.visibility == View.VISIBLE || tab.badge?.visibility == View.VISIBLE ||
+                !tabTitles[i].contentEquals(tab.title.text)) return null
+        }
+        val currentDensity = host.resources.displayMetrics.scaledDensity
+        val currentEnglish = host.config.localizeNavigationLabels
+        if (inkKey == null || currentDensity != scaledDensity || currentEnglish != english ||
+            inkLanguage != NavigationLabelLocalization.language) {
+            inkLanguage = NavigationLabelLocalization.language
+            scaledDensity = currentDensity
+            english = currentEnglish
+            inkKey = Any()
+        }
+        return inkKey
+    }
 
     override fun onHostPreDraw(
         host: View, source: ViewGroup?, selected: () -> Int, enabled: Boolean,
         density: Float, barHeightPx: Int, surfaceColor: () -> Int,
     ) {
-        if (home != null && (!enabled || home?.frame !== source || home?.valid() != true)) release()
-        if (!enabled || source == null || !source.isAttachedToWindow) return
+        val previous = probeSource
+        if (previous != null && (!enabled || previous !== source || !previous.isAttachedToWindow ||
+                home?.valid() == false)) release()
+        if (!enabled || source == null || !source.isAttachedToWindow || source.width <= 0 || source.height <= 0) return
         if (home == null) {
+            probeSource = source
             val now = SystemClock.uptimeMillis()
             if (now < nextProbe) return
-            val bound = FanqieBinding.bind(source)
-            if (bound == null || !bound.active() || bound.selected() == null ||
-                bound.inner.visibility != View.VISIBLE) {
+            val bound = pending?.takeIf { it.valid() } ?: FanqieBinding.bind(source)
+            pending = bound
+            if (bound == null) {
                 nextProbe = now + 400
-                Log.w("LiquidTabFanqie", "Missing unique active home row, clickable titles or selection")
+                Log.w("LiquidTabFanqie", "Missing unique active home row or clickable titles")
                 return
             }
+            // A bound row can publish selection after layout without replacing
+            // the tab cells. It does not need another structural lookup.
+            if (!bound.visible() || bound.selected() == null || bound.inner.visibility != View.VISIBLE) return
+            pending = null
+            panel = host as? GlassHostLayout
             home = bound
             originalAlpha = source.alpha
             Log.i("LiquidTabFanqie", "Bound ${bound.tabs.size} native home tabs")
         }
         val current = home ?: return
-        if (!current.active()) {
+        if (!current.visible()) {
             viewport.video.restore()
             return
         }
         if (source.alpha != 0f) source.alpha = 0f
         if (current.inner.visibility == View.VISIBLE) current.inner.visibility = View.INVISIBLE
         val gap = (host.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0
-        viewport.update(current, barHeightPx + gap)
-        viewport.video.update(current.pages, host, current.selected(), density)
+        val activeTab = current.selected()
+        viewport.update(current, barHeightPx + gap, activeTab)
+        viewport.video.update(current.pages, host, activeTab, density)
         var signature = 1
-        for (tab in current.tabs) {
-            signature = signature * 31 + tab.title.text.hashCode()
+        var titlesChanged = tabTitles.size != current.tabs.size
+        for (i in current.tabs.indices) {
+            val tab = current.tabs[i]
+            if (!titlesChanged && !tabTitles[i].contentEquals(tab.title.text)) titlesChanged = true
             signature = signature * 31 + tab.title.currentTextColor
             signature = signature * 31 + (tab.dot?.visibility ?: 0)
             signature = signature * 31 + (tab.badge?.visibility ?: 0)
             signature = signature * 31 + tab.badge?.text.hashCode()
         }
-        if (signature != artwork) {
-            labels.update(source.context, current.tabs.map { it.title.text.toString().trim() })
+        if (titlesChanged) {
+            inkKey = null
+            tabTitles = current.tabs.map { it.title.text.toString() }
+            labels.update(source.context, tabTitles.map { it.trim() })
+        }
+        if (titlesChanged || signature != artwork) {
             artwork = signature
             host.invalidate()
         }
@@ -143,7 +190,13 @@ private class FanqieState : AppNavigationState {
             if (it.frame.alpha == 0f) it.frame.alpha = originalAlpha
             if (it.inner.visibility == View.INVISIBLE) it.inner.visibility = View.VISIBLE
         }
+        panel = null
+        inkKey = null
+        tabTitles = emptyList()
         home = null
+        pending = null
+        probeSource = null
+        artwork = 0
         nextProbe = 0
     }
     override fun onHostDetached() = release()

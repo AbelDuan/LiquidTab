@@ -64,16 +64,19 @@ internal object SystemUiLockscreen {
         }
         fun attach(image: ImageView) {
             if (slots.containsKey(image)) return
-            slots[image] = Slot()
+            val slot = Slot()
+            slots[image] = slot
             image.addOnAttachStateChangeListener(detach)
-            if (active) image.invalidate()
+            if (active && image.isAttachedToWindow) prime(image, slot)
         }
         attach(pair.first)
         attach(pair.second)
     }
 
     private val detach = object : View.OnAttachStateChangeListener {
-        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewAttachedToWindow(v: View) {
+            if (active && v is ImageView) slots[v]?.let { prime(v, it) }
+        }
         override fun onViewDetachedFromWindow(v: View) {
             v.removeOnAttachStateChangeListener(this)
             slots.remove(v as ImageView)?.drop(v)
@@ -85,12 +88,27 @@ internal object SystemUiLockscreen {
         var scene: SystemUiScene? = null
         var glass: LockShortcutGlass? = null
         var failed = false
+        fun sceneFor(view: ImageView) = scene ?: SystemUiGlass.sceneFor(view).also { scene = it }
         fun drop(view: ImageView) {
             scene?.forget(view)
             scene = null
             glass?.release(view)
             glass = null
         }
+    }
+
+    // Register before the native parent starts its alpha animation. ImageView.onDraw
+    // can be skipped for the entire animation when the render thread holds the node.
+    private fun prime(image: ImageView, slot: Slot) {
+        if (!image.isAttachedToWindow || !SystemUiWake.canReuseKeyguard) return
+        runCatching {
+            if (SystemUiScope.mode(image) != SystemUiScope.Mode.KEYGUARD) return
+            // Register replacement buttons even while waking. frame() cannot
+            // initiate a capture while asleep, but a read-only lookup would
+            // leave both buttons outside the scene's first commit callback.
+            slot.sceneFor(image).frame(image)?.ensureRecorded()
+            image.invalidate()
+        }.onFailure { SystemUiGlass.diagnostic("keyguard shortcut preparation: ${it.javaClass.simpleName}") }
     }
 
     /** Debug-only manager probe. Exercise the real resource contract with
@@ -120,7 +138,7 @@ internal object SystemUiLockscreen {
         val input = android.graphics.Bitmap.createBitmap(side, side, android.graphics.Bitmap.Config.ARGB_8888)
         val frame = SystemUiScene.Frame(0, 0, SystemUiScope.Mode.KEYGUARD)
         try {
-            for (dp in listOf(40, 56, 88)) {
+            for (dp in listOf(LockShortcut.MIN, 56, LockShortcut.MAX)) {
                 var glassPixel: Int? = null
                 for (material in LockScreenMaterial.entries) {
                     val config = GlassConfig(enabled = true, postureEffectsEnabled = false,
@@ -167,22 +185,32 @@ internal object SystemUiLockscreen {
         active = enabled(config)
         if (!active && !wasActive) return
         slots.forEach { (image, slot) ->
-            if (!active || !SystemUiWake.ready ||
-                SystemUiScope.mode(image) != SystemUiScope.Mode.KEYGUARD) slot.drop(image)
             slot.failed = false
-            image.invalidate()
+            when {
+                !active || !image.isAttachedToWindow || SystemUiScope.mode(image) != SystemUiScope.Mode.KEYGUARD -> {
+                    slot.drop(image)
+                    image.invalidate()
+                }
+                // Keep the shared keyguard input when both shortcuts are the only
+                // clients. Dropping the last client discards it even on a brief fade.
+                !SystemUiWake.ready -> {
+                    slot.glass?.pause(image)
+                    if (SystemUiWake.canReuseKeyguard) prime(image, slot)
+                }
+                else -> prime(image, slot)
+            }
         }
     }
 
     fun draw(image: ImageView, canvas: Canvas) {
-        if (!active || !SystemUiWake.ready || !canvas.isHardwareAccelerated) return
+        if (!active || !canvas.isHardwareAccelerated) return
         val slot = slots[image] ?: return
+        if (!SystemUiWake.canReuseKeyguard) return
         val config = SystemUiGlass.config ?: return
         if (!config.usesLockShortcutGlass || slot.failed || image.drawable == null || !image.isAttachedToWindow) return
         runCatching {
             if (SystemUiScope.mode(image) != SystemUiScope.Mode.KEYGUARD) return
-            val scene = slot.scene ?: SystemUiGlass.sceneFor(image).also { slot.scene = it }
-            val frame = scene.frame(image) ?: return
+            val frame = slot.sceneFor(image).frame(image) ?: return
             val glass = slot.glass ?: LockShortcutGlass().also { slot.glass = it }
             glass.draw(image, canvas, frame, config)
         }.onFailure {

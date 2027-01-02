@@ -1,14 +1,16 @@
 """Compile the active desktop shader for the two Impeller backends."""
 import argparse
 import hashlib
+import os
 import re
 import subprocess
 from pathlib import Path
 
 native = Path(__file__).resolve().parent
-import os
 import sys
-output = Path.cwd() / 'app/build/home-native'
+project = next(parent for parent in native.parents if (parent / "app/build.gradle.kts").is_file())
+tools = Path(os.environ.get("FLUTTER_SHADER_TOOLS", project.parent.parent / "analysis/mi-gallery-20261018/flutter-tools"))
+output = project / "app/build/home-native"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--output", type=Path, default=output)
 parser.add_argument("--header", type=Path)

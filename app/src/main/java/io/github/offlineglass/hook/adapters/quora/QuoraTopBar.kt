@@ -139,18 +139,20 @@ internal class QuoraTopBar(private val backdrop: QuoraPageBackdrop) {
     }
 
     fun update(host: GlassHostLayout, tabOwner: ViewGroup?,sidebarOpen: Boolean) {
+        if (bottom !== host || owner !== tabOwner) nextProbe = 0L
         bottom = host; owner = tabOwner
         // Visibility belongs to the shared reversible scene animation, not to
         // immediate visibility/alpha setters on sidebar state changes.
         sidebarRequested=sidebarOpen
         syncVisibility()
+        if (tabOwner == null) return
         val now = SystemClock.uptimeMillis()
         if (now < nextProbe) return
         nextProbe = now + 100
         val b = binding()
         // A temporary missing binding never relinquishes native visual suppression.
         if (b == null) return
-        val nativeTabs = tabOwner?.let { QuoraViews.child(it,"tab_bar_tabs") }
+        val nativeTabs = QuoraViews.child(tabOwner,"tab_bar_tabs")
         val visible = nativeTabs?.isShown==true && b.bar.isShown && b.profile.visibility == View.VISIBLE && b.search.visibility == View.VISIBLE
         nativeVisible = visible
         if (!visible) { buttons.forEach { it.visibility = View.INVISIBLE }; return }

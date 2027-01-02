@@ -112,17 +112,19 @@ internal object TaobaoCartNativeBridge {
                         if (!accepted && binding != null && !binding.owned) runCatching { binding.action("__visualFallback", "ready") }
                         runCatching { success.invoke(callback, mapOf("accepted" to accepted,
                             "ready" to (binding?.ready == true))) }
-                        val recordKey = "$accepted:${binding?.ready}:${snapshot?.available}"
-                        if (root != null && binding != null && binding.lastRecord != recordKey) runCatching {
-                            binding.lastRecord = recordKey
-                            val app = root.context.applicationContext as? android.app.Application
-                            val folder = app?.getExternalFilesDir(null)
-                            if (folder != null) java.io.File(folder, "liquidtab-cart-native-buttons.json")
-                                .writeText(org.json.JSONObject().put("accepted", accepted)
-                                    .put("pid", android.os.Process.myPid())
-                                    .put("updatedAt", System.currentTimeMillis())
-                                    .put("ready", binding?.ready == true)
-                                    .put("available", snapshot?.available).put("contract", state?.get("contract")).toString())
+                        if (android.util.Log.isLoggable("LiquidTabCart", android.util.Log.DEBUG)) {
+                            val recordKey = "$accepted:${binding?.ready}:${snapshot?.available}"
+                            if (root != null && binding != null && binding.lastRecord != recordKey) runCatching {
+                                binding.lastRecord = recordKey
+                                val app = root.context.applicationContext as? android.app.Application
+                                val folder = app?.getExternalFilesDir(null)
+                                if (folder != null) java.io.File(folder, "liquidtab-cart-native-buttons.json")
+                                    .writeText(org.json.JSONObject().put("accepted", accepted)
+                                        .put("pid", android.os.Process.myPid())
+                                        .put("updatedAt", System.currentTimeMillis())
+                                        .put("ready", binding?.ready == true)
+                                        .put("available", snapshot?.available).put("contract", state?.get("contract")).toString())
+                            }
                         }
                     }
                 }

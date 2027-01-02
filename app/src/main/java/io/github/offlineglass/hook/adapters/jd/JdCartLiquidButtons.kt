@@ -31,15 +31,20 @@ internal class JdCartLiquidButtons(context: Context, host: GlassHostLayout,
     }
     private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val nodes = Array(2) { RenderNode("JdCartCapsule$it") }
-    private val lenses = Array(2) { io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER, flowing = false) }
-    private val effects = arrayOfNulls<String>(2)
-    private val recordings = arrayOfNulls<String>(2)
+    private val lenses by lazy(LazyThreadSafetyMode.NONE) { Array(2) { io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER, flowing = false) } }
+    private class Geometry(val left: Float, val right: Float, val bottom: Float, val height: Float,
+        val blur: Float, val dark: Boolean, val displayWidth: Int, val selection: Float)
+    private class Recording(val geometry: Geometry?, val pad: Float, val x: Int, val y: Int, val dark: Boolean)
+    private class Effect(val width: Float, val height: Float, val pad: Float, val blur: Float,
+        val density: Float, val liquid: Boolean, val refraction: Float)
+    private val effects = arrayOfNulls<Effect>(2)
+    private val recordings = arrayOfNulls<Recording>(2)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val ambient = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.TRANSPARENT }
     private val location = IntArray(2)
     private val hostLocation = IntArray(2)
     private val parentLocation = IntArray(2)
-    private var geometry = ""
+    private var geometry: Geometry? = null
     private val targets = Array(3) { RectF() }
     private val nativeViews = arrayOf(binding.select, binding.amount, binding.checkout)
     private val contentRects = Array(3) { RectF() }
@@ -109,18 +114,24 @@ internal class JdCartLiquidButtons(context: Context, host: GlassHostLayout,
         (parent as? View)?.getLocationInWindow(parentLocation) ?: return
         // Limit invalidation to this padded button row, rather than damaging the entire
         // cart window every time its sampled backdrop changes.
-        val wantedY = hostLocation[1] - parentLocation[1] - globalGlassBottomGapPx(glass) / 2f - h - 20f * resources.displayMetrics.density
+        val halfGap = globalGlassBottomGapPx(glass) / 2f
+        val wantedY = hostLocation[1] - parentLocation[1] - halfGap - h - 20f * resources.displayMetrics.density
         if (translationY != wantedY) translationY = wantedY
         getLocationInWindow(location)
-        val bottom = hostLocation[1] - location[1] - globalGlassBottomGapPx(glass) / 2f
+        val bottom = hostLocation[1] - location[1] - halfGap
         val left = (hostLocation[0] - location[0] + glass.bottomBarReferenceLeftOffset).toFloat()
         val right = left + glass.bottomBarReferenceWidth
         val button = resources.displayMetrics.widthPixels * .28f
         val gap = resources.displayMetrics.widthPixels * .0213333f
         val blur = glass.config.blurRadius
-        val key = "$left:$right:$bottom:$h:$blur:${glass.adapterContentOrSystemDark()}"
-        if (geometry == key) return
-        geometry = key
+        val dark = glass.adapterContentOrSystemDark()
+        val displayWidth = resources.displayMetrics.widthPixels
+        val selection = nativeViews[0].width.toFloat()
+        geometry?.let {
+            if (it.left == left && it.right == right && it.bottom == bottom && it.height == h &&
+                it.blur == blur && it.dark == dark && it.displayWidth == displayWidth && it.selection == selection) return
+        }
+        geometry = Geometry(left, right, bottom, h, blur, dark, displayWidth, selection)
         rects[0].set(left, bottom - h, right - button - gap, bottom)
         rects[1].set(right - button, bottom - h, right, bottom)
         for (i in paths.indices) {
@@ -160,10 +171,11 @@ internal class JdCartLiquidButtons(context: Context, host: GlassHostLayout,
         io.github.offlineglass.rendering.PostureGlass.track(this, postureEnabled)
         val blur = glass.config.blurRadius * density
         getLocationInWindow(location)
-        if (glass.config.glassmioEnabled) scene?.getLocationInWindow(scenePosition)
+        var sceneLocated = glass.config.glassmioEnabled
+        if (sceneLocated) scene?.getLocationInWindow(scenePosition)
         if (!controls.draw(this, canvas, glass.config, dark, inputNode,
                 (scenePosition[0] - location[0]).toFloat(), (scenePosition[1] - location[1]).toFloat(),
-                width, height, rects, 0xffe2231a.toInt())) for (i in rects.indices) {
+                width, height, rects, 0xffe2231a.toInt()) && glass.config.activeGlasmioFace == null) for (i in rects.indices) {
             val rect = rects[i]
             val path = paths[i]
             ambient.setShadowLayer(10f * density, 0f, 0f,
@@ -197,9 +209,15 @@ internal class JdCartLiquidButtons(context: Context, host: GlassHostLayout,
                 val h = (rect.height() + pad * 2).toInt()
                 val node = nodes[i]
                 node.setPosition(0, 0, w, h)
-                scene.getLocationInWindow(scenePosition)
-                val record = "$rect:$pad:${scenePosition[0]-location[0]}:${scenePosition[1]-location[1]}"
-                if (recordings[i] != record || !node.hasDisplayList()) {
+                if (!sceneLocated) {
+                    scene.getLocationInWindow(scenePosition)
+                    sceneLocated = true
+                }
+                val dx = scenePosition[0] - location[0]
+                val dy = scenePosition[1] - location[1]
+                val record = recordings[i]
+                if (record == null || record.geometry !== geometry || record.pad != pad ||
+                    record.x != dx || record.y != dy || record.dark != dark || !node.hasDisplayList()) {
                     val recording = node.beginRecording(w, h)
                     try {
                         recording.drawColor(if (dark) 0xFF121215.toInt() else Color.WHITE)
@@ -209,27 +227,33 @@ internal class JdCartLiquidButtons(context: Context, host: GlassHostLayout,
                         // our overlay nor the navigation Surface; no readback loop.
                         recording.drawRenderNode(inputNode)
                     } finally { node.endRecording() }
-                    recordings[i] = record
+                    recordings[i] = Recording(geometry, pad, dx, dy, dark)
                 }
-                val effect = "$w:$h:$blur:$density:${glass.config.liquidGlassEnabled}:${glass.config.refractionStrength}"
-                if (effects[i] != effect) {
-                    val lens = lenses[i]
-                    lens.setFloatUniform("size", rect.width(), rect.height())
-                    lens.setFloatUniform("offset", -pad, -pad)
-                    lens.setFloatUniform("cornerRadii", FloatArray(4) { rect.height() / 2f })
-                    // Kyant LiquidButton reference: 48dp high, lens(12dp, 24dp).
-                    lens.setFloatUniform("refractionHeight", 12f * density)
-                    lens.setFloatUniform("refractionAmount", -24f * density * glass.config.refractionScale)
-                    lens.setFloatUniform("depthEffect", 0f)
+                val effect = effects[i]
+                val liquid = glass.config.liquidGlassEnabled
+                val refraction = glass.config.refractionStrength
+                if (effect == null || effect.width != rect.width() || effect.height != rect.height() ||
+                    effect.pad != pad || effect.blur != blur || effect.density != density ||
+                    effect.liquid != liquid || effect.refraction != refraction) {
+                    if (liquid) {
+                        val lens = lenses[i]
+                        lens.setFloatUniform("size", rect.width(), rect.height())
+                        lens.setFloatUniform("offset", -pad, -pad)
+                        lens.setFloatUniform("cornerRadii", FloatArray(4) { rect.height() / 2f })
+                        // Kyant LiquidButton reference: 48dp high, lens(12dp, 24dp).
+                        lens.setFloatUniform("refractionHeight", 12f * density)
+                        lens.setFloatUniform("refractionAmount", -24f * density * glass.config.refractionScale)
+                        lens.setFloatUniform("depthEffect", 0f)
+                    }
                     val blurEffect = NativeBackdropBlur.effect(blur)
-                    node.setRenderEffect(if (glass.config.liquidGlassEnabled)
-                        RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "content"), blurEffect)
+                    node.setRenderEffect(if (liquid)
+                        RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lenses[i], "content"), blurEffect)
                         else blurEffect)
-                    effects[i] = effect
+                    effects[i] = Effect(rect.width(), rect.height(), pad, blur, density, liquid, refraction)
                 }
                 // RenderEffect retains this shader instance. Updating the
                 // sampling vector in place avoids rebuilding the GPU effect.
-                io.github.offlineglass.rendering.PostureGlass.sync(lenses[i], this, postureEnabled,
+                if (liquid) io.github.offlineglass.rendering.PostureGlass.sync(lenses[i], this, postureEnabled,
                     glass.config.liquidViscosity, glass.config.flowHorizontalStrength, glass.config.flowVerticalStrength)
                 val translated = canvas.save()
                 canvas.translate(rect.left - pad, rect.top - pad)
@@ -281,9 +305,9 @@ internal class JdCartLiquidButtons(context: Context, host: GlassHostLayout,
         if (magnitude > BloomTiltTracker.GRAVITY_DIR_THRESHOLD_SQ) {
             val inverse = 1f / kotlin.math.sqrt(magnitude); gx *= inverse; gy *= inverse
         } else { gx = 0f; gy = -1f }
-        val c = .70710677f
-        val dx = c * gx + c * gy
-        val dy = -c * gx + c * gy
+
+        val dx = gx
+        val dy = gy
         val length = kotlin.math.sqrt(dx * dx + dy * dy + .0025f)
         shader.setFloatUniform("halfView", rect.width() / 2f, rect.height() / 2f)
         shader.setFloatUniform("highlightAlpha", (.58f * glass.config.darkBarHighlightStrength).coerceIn(0f, 1f))

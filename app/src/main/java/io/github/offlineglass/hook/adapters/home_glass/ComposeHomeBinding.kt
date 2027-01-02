@@ -15,7 +15,7 @@ import java.util.IdentityHashMap
 
 /** Reads the app's Compose semantics directly; no accessibility service or invented page indices. */
 internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGroup, private val spec: HomeSemanticSpec) {
-    private val methods = HashMap<Pair<Class<*>, String>, Method?>()
+    private val methods = IdentityHashMap<Class<*>, MutableMap<String, Method?>>()
     private val configFields = HashMap<Class<*>, Field?>()
     private val keyNames = IdentityHashMap<Any, String?>()
     private val callbackFields = HashMap<Class<*>, Field?>()
@@ -29,14 +29,23 @@ internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGro
         coordinatesApi?.let { api -> runCatching { header.javaClass.classLoader!!.loadClass("androidx.compose.ui.layout.LayoutCoordinatesKt").getMethod("boundsInRoot", api) }.getOrNull() }
     }
     private val debug = StringBuilder()
-    private fun structural(value: Any, role: String, accept: (Method) -> Boolean): Method? {
-        val key = value.javaClass to role
-        if (!methods.containsKey(key)) {
-            methods[key] = value.javaClass.methods.filter { !Modifier.isStatic(it.modifiers) && accept(it) }
-                .singleOrNull()?.apply { isAccessible = true }
+    private inline fun lookup(type: Class<*>, role: String, discover: () -> Method?): Method? {
+        // The same metadata class is visited for every semantics node. Cache
+        // misses without allocating a Pair or enumerating methods on each node.
+        val entries = methods[type] ?: HashMap<String, Method?>().also {
+            if (methods.size >= 128) methods.clear()
+            methods[type] = it
         }
-        return methods[key]
+        if (!entries.containsKey(role)) entries[role] = discover()?.apply { isAccessible = true }
+        return entries[role]
     }
+    private fun getter(type: Class<*>, name: String): Method? = lookup(type, name) {
+        type.methods.firstOrNull { it.name == name && it.parameterCount == 0 && !Modifier.isStatic(it.modifiers) }
+    }
+    private fun structural(value: Any, role: String, accept: (Method) -> Boolean): Method? =
+        lookup(value.javaClass, role) {
+            value.javaClass.methods.singleOrNull { !Modifier.isStatic(it.modifiers) && accept(it) }
+        }
     private fun configField(type: Class<*>): Field? {
         if (!configFields.containsKey(type)) configFields[type] = type.fields.singleOrNull {
             !Modifier.isStatic(it.modifiers) && Iterable::class.java.isAssignableFrom(it.type)
@@ -51,15 +60,7 @@ internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGro
         val coordinates = getter.invoke(raw) ?: return null
         return boundsMethod?.invoke(null, coordinates)
     }
-    private fun call(value: Any, name: String): Any? {
-        val key = value.javaClass to name
-        if (!methods.containsKey(key)) {
-            methods[key] = value.javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 }
-                ?.apply { isAccessible = true }
-        }
-        val method = methods[key] ?: return null
-        return method.invoke(value)
-    }
+    private fun call(value: Any, name: String): Any? = getter(value.javaClass, name)?.invoke(value)
 
     private fun callback(action: Any): Any? {
         call(action, "getAction")?.let { return it }
@@ -74,15 +75,23 @@ internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGro
     }
 
     private inner class Node(
-        val source: View, bounds: () -> RectF, val properties: Map<String, Any?>, val parent: Node?,
+        val region: ViewGroup, val source: View, bounds: () -> RectF, val properties: Map<String, Any?>, val parent: Node?,
     ) {
         val bounds by lazy(LazyThreadSafetyMode.NONE, bounds)
         fun lineage() = generateSequence(this) { it.parent }
-        val text: String get() = (properties["Text"] as? List<*>)?.joinToString("") { it.toString() }.orEmpty()
-        val description: String get() = (properties["ContentDescription"] as? List<*>)?.joinToString(" ").orEmpty()
-        val selected: Boolean get() = lineage().any { it.properties["Selected"] == true }
+        val text: String = (properties["Text"] as? List<*>)?.joinToString("") { it.toString() }.orEmpty()
+        val description: String = (properties["ContentDescription"] as? List<*>)?.joinToString(" ").orEmpty()
+        val selected: Boolean = properties["Selected"] == true || parent?.selected == true
         // Labels may contribute a descriptive OnClick with no callback. Keep looking for the native action.
-        val action: Any? get() = lineage().mapNotNull { it.properties["OnClick"] }.firstOrNull { callback(it) != null }
+        val action: Any? get() {
+            var node: Node? = this
+            while (node != null) {
+                val value = node.properties["OnClick"]
+                if (value != null && callback(value) != null) return value
+                node = node.parent
+            }
+            return null
+        }
     }
     data class Tab(val cell: View, val title: TextView)
     var tabs: List<Tab> = emptyList(); private set
@@ -94,19 +103,45 @@ internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGro
     var diagnostic: String = ""; private set
     val searchText = TextView(header.context)
     private var lastRefresh = 0L
+    private var bound = false
+    private fun belongs(root: ViewGroup, view: View): Boolean {
+        if (!view.isAttachedToWindow) return false
+        var ancestor = view
+        repeat(49) {
+            if (ancestor === root) return true
+            ancestor = ancestor.parent as? View ?: return false
+        }
+        return false
+    }
     fun needsRefresh(now: Long): Boolean = now - lastRefresh >= 2000L ||
-        (now - lastRefresh >= 300L && owners.values.any { it.isDirty || it.isLayoutRequested })
+        (now - lastRefresh >= 300L && owners.any { (root, owner) ->
+            owner.isDirty || owner.isLayoutRequested || !belongs(root, owner)
+        })
 
     private fun nodes(root: ViewGroup): List<Node> {
-        fun owner(view: View): View? {
-            if (view.javaClass.methods.any { it.name == "getSemanticsOwner" && it.parameterCount == 0 }) return view
-            if (view is ViewGroup) for (i in 0 until view.childCount) owner(view.getChildAt(i))?.let { return it }
-            return null
+        var remaining = 512
+        var match: View? = null
+        fun discover(view: View, depth: Int): Boolean {
+            if (--remaining < 0 || depth > 48) return false
+            if (view !== root && (view === strip || view === header)) return true
+            if (getter(view.javaClass, "getSemanticsOwner") != null) {
+                if (match != null) return false
+                match = view
+                return true // descendants belong to the outer Compose owner
+            }
+            if (view is ViewGroup) for (i in 0 until view.childCount) {
+                if (!discover(view.getChildAt(i), depth + 1)) return false
+            }
+            return true
         }
-        val host = owners[root]?.takeIf { it.isAttachedToWindow } ?: owner(root)?.also { owners[root] = it } ?: run {
-            debug.append("noOwner=${root.javaClass.name} children=${(0 until root.childCount).map { root.getChildAt(it).javaClass.name }};")
+        val unique = discover(root, 0)
+        val host = match
+        if (!unique || host == null) {
+            owners.remove(root)
+            debug.append("ownerMissingOrAmbiguous=${root.javaClass.name} children=${root.childCount};")
             return emptyList()
         }
+        owners[root] = host
         val semantics = call(host, "getSemanticsOwner") ?: run { debug.append("ownerNull;"); return emptyList() }
         val first = call(semantics, "getUnmergedRootSemanticsNode")
             ?: call(semantics, "getRootSemanticsNode")
@@ -121,6 +156,7 @@ internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGro
             while (iterator.hasNext()) {
                 val entry = iterator.next() as? Map.Entry<*, *> ?: continue
                 val key = entry.key ?: continue
+                if (keyNames.size >= 128 && !keyNames.containsKey(key)) keyNames.clear()
                 if (!keyNames.containsKey(key)) keyNames[key] = call(key, "getName") as? String ?: key.javaClass.declaredFields.asSequence()
                     .filter { !Modifier.isStatic(it.modifiers) && it.type == String::class.java }
                     .mapNotNull { field -> runCatching { field.isAccessible = true; field.get(key) as? String }.getOrNull() }
@@ -131,7 +167,7 @@ internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGro
                 if (name !in propertyNames) continue
                 props[name] = entry.value
             }
-            val node = Node(host, {
+            val node = Node(root, host, {
                 val rawBounds = bounds(raw)
                 if (rawBounds != null) {
                     fun edge(name: String) = (call(rawBounds, name) as? Number)?.toFloat() ?: 0f
@@ -178,6 +214,8 @@ internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGro
         }
         override fun performClick(): Boolean {
             lastRefresh = 0L
+            if (!bound || owners[actionNode.region] !== actionNode.source ||
+                !belongs(actionNode.region, actionNode.source)) return false
             // Invoke the native AccessibilityAction's real callback, even while its source is hidden.
             val action = actionNode.action ?: return false
             val function = callback(action) ?: return false
@@ -200,42 +238,84 @@ internal open class ComposeHomeBinding(val header: ViewGroup, val strip: ViewGro
 
     fun refresh(dark: Boolean): Boolean {
         lastRefresh = android.os.SystemClock.uptimeMillis()
+        bound = false
         debug.setLength(0)
         val top = nodes(header)
         val row = nodes(strip)
-        val candidates = row.filter { it.text.isNotBlank() && it.action != null }
-            .distinctBy { it.text }
+        fun sameAction(first: Node, second: Node): Boolean {
+            val action = first.action ?: return false
+            val other = second.action ?: return false
+            return action === other || callback(action)?.let { it === callback(other) } == true
+        }
+        val byTitle = LinkedHashMap<String, Node>()
+        for (node in row) {
+            if (node.text.isBlank() || node.action == null) continue
+            val previous = byTitle[node.text]
+            if (previous != null && !sameAction(previous, node)) {
+                diagnostic = "ambiguous channel"
+                return false
+            }
+            if (previous == null || (!previous.selected && node.selected)) byTitle[node.text] = node
+        }
+        val candidates = byTitle.values
         diagnostic = "top=${top.size} row=${row.size} tabs=${candidates.map { it.text }} actions=${top.filter { it.action != null }.map { it.description }} debug=$debug" +
-            if (candidates.isEmpty()) " rows=" + row.map { node -> node.properties.mapValues { (_, v) -> v.toString() } } else ""
-        if (!spec.channels.all { label -> candidates.any { it.text == label } }) return false
-        fun topNode(vararg labels: String) = top.firstOrNull { node -> labels.any { node.description.contains(it, true) } }
-        val face = topNode(*spec.avatar.toTypedArray()) ?: topNode(*spec.account.toTypedArray()) ?: return false
-        val faceAction = topNode(*spec.account.toTypedArray())?.takeIf { it.action != null } ?: face
-        val searchImage = topNode(*spec.searchIcon.toTypedArray())
+            if (candidates.isEmpty()) " noSelectableTabs" else ""
+        if (spec.channels.isEmpty()) {
+            // A native, variable set of tabs must map one-to-one to actions.
+            if (candidates.size !in 2..7) return false
+            val actions = IdentityHashMap<Any, Boolean>()
+            for (candidate in candidates) {
+                val action = candidate.action?.let(::callback) ?: return false
+                if (actions.put(action, true) != null) return false
+            }
+        } else if (!spec.channels.all { label -> candidates.any { it.text == label } }) return false
+        var ambiguous = false
+        fun topNode(labels: List<String>): Node? {
+            if (labels.isEmpty()) return null
+            var result: Node? = null
+            for (node in top) {
+                if (labels.none { node.description.contains(it, true) }) continue
+                val previous = result
+                if (previous == null) result = node
+                else if (previous.action != null && node.action != null && !sameAction(previous, node)) {
+                    ambiguous = true
+                    return null
+                } else if (previous.action == null && node.action != null) result = node
+            }
+            return result
+        }
+        val face = topNode(spec.avatar) ?: topNode(spec.account) ?: return false
+        val faceAction = topNode(spec.account)?.takeIf { it.action != null } ?: face
+        val searchImage = topNode(spec.searchIcon)
         val searchAction = searchImage?.lineage()?.firstOrNull { it.action != null }
-            ?: topNode(*spec.search.toTypedArray())?.takeIf { it.action != null } ?: return false
-        val mail = topNode(*spec.message.toTypedArray())?.takeIf { it.action != null }
-        if (spec.requireMessage && mail == null) return false
+            ?: topNode(spec.search)?.takeIf { it.action != null } ?: return false
+        val mail = topNode(spec.message)?.takeIf { it.action != null }
+        val gameNode = topNode(spec.game)
+        if (ambiguous || (spec.requireMessage && mail == null)) return false
         fun part(old: View?, node: Node?, action: Node? = node, artwork: Boolean = false): View? {
             if (node == null || action == null) return null
             return (old as? NativePart)?.apply { update(node, action) } ?: NativePart(header.context, node, action, artwork)
         }
         avatar = part(avatar, face, faceAction, artwork = true)
         message = part(message, mail, artwork = true)
-        game = part(game, topNode(*spec.game.toTypedArray()))
+        game = part(game, gameNode)
         search = part(search, searchAction)
         val oldTabs = tabs.associateBy { it.title.text.toString() }
         tabs = candidates.map { node ->
             val old = oldTabs[node.text]
             val title = old?.title ?: TextView(header.context)
-            title.text = node.text; title.isSelected = node.selected
-            title.setTextColor(if (dark) Color.WHITE else Color.BLACK)
+            if (title.text.toString() != node.text) title.text = node.text
+            if (title.isSelected != node.selected) title.isSelected = node.selected
+            val color = if (dark) Color.WHITE else Color.BLACK
+            if (old == null || title.currentTextColor != color) title.setTextColor(color)
             Tab(part(old?.cell, node)!!, title)
         }
         val word = top.firstOrNull { it.text.isNotBlank() }?.text ?: "搜索"
-        searchText.text = word
+        if (searchText.text.toString() != word) searchText.text = word
         searchText.textSize = 14f
-        searchText.setTextColor(if (dark) 0xFFBBBBBB.toInt() else 0xFF777777.toInt())
+        val searchInk = if (dark) 0xFFBBBBBB.toInt() else 0xFF777777.toInt()
+        if (searchText.currentTextColor != searchInk) searchText.setTextColor(searchInk)
+        bound = true
         return true
     }
 }

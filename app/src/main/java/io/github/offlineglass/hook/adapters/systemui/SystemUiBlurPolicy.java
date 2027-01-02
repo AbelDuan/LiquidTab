@@ -2,6 +2,12 @@ package io.github.offlineglass.hook.adapters.systemui;
 
 public final class SystemUiBlurPolicy {
     private SystemUiBlurPolicy() {}
+    // Plugin CommonUtils.blurRadiusOfRatio maps (0, 1] to [1, 100],
+    // reserving zero for a clear. Preserve the intermediate animation.
+    public static int volumePlatformRadius(int original, int target) {
+        if (original <= 0 || target <= 0) return 0;
+        return Math.max(1, scaledRadius(target, (original - 1) / 99f));
+    }
     public static int scaledRadius(int nativeRequest, float fraction) {
         float value = Float.isFinite(fraction) ? Math.max(0f, Math.min(1f, fraction)) : 1f;
         return Math.round(Math.max(0, nativeRequest) * value);

@@ -38,7 +38,7 @@ internal class MeituanTakeoutBinding private constructor(
     private var renderedDiagnostic = ""
     private var renderedDiagnosticWrites = 0
     fun describeBoundNavigation(host: io.github.offlineglass.hook.GlassHostLayout?) {
-        if (renderedDiagnosticWrites >= 16) return
+        if (renderedDiagnosticWrites >= 16 || !Log.isLoggable("TakeoutBinding", Log.DEBUG)) return
         val state = "hostSlots=${host?.adapterSlotCount} hiddenMask=${host?.config?.hiddenMask}\n" +
             slots.mapIndexed { index, cell ->
                 "slot=$index role=${cell.role} root=${cell.root.visibility}:${cell.root.width}x${cell.root.height} " +
@@ -57,10 +57,11 @@ internal class MeituanTakeoutBinding private constructor(
         issue = reason
     }
     fun index(role: Role): Int = MeituanTakeoutContract.uniqueRole(slots.map { it.role }, role)
-    fun selected(): Int? = slots.indices.filter { slots[it].root.isSelected }.singleOrNull()
+    fun selected(): Int? = slots.indices.singleOrNull { slots[it].root.isSelected }
     fun valid(): Boolean = row.isAttachedToWindow && row.parent === shell &&
         pageContainer.parent === shell.parent && pageContainer.rootView === row.rootView && slots.size == row.childCount &&
-        slots.withIndex().all { (index, cell) ->
+        slots.indices.all { index ->
+            val cell = slots[index]
             row.getChildAt(index) === cell.root && cell.root.tag == index &&
                 cell.normal.tag == index &&
                 cell.title.isAttachedToWindow && descendant(cell.title, cell.root) &&
@@ -75,19 +76,31 @@ internal class MeituanTakeoutBinding private constructor(
         if (observer?.isAlive != true) observer = row.viewTreeObserver.also {
             it.addOnGlobalLayoutListener(layout)
         }
-        if (pageIndex != index || page?.root?.isShown == false) { dirty = true; page = null; pageIndex = index }
+        if (pageIndex != index || page?.root?.isShown == false ||
+            page?.let { it.root.parent !== pageContainer } == true) {
+            dirty = true
+            page = null
+            pageIndex = index
+            nextPageProbe = 0L
+        }
         if (page?.let { p ->
                 p.profileScroll?.let { !it.isAttachedToWindow || !descendant(it, p.root) } == true ||
                     p.orderChain.any { !it.isAttachedToWindow || !descendant(it, p.root) }
-            } == true) { dirty = true; page = null }
-        if (!dirty || SystemClock.uptimeMillis() < nextPageProbe) return page
-        nextPageProbe = SystemClock.uptimeMillis() + 250L
+            } == true) { dirty = true; page = null; nextPageProbe = 0L }
+        if (!dirty) return page
+        val now = SystemClock.uptimeMillis()
+        if (now < nextPageProbe) return page
+        nextPageProbe = now + 250L
         dirty = false
         val roots = (0 until pageContainer.childCount).mapNotNull { pageContainer.getChildAt(it) as? ViewGroup }
             .filter { it.isShown && it.width >= pageContainer.width * .9f && it.height >= pageContainer.height * .5f }
         val root = roots.singleOrNull() ?: run { page = null; report("visible page owner absent or ambiguous"); return null }
-        val nodes = tree(root, 1200, 18) ?: run { page = null; report("page discovery budget exhausted"); return null }
         val role = slots.getOrNull(index)?.role
+        // Only orders and profile consume nested scroll geometry.
+        if (role != Role.PROFILE && role != Role.ORDERS) {
+            return Page(root, null, emptyList()).also { page = it }
+        }
+        val nodes = tree(root, 1200, 18) ?: run { page = null; report("page discovery budget exhausted"); return null }
         var scroll: ScrollView? = null
         var chain = emptyList<View>()
         if (role == Role.PROFILE) {
@@ -106,8 +119,8 @@ internal class MeituanTakeoutBinding private constructor(
             val pager = pagers.singleOrNull()
             val viewport = pager?.parent as? ViewGroup
             if (pager != null && viewport != null) {
+                val visible = android.graphics.Rect()
                 val lists = tree(pager, 900, 12)?.filter { view ->
-                    val visible = android.graphics.Rect()
                     inherits(view, "androidx.recyclerview.widget.RecyclerView") && view.isShown &&
                         view.getGlobalVisibleRect(visible) && visible.width() >= root.width * .8f &&
                         view.width >= root.width * .9f && view.height >= pager.height * .7f
@@ -127,7 +140,7 @@ internal class MeituanTakeoutBinding private constructor(
 
     fun release() {
         observer?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(layout)
-        observer = null; page = null; dirty = true
+        observer = null; page = null; dirty = true; nextPageProbe = 0L
     }
 
     companion object {
@@ -137,7 +150,7 @@ internal class MeituanTakeoutBinding private constructor(
         private var diagnostic = ""
         private var diagnosticWrites = 0
         private fun describeNavigation(root: View, nodes: List<View>?) {
-            if (diagnosticWrites >= 16) return
+            if (diagnosticWrites >= 16 || !Log.isLoggable("TakeoutBinding", Log.DEBUG)) return
             val rows = nodes.orEmpty().filterIsInstance<ViewGroup>().filter { name(it) == "pagerindicator" }
             val state = rows.joinToString("\n") { row ->
                 "row children=${row.childCount} size=${row.width}x${row.height} visibility=${row.visibility}\n" +
@@ -156,7 +169,7 @@ internal class MeituanTakeoutBinding private constructor(
             runCatching { java.io.File(root.context.getExternalFilesDir(null), "liquidtab-takeout-navigation.txt")
                 .writeText("pid=${android.os.Process.myPid()}\n$state\n") }
         }
-        fun name(view: View): String = runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("")
+        fun name(view: View): String = if (view.id == View.NO_ID || view.id == 0) "" else runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("")
         fun descendant(view: View, ancestor: View): Boolean {
             var node: View? = view
             repeat(32) { if (node === ancestor) return true; node = node?.parent as? View }

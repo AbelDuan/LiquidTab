@@ -17,6 +17,7 @@ internal object ChatGptBindings {
     private class Handles {
         val methods = mutableMapOf<String, Method>()
         val fields = mutableMapOf<String, Field>()
+        var outline: ChatGptNativeContract.OutlineCall? = null
         val types = mutableMapOf<String, Class<*>>()
     }
     private data class Discovery(
@@ -34,7 +35,7 @@ internal object ChatGptBindings {
         private set
     private var started = false
     private var finished = false
-    private const val SCHEMA = "chatgpt-semantic-contract-14"
+    private const val SCHEMA = "chatgpt-semantic-contract-16"
 
     fun ensure(activity: Activity): Boolean {
         if (ready) return true
@@ -161,6 +162,16 @@ internal object ChatGptBindings {
                 }
             }
             if (capability == Capability.GLASS) {
+                val outline = result.methods.getValue("shape.outline")
+                require(outline.declaringClass == result.fields.getValue("background.shape").type)
+                require(result.fields.getValue("layout.owner").type.isAssignableFrom(result.methods.getValue("owner.nodes").declaringClass))
+                val placement = result.methods.getValue("layout.placed")
+                require(placement.declaringClass == result.fields.getValue("layout.owner").declaringClass &&
+                    placement.returnType == Boolean::class.javaPrimitiveType && placement.parameterCount == 0 &&
+                    !java.lang.reflect.Modifier.isStatic(placement.modifiers))
+                result.outline = ChatGptNativeContract.OutlineCall(
+                    outline, result.fields.getValue("parameters.direction").type, result.fields.getValue("parameters.density").type
+                )
                 require(result.methods.getValue("background.draw").parameterTypes.single() == result.types.getValue("scope.type"))
                 require(result.fields.getValue("node.coordinate").type == result.types.getValue("coordinate.type"))
                 require(result.methods.getValue("layout.draw").parameterTypes[0].isAssignableFrom(result.types.getValue("canvas.type")))
@@ -171,6 +182,7 @@ internal object ChatGptBindings {
     }
 
     private fun publish(resolved: Handles) {
+        resolved.outline?.let { handles.outline = it }
         handles.methods.putAll(resolved.methods)
         handles.fields.putAll(resolved.fields)
         handles.types.putAll(resolved.types)
@@ -182,6 +194,9 @@ internal object ChatGptBindings {
         "D"->Double::class.javaPrimitiveType!!;"S"->Short::class.javaPrimitiveType!!;"C"->Char::class.javaPrimitiveType!!
         else->Class.forName(if(descriptor.startsWith("L"))descriptor.substring(1,descriptor.length-1).replace('/','.') else descriptor.replace('/','.'),false,loader)
     }
+    fun outline(shape: Any, size: Long, direction: Any?, parameters: Any): Any =
+        checkNotNull(handles.outline).invoke(shape, size, direction, read("parameters.density", parameters))
+
     fun method(role:String)=handles.methods.getValue(role)
     fun field(role:String)=handles.fields.getValue(role)
     fun optionalType(role:String)=handles.types[role]

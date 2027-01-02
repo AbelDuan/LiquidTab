@@ -24,7 +24,12 @@ internal class ClassicalMiniPlayer(private val bottom: GlassHostLayout) {
     private var native: ClassicalNavigationDraw.PlayerBinding? = null
     private var navigation: ClassicalNavigationDraw.Binding? = null
     private var attempted = false
-    private var layoutKey: List<Int>? = null
+    private var bodyId = 0
+    private var artworkId = 0
+    private var touchId = 0
+    private val face = Rect()
+    private val sample = Rect()
+    private var baseConfig: GlassConfig? = null
     private var revision: Int? = null
     private val recorded = RenderNode("classical-native-player")
     private val sceneBounds = Rect()
@@ -62,11 +67,13 @@ internal class ClassicalMiniPlayer(private val bottom: GlassHostLayout) {
             clear()
             return
         }
-        val key = listOf(player.body, player.artwork, player.touch)
-        if (binding !== navigation || key != layoutKey) {
+        if (binding !== navigation || bodyId != player.body || artworkId != player.artwork ||
+            touchId != player.touch || (panel != null && panel?.parent !== container)) {
             clear()
             navigation = binding
-            layoutKey = key
+            bodyId = player.body
+            artworkId = player.artwork
+            touchId = player.touch
         }
         if (!attempted) {
             native = binding.bindPlayer(player)
@@ -78,10 +85,12 @@ internal class ClassicalMiniPlayer(private val bottom: GlassHostLayout) {
         val playerDraw = native ?: return
         val density = bottom.resources.displayMetrics.density
         val margin = (16f * density).roundToInt()
-        val face = Rect(player.bounds).apply { inset(margin, 0) }
+        face.set(player.bounds)
+        face.inset(margin, 0)
         binding.owner.getLocationOnScreen(ownerLocation)
         container.getLocationOnScreen(containerLocation)
-        val sample = Rect(face).apply { offset(-ownerLocation[0], -ownerLocation[1]) }
+        sample.set(face)
+        sample.offset(-ownerLocation[0], -ownerLocation[1])
         if (revision != player.revision || sceneBounds != sample || !recorded.hasDisplayList()) {
             if (!playerDraw.capture(recorded, sample)) {
                 show(false)
@@ -115,15 +124,16 @@ internal class ClassicalMiniPlayer(private val bottom: GlassHostLayout) {
             playingLayoutProgress = progress
             foreground?.invalidate()
         }
-        val configuration = bottom.config.copy(
-            detachedPublish = false,
-            hiddenMask = 0,
-            barHeight = face.height() / density,
-            cornerRadiusPercent = 50f,
-            selectedAccent = false,
-        )
         val old = material
-        material = configuration
+        val source = bottom.config
+        val height = face.height() / density
+        val configuration = if (old != null && baseConfig == source && old.barHeight == height) old else {
+            baseConfig = source
+            source.copy(
+                detachedPublish = false, hiddenMask = 0, barHeight = height,
+                cornerRadiusPercent = 50f, selectedAccent = false,
+            ).also { material = it }
+        }
         val glass = panel ?: createPanel(container, binding.owner, configuration)
         val artwork = foreground ?: createForeground(container)
         place(glass, left, top, width, face.height())
@@ -256,7 +266,7 @@ internal class ClassicalMiniPlayer(private val bottom: GlassHostLayout) {
         native = null
         navigation = null
         attempted = false
-        layoutKey = null
+        baseConfig = null
         revision = null
         latestRow = null
         motion.reset()

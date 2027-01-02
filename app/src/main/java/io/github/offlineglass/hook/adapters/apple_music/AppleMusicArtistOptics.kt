@@ -45,7 +45,7 @@ internal fun drawAppleMusicControlRim(
     shader.setFloatUniform("strokeAlphaMul", .12f)
     val x = (direction shr 16) / 256f
     val y = direction.toShort() / 256f
-    shader.setFloatUniform("lightDir1", .7071068f * (x + y), .7071068f * (y - x), -.05f)
+    shader.setFloatUniform("lightDir1", x, y, -.05f)
     shader.setFloatUniform("lightDir2", 0f, .1f, -.5f)
     shader.setFloatUniform("lightIntensity1", 1f)
     shader.setFloatUniform("lightIntensity2", .4f)
@@ -423,6 +423,7 @@ internal object AppleMusicArtistOptics {
         val native: AppleMusicArtistCompose.Material, val originalBounds: Rect,
         private val settingsBack: Boolean = false,
         private val albumDetail: Boolean = false,
+        playlistToolbar: Boolean = false,
         private val standaloneToolbar: Boolean = false,
         edgeShader: (() -> RuntimeShader)? = null,
         private val tintFraction: () -> Float = { 1f },
@@ -675,7 +676,7 @@ internal object AppleMusicArtistOptics {
         private val glass = io.github.offlineglass.hook.glasmio.GlasmioControls()
         private var glassRevision = 0L
         private var lastPageTint = Float.NaN
-        private val retainArtist = !albumDetail && !settingsBack
+        private val retainArtist = (!albumDetail || playlistToolbar) && !settingsBack
         private var artistLens: AppleMusicArtistLens? = null
         private var lensUnavailable = false
         private var outside = false

@@ -34,9 +34,16 @@ internal class JdNavigationState(private val host: GlassHostLayout) : AppNavigat
     private var browseExitRow: java.lang.ref.WeakReference<ViewGroup>? = null
     private var lastSnapshotProbeAt = 0L
     private var lastSnapshotProbeSource: ViewGroup? = null
+    private var missingNavigationLayout = -1
+    private var missingNavigationUntil = 0L
     private var lastUiBarAnimating = false
     private var lostWindowFocus = false
-    private var nativeBackdropScene: android.view.View? = null
+    private var sceneViews: List<android.view.View>? = null
+    private var nativeBackdropScene: android.view.View?
+        get() = sceneViews?.get(0)
+        set(value) {
+            if (value !== nativeBackdropScene) sceneViews = value?.let { listOf(it) }
+        }
     private var previewSceneRevision = -1
     private var backdropGeometry = Long.MIN_VALUE
     private val backdropSceneLocation = IntArray(2)
@@ -138,9 +145,21 @@ internal class JdNavigationState(private val host: GlassHostLayout) : AppNavigat
         val glassHost = host as? GlassHostLayout ?: return false
         val current = glassHost.navigationSource
         if (current != null && current.isAttachedToWindow && current.isShown && current.width > 0 &&
-            JdNavigationBinding.resolve(current) != null) return false
+            current.height > 0 && JdNavigationBinding.resolve(current) != null) {
+            missingNavigationUntil = 0L
+            return false
+        }
+        val now = android.os.SystemClock.uptimeMillis()
+        // The existing layout observer invalidates a miss before the next laid-out row draws.
+        if (now < missingNavigationUntil && frameListenerRoot === glassHost.rootView &&
+            missingNavigationLayout == layoutProbe.layoutVersion) return false
         val content = glassHost.activityForAdapter()?.findViewById<ViewGroup>(android.R.id.content) ?: return false
-        val view = JdNavigationBinding.find(content)?.view ?: return false
+        val view = JdNavigationBinding.find(content)?.view ?: run {
+            missingNavigationLayout = layoutProbe.layoutVersion
+            missingNavigationUntil = now + 100L
+            return false
+        }
+        missingNavigationUntil = 0L
         glassHost.navigationSource = view
         checkoutController.onNavigationRebound()
         flashControlsController.nextFindAt = 0L
@@ -189,7 +208,6 @@ internal class JdNavigationState(private val host: GlassHostLayout) : AppNavigat
         artwork.prepare(source, slotCount)
         if (artwork.jdStaticIconsPopulated && !artwork.artworkRefreshPending) {
             if (!touching && !visualAnimating && snapshot?.isRecycled == false) {
-                artwork.prepare(source, slotCount)
                 artwork.refreshBadges(snapshot)
             }
             return true
@@ -207,9 +225,19 @@ internal class JdNavigationState(private val host: GlassHostLayout) : AppNavigat
         return true
     }
 
+    override fun canCompareSoftwarePixels(): Boolean =
+        nativeBackdropScene == null && opticalCache.backdropBarSourceRect == null
+
+    override fun onSoftwareBackdropRecorded() {
+        // A previous Surface frame used edge-limited padding. The software
+        // input already covers the full lens and has no GPU source crop.
+        if (opticalCache.backdropBarSourceRect != null) onOpticalBackdropCaptured(null)
+    }
+
     override fun drawSampledBackdrop(
         canvas: Canvas, bitmap: Bitmap, destination: RectF, paint: Paint,
     ): Boolean {
+        if (bitmap.config != Bitmap.Config.HARDWARE) return false
         val source = opticalCache.backdropBarSourceRect ?: return false
         if (source.width() <= 0 || source.height() <= 0) return false
         canvas.drawBitmap(bitmap, source, destination, paint)
@@ -427,7 +455,7 @@ internal class JdNavigationState(private val host: GlassHostLayout) : AppNavigat
     override fun resolveBackdropScene(host: android.view.View): android.view.View? = nativeBackdropScene
 
     override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<android.view.View>? =
-        nativeBackdropScene?.let { listOf(it) }
+        sceneViews
 
     override fun canReuseLiveBackdrop(selectedIndex: Int): Boolean =
         nativeBackdropScene != null && opticalCache.liveBackdropEpoch == opticalCache.backdropEpoch &&
@@ -571,6 +599,7 @@ internal class JdNavigationState(private val host: GlassHostLayout) : AppNavigat
     }
 
     override fun onHostDetached() {
+        missingNavigationUntil = 0L
         lastNativeTab = -1
         frameListenerRoot = null
         JdClassicLayout.release(host)

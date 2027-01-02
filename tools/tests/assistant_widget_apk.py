@@ -27,7 +27,11 @@ def verify(apk):
         if scope != archive.read("assets/xposed_scope"):
             raise ValueError("Modern and legacy scope lists differ")
         required = {"android", "com.miui.home", "com.miui.personalassistant", "com.mi.health"}
-        missing = required.difference(scope.decode().splitlines())
+        conditional = set(archive.read("assets/liquidtab_hyperos_scope").decode().splitlines())
+        common = set(scope.decode().splitlines())
+        if common & conditional or not {"android", "com.miui.home", "com.miui.personalassistant"} <= conditional:
+            raise ValueError("Assistant system dependencies must be HyperOS-only")
+        missing = required.difference(common | conditional)
         if missing:
             raise ValueError(f"Missing Assistant scope: {sorted(missing)}")
 

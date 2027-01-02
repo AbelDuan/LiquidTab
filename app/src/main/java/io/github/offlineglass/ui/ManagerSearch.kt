@@ -51,15 +51,12 @@ internal fun ManagerSearchHost(
                 content { config, tabs ->
                     val height = managerBottomBarSlotHeight(config).dp
                     val gap = managerDockGap(config)
+                    val sideGap = managerDockGap(config, config.fullBarSideMarginPercent)
                     val barHeight = height - gap - 16.dp
                     val side = minOf(barHeight, io.github.neoruaa.glasmio.ui.NavigationBarSurfaceHeight)
                     val buttonGap = gap + (barHeight - side) / 2
                     val hidden by remember { derivedStateOf { transition.progress >= 0.999f } }
                     if (!hidden) {
-                        val scale = if (LocalManagerLanguage.current ==
-                            io.github.offlineglass.config.ManagerLanguage.CHINESE) 1f else 1.2f
-                        val tabWidth = config.tabWidth.coerceIn(64f, 92f).dp
-                        val barWidth = 8.dp + (tabWidth * ManagerPage.available.size - 8.dp) * scale
                         val spacing = 8.dp
                         val controls: @Composable RowScope.() -> Unit = {
                             Box(Modifier.weight(1f)) { tabs() }
@@ -72,9 +69,9 @@ internal fun ManagerSearchHost(
                                 backdrop = scene,
                             )
                         }
-                        Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        Box(Modifier.fillMaxWidth().padding(horizontal = sideGap),
                             contentAlignment = Alignment.BottomCenter) {
-                            val dock = Modifier.width(barWidth + spacing + side)
+                            val dock = Modifier.fillMaxWidth()
                                 .graphicsLayer { alpha = (1f - transition.progress).coerceIn(0f, 1f) }
                             if (joinControls) {
                                 // The native press already expands the bar into the 8 dp gap.

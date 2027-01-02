@@ -118,6 +118,7 @@ internal object MeituanTakeoutSplash {
     }
 
     private fun report(context: Context, status: String) {
+        if (!android.util.Log.isLoggable("TakeoutBinding", android.util.Log.DEBUG)) return
         runCatching { java.io.File(context.getExternalFilesDir(null), "liquidtab-takeout-splash.txt")
             .writeText("pid=${android.os.Process.myPid()} $status\n") }
     }

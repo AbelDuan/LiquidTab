@@ -1,5 +1,8 @@
 package io.github.offlineglass.hook.adapters.douyin
 
+import io.github.offlineglass.hook.adapters.shortfeed.FeedTopFold
+import io.github.offlineglass.hook.adapters.shortfeed.FeedTabProbe
+
 import io.github.offlineglass.hook.glasmio.GlasmioMenuMotion
 import android.app.Activity
 import android.content.Context
@@ -28,6 +31,7 @@ import io.github.offlineglass.hook.topbar.TopBarRole
 import io.github.offlineglass.hook.topbar.TopBarChannelHost
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.HookConfigReader
+import io.github.offlineglass.hook.navigation.FeedNavigationCollapse
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 import io.github.offlineglass.hook.adapters.AppNavigationState
@@ -53,6 +57,17 @@ internal object DouyinTopBar {
             .singleOrNull { it.row.rootView === root && it.canOpenSearch() }
 
     fun openSearch(root: View): Boolean = searchSession(root)?.openNativeSearch() == true
+
+    fun lightContent(root: View): Boolean? {
+        var visible: Session? = null
+        for (ref in sessions.values) {
+            val session = ref.get() ?: continue
+            if (session.row.rootView !== root || !session.row.isShown) continue
+            if (visible != null) return null
+            visible = session
+        }
+        return visible?.dark()?.not()
+    }
     private val main = Handler(Looper.getMainLooper())
     private val observed = WeakHashMap<View, Boolean>()
     private val recoveryAt = WeakHashMap<View, Long>()
@@ -125,13 +140,19 @@ internal object DouyinTopBar {
         Session(row, content).also { sessions[row] = WeakReference(it); it.start() }
     }
 
-    private class Overlay(context: Context) : FrameLayout(context), AdapterOwnedOverlay
+    private class Overlay(context: Context) : FrameLayout(context), AdapterOwnedOverlay {
+        var compactTouch: ((MotionEvent) -> Boolean)? = null
+        override fun dispatchTouchEvent(event: MotionEvent) =
+            compactTouch?.invoke(event) == true || super.dispatchTouchEvent(event)
+    }
     private data class Tab(val cell: View, val text: TextView, val id: String, val nativePosition: Int = -1)
     private data class Input(val clickable: Boolean, val longClickable: Boolean, val focusable: Boolean)
 
     private class Session(val row: ViewGroup, val content: FrameLayout) : ViewTreeObserver.OnPreDrawListener {
         val overlay = Overlay(row.context).apply { clipChildren = false; clipToPadding = false }
         private val inputs = WeakHashMap<View, Input>()
+        private val fold = FeedTopFold(overlay)
+        private var lastMaterial: GlassConfig? = null
         private val originalAlpha = row.alpha
         private val originalAccessibility = row.importantForAccessibility
         private val tabs = ArrayList<Tab>()
@@ -165,16 +186,33 @@ internal object DouyinTopBar {
         private var suppressed = false
         private var stopped = false
         private var active = false
-        private var lastDiscover = 0L
+        private var nextBindingAttempt = 0L
+        private val tabProbe = FeedTabProbe(100L)
         private val rowRect = Rect()
         private val contentPos = IntArray(2)
         private val rowPos = IntArray(2)
         private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+        private val labelMetrics = Paint.FontMetrics()
+        private var compactTitle: String? = null
+        private var compactSize = 0f
+        private var compactTextWidth = 0f
         private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
         }
 
         fun start() {
+            overlay.compactTouch = { event ->
+                menu == null && fold.touch(event, hosts.getOrNull(1)) { side ->
+                    when (side) {
+                        FeedTopFold.Hit.DRAWER -> tap(0, 0)
+                        FeedTopFold.Hit.MENU -> toggleMenu()
+                        FeedTopFold.Hit.SEARCH -> tap(2, 0)
+                        FeedTopFold.Hit.EXPAND -> bottomHosts[row.rootView]?.get()?.let {
+                            FeedNavigationCollapse.expandFromCompanion(it)
+                        }
+                    }
+                }
+            }
             content.addView(overlay, FrameLayout.LayoutParams(-1, -1))
             row.viewTreeObserver.addOnPreDrawListener(this)
             android.util.Log.i("OfflineGlassDouyin", "top bar observed native=${row.javaClass.name}")
@@ -184,8 +222,10 @@ internal object DouyinTopBar {
             if (status == lastBindingReport || bindingReports >= 12) return
             lastBindingReport = status; bindingReports++
             val message = "time=${System.currentTimeMillis()} pid=${android.os.Process.myPid()} $status\n"
-            val file = java.io.File(row.context.getExternalFilesDir(null), "dy_topbar_native_order_status.txt")
-            Thread { runCatching { file.writeText(message) } }.start()
+            val app = row.context.applicationContext ?: return
+            HookConfigReader.onStartupWorker {
+                app.getExternalFilesDir(null)?.resolve("dy_topbar_native_order_status.txt")?.writeText(message)
+            }
         }
 
         override fun onPreDraw(): Boolean {
@@ -204,8 +244,10 @@ internal object DouyinTopBar {
         }
 
         private fun update() {
-            val config = HookConfigReader.read(row.context, row.context.packageName)
+            val bottom = bottomHosts[row.rootView]?.get()?.takeIf { it.isAttachedToWindow }
+            val config = bottom?.config ?: HookConfigReader.startupSnapshot(row.context.packageName) ?: return
             if (!config.enabled || !config.douyinTopBar) {
+                fold.reset()
                 active = false; bindingReady = false
                 overlay.visibility = View.INVISIBLE; closeMenu(); restore(); return
             }
@@ -217,23 +259,23 @@ internal object DouyinTopBar {
             active = row.isShown && parentAlpha > .01f && row.width > 0 && row.height > 0 &&
                 row.getGlobalVisibleRect(rowRect) && rowRect.width() >= row.width * .5f
             if (!active) {
+                if (overlay.visibility == View.VISIBLE) fold.reset()
                 bindingReady = false; overlay.visibility = View.INVISIBLE; closeMenu(); return
             }
             val now = SystemClock.uptimeMillis()
             if (binding == null) {
-                if (now-lastDiscover < 500L) return
-                lastDiscover = now
+                if (now < nextBindingAttempt) return
+                nextBindingAttempt = now + 500L
                 binding = DouyinTopBarBinding.shared(row.context.classLoader)
             }
             val state = binding?.state() ?: run {
                 bindingReady = false; reportBinding("pending=native-current-page-contract"); return
             }
-            if ((now-lastDiscover > 500L || tabs.isEmpty() ||
-                tabs.any { !it.cell.isAttachedToWindow } || tabs.none { it.nativePosition == state.currentPosition }) &&
-                now-lastDiscover >= 100L) {
-                lastDiscover = now
+            val bound = tabs.isNotEmpty() && left?.isAttachedToWindow == true && right?.isAttachedToWindow == true &&
+                tabs.all { it.cell.isAttachedToWindow } && tabs.any { it.nativePosition == state.currentPosition }
+            if (tabProbe.due(now, state.owner, state.count, row.childCount > 0, bound)) {
                 if (!discover(state)) { bindingReady = false; return }
-            }
+            } else if (!bound) { bindingReady = false; return }
             // The native API itself resolves nested/wrapper channel IDs.
             selected = tabs.singleOrNull { it.nativePosition == state.currentPosition }
             if (selected == null || left == null || right == null) {
@@ -264,8 +306,16 @@ internal object DouyinTopBar {
                     }
                 }
                 android.util.Log.i("OfflineGlassDouyin", "top bar attached tabs=${tabs.map { it.text.text }}")
-                runCatching { java.io.File(row.context.getExternalFilesDir(null), "dy_topbar_binding_status.txt")
-                    .writeText("time=${System.currentTimeMillis()} tabs=${tabs.map { it.id }} pins=${DouyinTopTabMotion.PINS}\n") }
+                val message = "time=${System.currentTimeMillis()} tabs=${tabs.map { it.id }} pins=${DouyinTopTabMotion.PINS}\n"
+                row.context.applicationContext?.let { app ->
+                    HookConfigReader.onStartupWorker {
+                        app.getExternalFilesDir(null)?.resolve("dy_topbar_binding_status.txt")?.writeText(message)
+                    }
+                }
+            }
+            if (lastMaterial !== config) {
+                if (lastMaterial != config) hosts.forEach { it.syncAdapterConfig(config) }
+                lastMaterial = config
             }
             hosts[1].updateAdapterSlotCount(shown.size+1, selectedIndex())
             overlay.visibility = View.VISIBLE
@@ -280,17 +330,40 @@ internal object DouyinTopBar {
                 d, 14f * row.resources.displayMetrics.scaledDensity)
             val pill = minOf((channelSizing?.desiredWidth ?: visual.slots()*42*d).roundToInt(),
                 content.width - 2*size - 4*gap).coerceAtLeast(h)
-            val bottom = bottomHosts[row.rootView]?.get()
-            val action = bottom?.takeIf { it.isShown && it.alpha > .01f }
-                ?.animatedNavigationLayout()?.actionIndex
-            hideTopSearch = action == SEARCH_INDEX || action == 2
-            hosts[2].visibility = if (hideTopSearch) View.GONE else View.VISIBLE
-            val total = if (hideTopSearch) pill + gap + size else pill + 2*gap + 2*size
+            val layout = bottom?.animatedNavigationLayout()
+            val action = layout?.actionIndex
+            hideTopSearch = action == SEARCH_INDEX
+            fold.update(hosts[1], layout?.collapseProgress ?: 0f,
+                bottom?.appNavigationState?.glasmioArtworkOpacity() ?: 1f, touching)
+            val title = captions[selected?.id] ?: selected?.text?.text?.toString().orEmpty()
+            val fontSize = 14f * row.resources.displayMetrics.scaledDensity
+            if (compactTitle != title || compactSize != fontSize) {
+                labelPaint.typeface = android.graphics.Typeface.DEFAULT_BOLD
+                labelPaint.textSize = fontSize
+                compactTextWidth = labelPaint.measureText(title)
+                compactSize = fontSize
+                compactTitle = title
+            }
+            val compact = compactTextWidth + 22f * d
+            val panelWidth = fold.width(hosts[1], pill, h, gap, d, !hideTopSearch, compact)
+            val total = if (fold.joined) panelWidth else
+                if (hideTopSearch) pill + gap + size else pill + 2*gap + 2*size
             val x = ((content.width-total)/2).coerceAtLeast(0)
             val y = rowPos[1]-contentPos[1]+(row.height-h)/2
-            place(hosts[0], x, y+(h-size)/2, size, size)
-            place(hosts[1], x+size+gap, y, pill, h)
-            place(hosts[2], x+size+gap+pill+gap, y+(h-size)/2, size, size)
+            hosts[0].visibility = if (fold.joined) View.GONE else View.VISIBLE
+            hosts[2].visibility = if (hideTopSearch || fold.joined) View.GONE else View.VISIBLE
+            if (!fold.joined) {
+                place(hosts[0], x, y+(h-size)/2, size, size)
+                place(hosts[2], x+size+gap+pill+gap, y+(h-size)/2, size, size)
+            }
+            val panelLeft = if (fold.joined) x else x+size+gap
+            place(hosts[1], panelLeft, y, panelWidth, h)
+            // The shared dwell may expire while the dropdown is open. Follow the ellipsis.
+            menuCard?.let { card ->
+                val origin = (card.layoutParams as FrameLayout.LayoutParams).leftMargin
+                card.translationX = (panelLeft - origin).toFloat()
+                card.pivotX = menuCenterX(4*d)
+            }
             if (visual.moving()) hosts.forEach(View::postInvalidateOnAnimation)
             if (overlay.parent === content && content.indexOfChild(overlay) != content.childCount-1) overlay.bringToFront()
         }
@@ -439,7 +512,7 @@ internal object DouyinTopBar {
 
         private fun toggleMenu() {
             if (menu != null) { closeMenu(); return }
-            val config = HookConfigReader.read(row.context, row.context.packageName)
+            val config = lastMaterial ?: HookConfigReader.startupSnapshot(row.context.packageName) ?: return
             val d = row.resources.displayMetrics.density
             val menuTop = (hosts[1].layoutParams as FrameLayout.LayoutParams).topMargin + hosts[1].height + (10*d).roundToInt()
             val bottomInset = content.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.navigationBars())?.bottom ?: 0
@@ -477,7 +550,7 @@ internal object DouyinTopBar {
             menu = root; overlay.addView(root, FrameLayout.LayoutParams(-1, -1)); root.requestFocus()
             if (GlasmioMenuMotion.enabled(material.config)) {
                 menuCard = card
-                card.pivotX = 4*d + (hosts[1].width - 8*d) * visual.menuCenter()
+                card.pivotX = menuCenterX(4*d)
                 card.pivotY = -hosts[1].height / 2f - 10*d
                 card.scaleX = .08f; card.scaleY = .08f; card.alpha = 0f
                 GlasmioMenuMotion.applyTo(card.animate(), material.config)
@@ -509,10 +582,18 @@ internal object DouyinTopBar {
 
         private fun place(v: View, x: Int, y: Int, w: Int, h: Int) {
             val p = v.layoutParams as FrameLayout.LayoutParams
-            if (p.width == w && p.height == h && p.leftMargin == x && p.topMargin == y) return
+            val resize = v.width != w || v.height != h || v.isLayoutRequested
+            if (!resize && v.left == x && v.top == y && p.width == w && p.height == h &&
+                p.leftMargin == x && p.topMargin == y) return
             p.width = w; p.height = h; p.leftMargin = x; p.topMargin = y
             p.gravity = Gravity.TOP or Gravity.LEFT; p.bottomMargin = 0
-            v.layoutParams = p
+            // This is our overlay. Keep its installed params in sync without requesting
+            // another window traversal for every intermediate position.
+            if (w > 0 && h > 0) {
+                if (resize) v.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+                v.layout(x, y, x + w, y + h)
+            }
         }
 
         fun dark(): Boolean = tabs.firstOrNull()?.text?.currentTextColor?.let {
@@ -524,7 +605,7 @@ internal object DouyinTopBar {
         fun indicatorGeometry(): Pair<Float, Float>? {
             val host = hosts.getOrNull(1) ?: return null
             val pad = 4f*row.resources.displayMetrics.density
-            val available = (host.width-2*pad).coerceAtLeast(1f)
+            val available = (fold.expandedWidth()-2*pad).coerceAtLeast(1f)
             val slot = available/visual.slots()
             val fraction = visual.selectionCenter()
             val proportion = channelSizing?.fraction(fraction) ?: fraction
@@ -532,6 +613,7 @@ internal object DouyinTopBar {
             val right = fraction + .5f / visual.slots()
             val width = channelSizing?.let { available * (it.fraction(right) - it.fraction(left)) }
                 ?.takeIf { it > 0f } ?: slot
+            if (fold.joined) return fold.labelX(proportion, pad) to fold.lensWidth(width)
             // Slot zero opens the menu. It never owns the lens, even during a drag.
             val menuEnd = visual.menuCenter() + .5f / visual.slots()
             val firstEdge = pad + available * (channelSizing?.fraction(menuEnd) ?: menuEnd)
@@ -542,10 +624,18 @@ internal object DouyinTopBar {
             return center to width
         }
 
+        private fun menuCenterX(pad: Float): Float {
+            val fraction = channelSizing?.fraction(visual.menuCenter()) ?: visual.menuCenter()
+            return if (fold.joined) fold.labelX(fraction, pad, menu = true)
+                else pad + (hosts[1].width - 2*pad) * fraction
+        }
+
         fun draw(canvas: Canvas, frame: AdapterNavigationFrame, role: Int) {
             if (role == 3) return
             val d = frame.density
-            val color = if (frame.darkGlass) Color.WHITE else Color.rgb(25,25,25)
+            // Native text contrast belongs to the foreground only. A white
+            // title must not select a darker glass recipe than the bottom bar.
+            val color = if (dark()) Color.WHITE else Color.rgb(25,25,25)
             iconPaint.color = color; iconPaint.strokeWidth = 1.7f*d
             val cy = frame.height/2f
             fun glyph(kind: Int, cx: Float) {
@@ -557,14 +647,22 @@ internal object DouyinTopBar {
                 }
             }
             if (role != 1) { glyph(if (role == 0) 0 else 2, frame.width/2f); return }
-            val available = (frame.width-8*d).coerceAtLeast(1f)
-            val slot = available/visual.slots()
+            val available = (fold.expandedWidth()-8*d).coerceAtLeast(1f)
             fun projected(f: Float) = channelSizing?.fraction(f) ?: f
-            glyph(1, 4*d+available*projected(visual.menuCenter()))
+            fun pointX(f: Float): Float = if (fold.joined) fold.labelX(projected(f), 4*d)
+                else 4*d + available*projected(f)
+            if (fold.joined) {
+                iconPaint.alpha = (255*fold.alpha).roundToInt()
+                glyph(0, cy)
+                if (!hideTopSearch) glyph(2, frame.width - cy)
+            }
+            glyph(1, menuCenterX(4*d))
             visual.points().forEach { point ->
                 if (point.alpha() <= .001f) return@forEach
                 labelPaint.color = color
-                labelPaint.alpha = (255*point.alpha()).roundToInt().coerceIn(0,255)
+                val opacity = if (point.id() == selected?.id) fold.alpha else 1f-fold.progress
+                if (opacity <= 0f) return@forEach
+                labelPaint.alpha = (255*point.alpha()*opacity).roundToInt().coerceIn(0,255)
                 labelPaint.typeface = if (point.id() == selected?.id) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
                 labelPaint.textSize = 14f*frame.scaledDensity
                 val value = captions[point.id()] ?: return@forEach
@@ -573,13 +671,16 @@ internal object DouyinTopBar {
                     .coerceAtLeast(1f)
                 val measured = labelPaint.measureText(value)
                 if (measured > max) labelPaint.textSize *= max/measured
-                val fm = labelPaint.fontMetrics
-                canvas.drawText(value, 4*d+available*projected(point.center()), cy-(fm.ascent+fm.descent)/2, labelPaint)
+                val fm = labelMetrics
+                labelPaint.getFontMetrics(fm)
+                canvas.drawText(value, pointX(point.center()), cy-(fm.ascent+fm.descent)/2, labelPaint)
             }
         }
 
         fun stop() {
             stopped = true; active = false
+            fold.reset()
+            overlay.compactTouch = null
             videoSampler.dispose()
             if (row.viewTreeObserver.isAlive) row.viewTreeObserver.removeOnPreDrawListener(this)
             restore()
@@ -588,18 +689,21 @@ internal object DouyinTopBar {
         }
 
         private class PanelState(val session: Session, val role: Int) : AppNavigationState {
+            override fun glasmioChannelLayout() = if (role == 1) session.channelSizing else null
             override fun uniformSlotTouchX(x: Float, hostWidth: Int, padding: Float): Float =
                 if (role == 1) session.channelSizing?.toUniform(x, hostWidth, padding) ?: x else x
             override fun indicatorHorizontalGeometry(center: Float, width: Float) =
                 if (role == 1) session.indicatorGeometry() else null
             private var probeFrames = 0
-            private var sources = ""
+            private val sceneChildren = ArrayList<View>()
+            override fun onHostDetached() = sceneChildren.clear()
             override fun beforeHostDraw(host: View, source: ViewGroup?): Boolean {
                 if (probeFrames < 30 && ++probeFrames == 30) {
                     val panel = host as? GlassHostLayout
+                    val sources = sceneChildren.joinToString { "${it.javaClass.simpleName}:${it.width}x${it.height}" }
                     val summary = "time=${System.currentTimeMillis()} role=$role live=${panel?.liveBackdropActiveForAdapter} " +
                         "liquid=${panel?.config?.liquidGlassEnabled} capture=${panel?.config?.backdropCapture} solid=${panel?.config?.solidBarEnabled} sources=$sources\n"
-                    Thread { runCatching { java.io.File(host.context.getExternalFilesDir(null), "dy_topbar_scene_$role.txt").writeText(summary) } }.start()
+                    writePageReport(host.context, "dy_topbar_scene_$role.txt", summary)
                 }
                 return true
             }
@@ -607,7 +711,10 @@ internal object DouyinTopBar {
             override val backdropSceneViewsAreDescendants = true
             override fun resolveBackdropScene(host: View): View = session.content
             override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> {
-                val result = ArrayList<View>()
+                // The host consumes this list synchronously. Re-evaluate membership
+                // every draw without allocating a separate list per panel per frame.
+                val result = sceneChildren
+                result.clear()
                 // The native row has already been suppressed before these
                 // panels draw. Keep the native scene intact, exactly as the
                 // bottom bar does, instead of splitting every ancestor of the
@@ -618,14 +725,17 @@ internal object DouyinTopBar {
                     if (v !is GlassHostLayout && v !is AdapterOwnedOverlay &&
                         v.visibility == View.VISIBLE && v.alpha > .001f && v.width > 0 && v.height > 0) result += v
                 }
-                if (probeFrames < 30) sources = result.joinToString { "${it.javaClass.simpleName}:${it.width}x${it.height}" }
                 return result
             }
-            override fun requestVideoBackdrop(host: View, pageAllowed: Boolean) {
-                if (role == 1) session.videoSampler.request(host, pageAllowed && session.active, false)
+            override fun requestVideoBackdrop(host: GlassHostLayout) {
+                if (role == 1) session.videoSampler.request(host, host.currentPageAllowsNavigation() && session.active, false)
             }
             override fun videoBackdrop() = session.videoSampler.snapshot()
-            override fun forceDarkMode(selectedIndex: Int) = session.dark()
+            override fun forceDarkMode(selectedIndex: Int): Boolean {
+                val root = session.row.rootView
+                return bottomHosts[root]?.get()?.takeIf { it.isAttachedToWindow && it.rootView === root }
+                    ?.isDarkGlass() ?: session.dark()
+            }
             // Shares the homepage window with the bottom bar. Returning false
             // restores the old inset every pre-draw and fights that bar's
             // immersive policy, visibly lifting the system gesture handle.
@@ -635,8 +745,12 @@ internal object DouyinTopBar {
             override fun setNativeBarTouchable(view: View?, touchable: Boolean) = true
             override fun suppressRedrawnSource() = false
             override fun resolveSelectedIndex(source: ViewGroup?, slotCount: Int) = if (role == 1) session.selectedIndex() else 0
-            override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?) = session.active && (role != 2 || !session.hideTopSearch)
-            override fun pauseBackdropWork(host: View) = !session.active || (role == 2 && session.hideTopSearch)
+            private fun visible() = session.active &&
+                (role == 1 || role == 3 || !session.fold.joined && (role != 2 || !session.hideTopSearch))
+            override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?) = visible()
+            override fun pauseBackdropWork(host: View) = !visible()
+            override fun surfaceTintFraction() = bottomHosts[session.row.rootView]?.get()
+                ?.appNavigationState?.surfaceTintFraction() ?: 1f
             override fun drawsNavigationContent() = role != 3
             override fun allowsHostTouch() = role != 3
             override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int) = session.tap(role, index)
@@ -657,8 +771,9 @@ internal object DouyinTopBar {
         }
 
         private class PanelAdapter(val state: PanelState) : TargetAdapter {
-            override val usesShortVideoTint = true
-            override fun surfaceOpacityScale(config: GlassConfig) = config.shortVideoBarOpacity
+            override val usesShortVideoTint get() = DouyinAdapter.usesShortVideoTint
+            override fun absoluteBarOpacity(config: GlassConfig) = DouyinAdapter.absoluteBarOpacity(config)
+            override fun surfaceOpacityScale(config: GlassConfig) = DouyinAdapter.surfaceOpacityScale(config)
             override fun glassSurfaceFillColor(dark: Boolean, selectedIndex: Int, defaultColor: Int) =
                 DouyinAdapter.glassSurfaceFillColor(dark, 0, defaultColor)
             override val key = "douyin-top"

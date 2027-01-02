@@ -30,6 +30,7 @@ internal class ZhihuNavigationState(private val host: GlassHostLayout) : AppNavi
     private var nextLabelProbe = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val labelMetrics = Paint.FontMetrics()
     private val iconPosition = IntArray(2)
     private val badgePosition = IntArray(2)
     private var blurredBitmap: android.graphics.Bitmap? = null
@@ -62,10 +63,17 @@ internal class ZhihuNavigationState(private val host: GlassHostLayout) : AppNavi
         // Fresco changes the avatar's drawable in place after loading or an
         // account switch. Its own dirty flag must refresh the projected leaf
         // even when the hidden native row cannot change root PixelCopy pixels.
-        if (items.any { item -> item != null &&
-            (listOfNotNull(item.icon, item.animation, item.avatar) + item.badges)
-                .any { it.visibility == View.VISIBLE && it.isDirty } }) host.postInvalidateOnAnimation()
+        for (index in items.indices) {
+            val item = items[index] ?: continue
+            if (dirty(item.icon) || dirty(item.animation) || dirty(item.avatar) ||
+                item.badges.any { dirty(it) }) {
+                host.postInvalidateOnAnimation()
+                break
+            }
+        }
     }
+
+    private fun dirty(view: View?) = view != null && view.visibility == View.VISIBLE && view.isDirty
 
     private fun reportNativeLabels() {
         if (reportingLabels || items.size !in 2..7) return
@@ -91,9 +99,13 @@ internal class ZhihuNavigationState(private val host: GlassHostLayout) : AppNavi
     }
 
     companion object {
-        private val labelReporter = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
-            Thread(task, "LiquidTab-ZhihuLabels").apply { isDaemon = true }
-        }
+        private val labelReporter = java.util.concurrent.ThreadPoolExecutor(
+            0, 1, 10L, java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+            java.util.concurrent.ThreadFactory { task ->
+                Thread(task, "LiquidTab-ZhihuLabels").apply { isDaemon = true }
+            },
+        )
     }
     override fun pageAllowsNavigation(root: View?): Boolean = ZhihuSettingsVisibility.allowsNavigation(root)
     override val allowsSoftwareBackdropCapture = false
@@ -109,7 +121,8 @@ internal class ZhihuNavigationState(private val host: GlassHostLayout) : AppNavi
             val custom = call(tab, "getCustomView") as? View ?: return@map null
             // The native ImageView already owns the themed state-list and tint.
             // Clone that public drawable rather than reaching into its model.
-            val nativeIcon = find(custom, "tab_icon") as? android.widget.ImageView
+            val iconView = find(custom, "tab_icon")
+            val nativeIcon = iconView as? android.widget.ImageView
             val artwork = nativeIcon?.drawable
             val tint = nativeIcon?.imageTintList
             fun copyArtwork(selected: Boolean): android.graphics.drawable.Drawable? =
@@ -118,7 +131,7 @@ internal class ZhihuNavigationState(private val host: GlassHostLayout) : AppNavi
                     state = if (selected) selectedState else idleState
                     jumpToCurrentState()
                 }
-            Item(custom, find(custom, "tab_icon"), find(custom, "tab_icon_lav"), find(custom, "avatar"),
+            Item(custom, iconView, find(custom, "tab_icon_lav"), find(custom, "avatar"),
                 find(custom, "tab_title") as? TextView,
                 listOfNotNull(find(custom, "tab_badge_with_count"), find(custom, "tab_badge_with_text"),
                     find(custom, "tab_badge_without_count")), copyArtwork(false), copyArtwork(true))
@@ -235,7 +248,8 @@ internal class ZhihuNavigationState(private val host: GlassHostLayout) : AppNavi
         val fm = label?.let {
             labelPaint.textSize = frame.textSize * frame.scaledDensity
             labelPaint.typeface = it.typeface
-            labelPaint.fontMetrics
+            labelPaint.getFontMetrics(labelMetrics)
+            labelMetrics
         }
         val labelHeight = if (fm == null) 0f else fm.descent - fm.ascent
         val gap = if (icon != null && fm != null) (if (enlargePageIcon) 0.5f else 1.5f) * frame.density else 0f
@@ -261,9 +275,10 @@ internal class ZhihuNavigationState(private val host: GlassHostLayout) : AppNavi
                     // Avatars remain live Fresco content; do not flatten/tint them.
                     drawLeaf(canvas, it, x, y, scale)
                 }
-                it.getLocationInWindow(iconPosition)
+                var located = false
                 for (badge in item.badges) {
                     if (badge.visibility != View.VISIBLE || badge.width <= 0 || badge.height <= 0) continue
+                    if (!located) { it.getLocationInWindow(iconPosition); located = true }
                     badge.getLocationInWindow(badgePosition)
                     drawLeaf(canvas, badge, x + (badgePosition[0] - iconPosition[0]) * scale,
                         y + (badgePosition[1] - iconPosition[1]) * scale, scale)

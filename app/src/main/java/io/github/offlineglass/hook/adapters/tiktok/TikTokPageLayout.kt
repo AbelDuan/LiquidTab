@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.tiktok
 
+import io.github.offlineglass.hook.adapters.shortfeed.FeedActionRow
+import io.github.offlineglass.hook.adapters.shortfeed.FeedFamily
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.View
@@ -19,6 +21,27 @@ import kotlin.math.roundToInt
 
 /** The feed contract is the native pager, touch canvas and action hierarchy. */
 internal class TikTokPageLayout {
+    private val actionRow = FeedActionRow(FeedFamily.TIKTOK)
+    val actionCaptureRise get() = actionRow.captureRise
+    private var suspended = false
+    private val parentPosition = IntArray(2)
+    private val position = IntArray(2)
+    private val windowPosition = IntArray(2)
+    private val location = IntArray(2)
+    fun setArtworkAlpha(alpha: Float) = actionRow.setArtworkAlpha(alpha)
+
+    fun suspendActions() {
+        if (!suspended) actionRow.suspendForOverlay()
+        suspended = true
+    }
+
+    fun resumeActions(host: GlassHostLayout) {
+        val feed = pager?.takeIf { it.isAttachedToWindow && it.rootView === host.rootView } ?: return
+        if (suspended && !overlayVisible(host.rootView) && !TikTokFeedVisibility.fastForward(host.rootView)) {
+            suspended = false
+            actionRow.update(host, true, feed)
+        }
+    }
     companion object {
         private val assistantViews = WeakHashMap<View, Boolean>()
 
@@ -57,11 +80,14 @@ internal class TikTokPageLayout {
     private val controlTranslations = WeakHashMap<View, Translation>()
     private val seekShadeAlpha = WeakHashMap<View, Float>()
     private var progress: List<ProgressBinding> = emptyList()
+    fun observeSeek(event: android.view.MotionEvent) {
+        val track = if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN)
+            progress.singleOrNull { it.wrapper.isAttachedToWindow && actionRow.hitsTrack(event, it.bar) }?.bar else null
+        actionRow.observeSeek(event, track)
+    }
     private val trackRectFields = HashMap<Class<*>, Field?>()
     private var mixedControls: List<ControlGroup> = emptyList()
-    private class Caption(val strip: View, val page: View, val description: View?, val obstacles: List<View>) {
-        var restingLimit = Int.MAX_VALUE
-    }
+    private class Caption(val strip: View, val page: View, val description: View?, val obstacles: List<View>)
     private var captions: List<Caption> = emptyList()
     private var mediaSpacers: List<View> = emptyList()
     private var liveMedia: List<View> = emptyList()
@@ -78,6 +104,7 @@ internal class TikTokPageLayout {
     private var inboxSpace: View? = null
     private var inboxHeight = 0
     private var inboxScan = 0L
+    private var inboxRow = java.lang.ref.WeakReference<ViewGroup>(null)
 
     private fun releaseInbox() {
         inboxSpace?.let { space ->
@@ -88,6 +115,7 @@ internal class TikTokPageLayout {
             }
         }
         inboxSpace = null
+        inboxRow.clear()
         inboxScan = 0L
     }
 
@@ -114,9 +142,9 @@ internal class TikTokPageLayout {
             if (bound && params.height == 0) return true
             if (row.height <= 0 || space.height != row.height || body.bottom != space.top ||
                 space.bottom != column.height) return false
-            val a = IntArray(2).also(space::getLocationInWindow)
-            val b = IntArray(2).also(row::getLocationInWindow)
-            return a.contentEquals(b)
+            space.getLocationInWindow(position)
+            row.getLocationInWindow(parentPosition)
+            return position.contentEquals(parentPosition)
         }
         inboxSpace?.let { current ->
             if (current.isAttachedToWindow && current.rootView === row.rootView &&
@@ -124,7 +152,9 @@ internal class TikTokPageLayout {
             releaseInbox()
         }
         val now = SystemClock.uptimeMillis()
-        if (now - inboxScan < 350L) return
+        if (row.width <= 0 || row.height <= 0 || shell.width <= 0 || shell.height <= 0) return
+        if (inboxRow.get() === row && now - inboxScan < 350L) return
+        if (inboxRow.get() !== row) inboxRow = java.lang.ref.WeakReference(row)
         inboxScan = now
         var candidate: View? = null
         var remaining = 180
@@ -163,7 +193,10 @@ internal class TikTokPageLayout {
             return
         }
         if (inboxSpace != null || inboxScan != 0L) releaseInbox()
-        if (selected !in 0..1 || overlayVisible(host.rootView)) { restore(); return }
+        if (selected !in 0..1) {
+            if (root != null) dispose()
+            return
+        }
         val window = host.rootView
         if (root !== window) {
             root?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(listener)
@@ -171,35 +204,52 @@ internal class TikTokPageLayout {
             root = window
             window.viewTreeObserver.addOnGlobalLayoutListener(listener)
             dirty = true
+            lastScan = 0L
         }
+        val glass = host as? GlassHostLayout ?: return
+        if (overlayVisible(window) || TikTokFeedVisibility.fastForward(window) ||
+            (!glass.barVisibilityTarget && !actionRow.retainingSeek())) {
+            suspendActions()
+            return
+        }
+        suspended = false
         val now = SystemClock.uptimeMillis()
         val boundPager = pager
-        if (boundPager?.isAttachedToWindow != true || childSignature(boundPager) != pagerSignature ||
-            (dirty && now-lastScan >= 250L) || now-lastScan >= 1500L) {
+        val layout = if (glass.usesFeedCollapseGeometry) glass.animatedNavigationLayout() else null
+        val progressFraction = layout?.collapseProgress ?: 0f
+        val folding = progressFraction > 0f && progressFraction < 1f
+        // A missing pager has no signature. Cache that miss as well to avoid two complete
+        // discovery walks per draw on a channel without a video feed.
+        if (lastScan == 0L || (boundPager != null && (!boundPager.isAttachedToWindow ||
+                childSignature(boundPager) != pagerSignature)) ||
+            (!folding && ((boundPager == null || dirty) && now-lastScan >= 250L || now-lastScan >= 1500L))) {
             dirty = false; lastScan = now
             bindFeed(window)
         }
-        val feed = pager?.takeIf { it.isAttachedToWindow && it.rootView === window } ?: return
+        val feed = pager?.takeIf { it.isAttachedToWindow && it.rootView === window } ?: return actionRow.clear()
         val parent = host.parent as? View ?: return
-        val parentPosition = IntArray(2).also(parent::getLocationInWindow)
-        val column = feedColumn ?: return
-        val position = IntArray(2).also(column::getLocationInWindow)
-        val hostPosition = IntArray(2).also(host::getLocationInWindow)
-        val windowPosition = IntArray(2).also(window::getLocationInWindow)
-        // Match Douyin's measured gap at rest. Keep that spacing when the
-        // bar is translated so the controls follow its movement one-for-one.
+        parent.getLocationInWindow(parentPosition)
+        val column = feedColumn ?: return actionRow.clear()
+        column.getLocationInWindow(position)
+        window.getLocationInWindow(windowPosition)
+        actionRow.update(glass, true, feed)
+        val density = host.resources.displayMetrics.density
         val layoutBottom = parentPosition[1] + host.bottom - parent.scrollY
         val windowBottom = windowPosition[1] + window.height
         val bottomGap = (windowBottom - layoutBottom).coerceAtLeast(0)
-        val controlsGap = 2 * (bottomGap / 2)
-        val speeding = TikTokFeedVisibility.fastForward(window)
-        // A hidden host is translated below the screen. Keep its resting
-        // clearance for captions and native speed controls until release.
-        val controlsClearance = (if (speeding) layoutBottom - host.height else hostPosition[1]) - controlsGap
-        // Like Douyin, measure the track from the floating bar and use half
-        // the space below the bar as the clearance above it.
-        val progressGap = (windowBottom - hostPosition[1] - host.height).coerceAtLeast(0) / 2
-        val progressClearance = hostPosition[1] - progressGap
+        val restingTop = layoutBottom - host.height
+        val height = host.height.toFloat()
+        var panelTop = layout?.let { it.mainBottomY(height) - (it.mainHeight ?: height) } ?: 0f
+        if (layout != null && layout.actionSize > 0f)
+            panelTop = minOf(panelTop, layout.actionBottomY(height) - layout.actionSize)
+        val trackBottom = TikTokFeedMotion.trackBottom(restingTop, bottomGap, panelTop,
+            if (actionRow.expandedRise > 0) actionRow.rowTop else null, progressFraction, density)
+        val controlsClearance = TikTokFeedMotion.controlBottom(trackBottom, density)
+        // Only reserve the resting bar once. The function row, track and controls animate
+        // together using translations, so changing the fold fraction never requests layout.
+        val restingTrack = restingTop - bottomGap / 2
+        val restingControls = TikTokFeedMotion.controlBottom(restingTrack, density)
+        val trackShift = trackBottom - restingTrack
         progress.forEach { binding ->
             binding.shade?.takeIf { it.isAttachedToWindow }?.let { shade ->
                 seekShadeAlpha.getOrPut(shade) { shade.alpha }
@@ -208,17 +258,19 @@ internal class TikTokPageLayout {
             val target = binding.wrapper
             val seek = binding.bar
             if (!target.isAttachedToWindow || !seek.isShown) {
+                restoreTranslation(target)
                 binding.accessories.forEach(::restoreTranslation)
                 return@forEach
             }
             if (target.isLayoutRequested) return@forEach
             val p = target.layoutParams as? ViewGroup.MarginLayoutParams ?: return@forEach
-            val xy = IntArray(2).also(seek::getLocationInWindow)
-            val delta = xy[1] + progressTrackBottom(seek) - progressClearance
+            seek.getLocationInWindow(location)
+            val delta = location[1] - appliedShift(target) + progressTrackBottom(seek) - restingTrack
             val margin = (p.bottomMargin+delta).coerceAtLeast(0)
             val original = remember(target)
             geometry(target, original.height, margin)
-            val accessoryShift = (original.bottom ?: p.bottomMargin) - margin
+            translateControl(target, trackShift.toFloat())
+            val accessoryShift = (original.bottom ?: p.bottomMargin) - margin + trackShift
             binding.accessories.forEach { accessory ->
                 if (accessory.isAttachedToWindow && accessory.isShown) translateControl(accessory, accessoryShift.toFloat())
                 else restoreTranslation(accessory)
@@ -243,7 +295,6 @@ internal class TikTokPageLayout {
                 clearBottomPadding(cell)
             }
         }
-        val location = IntArray(2)
         val feedTop = feed.getLocationInWindow(location).let { location[1] }
         mixedControls.forEach { group ->
             if (group.page == null && TikTokFeedVisibility.isVisible(window) == false) {
@@ -254,16 +305,16 @@ internal class TikTokPageLayout {
                 page.getLocationInWindow(location)
                 location[1] - feedTop
             } ?: 0
-            val visibleControls = group.controls.filter { it.isAttachedToWindow && it.isShown && it.height > 0 }
-            val bottom = visibleControls.maxOfOrNull { control ->
+            var bottom = Int.MIN_VALUE
+            for (control in group.controls) {
+                if (!control.isAttachedToWindow || !control.isShown || control.height <= 0) continue
                 control.getLocationInWindow(location)
-                val previous = controlTranslations[control]?.takeIf { it.appliedY == control.translationY }
-                location[1] + control.height - pageOffset -
-                    (previous?.let { it.appliedY.roundToInt() - it.nativeY.roundToInt() } ?: 0)
+                bottom = maxOf(bottom, location[1] + control.height - pageOffset - appliedShift(control))
             }
-            val shift = bottom?.let { (controlsClearance - it).coerceAtMost(0).toFloat() } ?: 0f
+            val shift = if (bottom == Int.MIN_VALUE) 0f else (controlsClearance - bottom).coerceAtMost(0).toFloat()
             group.controls.forEach { control ->
-                if (control in visibleControls) translateControl(control, shift) else restoreTranslation(control)
+                if (control.isAttachedToWindow && control.isShown && control.height > 0) translateControl(control, shift)
+                else restoreTranslation(control)
             }
         }
         strips.forEach { overlay ->
@@ -274,19 +325,20 @@ internal class TikTokPageLayout {
             val pageOffset = location[1] - feedTop
             // Use the actual control edge. Some native overlays already leave
             // 47–49dp below their controls inside a full-height container.
-            val nativeBottom = controlBottomAnchors[overlay].orEmpty()
-                .filter { it.isShown && it.height > 0 && !it.isLayoutRequested }
-                .maxOfOrNull { anchor ->
-                    anchor.getLocationInWindow(location)
-                    location[1] + anchor.height + params.bottomMargin - pageOffset
-                }
-            val lift = if (nativeBottom != null) (nativeBottom - controlsClearance).coerceAtLeast(0)
-                else (position[1] + column.height - controlsClearance).coerceAtLeast(0)
+            val previous = appliedShift(overlay)
+            var nativeBottom = Int.MIN_VALUE
+            for (anchor in controlBottomAnchors[overlay].orEmpty()) {
+                if (!anchor.isShown || anchor.height <= 0 || anchor.isLayoutRequested) continue
+                anchor.getLocationInWindow(location)
+                nativeBottom = maxOf(nativeBottom, location[1] + anchor.height + params.bottomMargin - pageOffset - previous)
+            }
+            if (nativeBottom == Int.MIN_VALUE) nativeBottom = position[1] + column.height
+            val lift = (nativeBottom - restingControls).coerceAtLeast(0)
             val height = remember(overlay).height.let {
                 if (it == ViewGroup.LayoutParams.WRAP_CONTENT) it else ViewGroup.LayoutParams.MATCH_PARENT
             }
-            TikTokControlMarginGuard.ownGeometry(overlay, height, lift, null)
             geometry(overlay, height, lift)
+            translateControl(overlay, (lift - (nativeBottom - controlsClearance).coerceAtLeast(0)).toFloat())
         }
         if (captions.isNotEmpty()) {
             val gap = (8f * host.resources.displayMetrics.density).roundToInt()
@@ -315,8 +367,6 @@ internal class TikTokPageLayout {
                     if (top > feedTop && (control === caption.description || top + control.height >= bottom - gap))
                         limit = minOf(limit, top)
                 }
-                if (speeding) limit = minOf(limit, caption.restingLimit)
-                else caption.restingLimit = limit
                 translateControl(strip, (limit - gap - bottom).coerceAtMost(0).toFloat())
             }
         }
@@ -472,7 +522,7 @@ internal class TikTokPageLayout {
                     captions = anchors.filterIsInstance<RelativeLayout>().mapNotNull { overlay ->
                         bindCaption(overlay, view, pageControls)
                     }
-                    val translated = (progress.flatMap { it.accessories } + mixedControls.flatMap { it.controls } +
+                    val translated = (strips + progress.flatMap { it.accessories + it.wrapper } + mixedControls.flatMap { it.controls } +
                         captions.map { it.strip }).toSet()
                     controlTranslations.keys.toList().filterNot(translated::contains).forEach(::restoreTranslation)
                     liveMedia = roots.filterIsInstance<ViewGroup>().flatMap { cell ->
@@ -540,9 +590,7 @@ internal class TikTokPageLayout {
         val description = branches.singleOrNull { it !== column && desc != 0 && it.findViewById<View>(desc) != null }
         val music = uniqueChild(top, id("videomusiccoverblock"))
         val obstacles = listOfNotNull(description, music) + extras.filter { isInside(it, page) && !isInside(strip, it) }
-        return Caption(strip, page, description, obstacles).also { next ->
-            captions.firstOrNull { it.strip === strip && it.page === page }?.let { next.restingLimit = it.restingLimit }
-        }
+        return Caption(strip, page, description, obstacles)
     }
 
     private fun findStackedControls(overlay: RelativeLayout): List<View> {
@@ -639,6 +687,11 @@ internal class TikTokPageLayout {
         return parent.takeIf {
             it !== cell && isConstraintLayout(it) && it.isClickable && suggestion.maxLines == 1
         }
+    }
+
+    private fun appliedShift(view: View): Int {
+        val state = controlTranslations[view] ?: return 0
+        return if (state.appliedY == view.translationY) (state.appliedY - state.nativeY).roundToInt() else 0
     }
 
     private fun translateControl(view: View, shift: Float) {
@@ -829,6 +882,8 @@ internal class TikTokPageLayout {
     }
 
     private fun restore() {
+        suspended = false
+        actionRow.clear()
         controlTranslations.keys.toList().forEach(::restoreTranslation)
         seekShadeAlpha.forEach { (view, alpha) -> if (view.alpha == 0f) view.alpha = alpha }
         seekShadeAlpha.clear()

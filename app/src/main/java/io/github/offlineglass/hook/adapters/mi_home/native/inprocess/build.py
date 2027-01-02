@@ -1,9 +1,9 @@
 """Immutable, target-private LSP payloads; no root loaders or target mutation."""
 from pathlib import Path
-import subprocess,re,json,hashlib,concurrent.futures,datetime,shutil,sys
+import subprocess,re,json,hashlib,concurrent.futures,datetime,shutil,sys,os
 N=Path(__file__).resolve().parents[1];P=N/'payload';I=Path(__file__).resolve().parent
 sys.path.insert(0,str(I));from engine_consumers import rewrite_engine_literals,validate_source
-root=Path.cwd().resolve()
+root=next(p for p in N.parents if (p/'app/build.gradle.kts').is_file())
 out=root/'app/build/home-inprocess';out.mkdir(parents=True,exist_ok=True)
 assets=root/'app/src/main/assets/mi_home_inprocess';assets.mkdir(parents=True,exist_ok=True)
 def _ndk_bin():
@@ -112,18 +112,11 @@ def build(job):
   s=re.sub(r'"/data/local/tmp/liquidtab-home-probe/(lib[A-Za-z0-9_]+\.so)"',lambda m:'home_runtime_path("'+m[1]+'")',s)
   if name=='libliquidtab_home_semantic_provider.so':
    s+='''
-extern "C" __attribute__((visibility("default"))) bool mi_home_visit_legacy_model(bool(*visit)(const void*,size_t,void*),void*context){if(!visit)return false;pthread_mutex_lock(&model_mutex);bool result=visit(&model,sizeof(model),context);pthread_mutex_unlock(&model_mutex);return result;}
+extern "C" __attribute__((visibility("default"))) bool mi_home_visit_legacy_model(bool(*visit)(const void*,size_t,void*),void*context){if(!visit)return false;pthread_mutex_lock(&model_mutex);bool result=visit(&model,Model::legacy_prefix_bytes(),context);pthread_mutex_unlock(&model_mutex);return result;}
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_bind_semantics_owner(uintptr_t owner){if(!enabled||!owner)return 0;void*o=reinterpret_cast<void*>(owner);if(owner_platform&&owner_platform!=o)return 0;owner_platform=o;auto native=reinterpret_cast<void(*)(void*,bool)>(mi_home_semantics_state_original);if(!native)return 0;native(o,false);native(o,true);return 1;}
 extern "C" __attribute__((visibility("default"))) uint64_t mi_home_refresh_owned_semantics(){return mi_home_bind_semantics_owner(reinterpret_cast<uintptr_t>(owner_platform));}
 '''
   if name=='libliquidtab_home_folder_interactions_v6.so':
-   s=s.replace('static int (*legacy_bindings)(Snapshot*);', 'static int (*legacy_bindings)(Snapshot*);\nstatic bool(*visit_legacy)(bool(*)(const void*,size_t,void*),void*);static uint64_t(*refresh_legacy)();')
-   a=s.index('  auto* legacy_lock=');b=s.index('\n }',a)
-   s=s[:a]+'''  seeded=visit_legacy&&visit_legacy([](const void*data,size_t size,void*context)->bool{return static_cast<Model*>(context)->seed_legacy(data,size);},&model);'''+s[b:]
-   marker='if(!legacy_bindings)return;'
-   s=s.replace(marker,marker+'''visit_legacy=reinterpret_cast<decltype(visit_legacy)>(dlsym(old,"mi_home_visit_legacy_model"));refresh_legacy=reinterpret_cast<decltype(refresh_legacy)>(dlsym(old,"mi_home_refresh_owned_semantics"));if(!visit_legacy||!refresh_legacy)return;''')
-   a=s.index(' if(!enabled)return 0;void*owner=');b=s.index('\n}',a)
-   s=s[:a]+' return enabled&&refresh_legacy?refresh_legacy():0;'+s[b:]
    s+='\nextern "C" __attribute__((visibility("default"))) void mi_home_owned_menu_storage(uint64_t**bits,uint64_t**valid){*bits=&mi_home_config_blur_bits;*valid=&mi_home_config_blur_valid;}\n'
   if name=='libliquidtab_home_shell_bootstrap_v3.so':
    a=s.index(' uintptr_t base=reinterpret_cast<uintptr_t>(info.dli_fbase);');b=s.index('\n}',a)
@@ -153,7 +146,8 @@ extern "C" int mi_home_engine_compare(const void*,const void*,size_t);
 #define home_checked_memcmp mi_home_engine_compare
 '''+guard+
    '\nextern "C" void mi_home_core_guard_prepare(){prepare();}\n')
-  cmd+= [str(guard_output),str(P/'cold_code_guard.S')]+xz_objects+['-lbinder_ndk','-landroid']
+  cmd+= [str(guard_output),str(P/'cold_code_guard.S')]+xz_objects+['-lbinder_ndk','-landroid','-lz']
+ if name=='libliquidtab_home_kyant_v163.so':cmd.append('-landroid')
  if assembly:cmd.append(str(assembly))
  cmd+=['-llog','-ldl','-o',str(out/name)]
  result=subprocess.run(cmd,capture_output=True,text=True)

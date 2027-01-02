@@ -16,4 +16,8 @@ struct HomeDockLayoutSites {
  HomeDockUnlockSites unlock;
  // Unadjusted grid margin read before title correction in the position writer.
  uintptr_t margin_sample=0;
+ // Native x = origin + visualIndex * step. New AOT bodies merge returns.
+ struct Product { uintptr_t site; uint32_t step,product; };
+ Product products[3]{};
+ unsigned product_count=0;
 };

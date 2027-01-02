@@ -70,6 +70,7 @@ internal class MiHomeNavigationState : AppNavigationState {
     }
     private val edgeMask = android.graphics.Path()
     private val edgeBounds = RectF()
+    private val iconBounds = RectF()
     private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.BLACK
         blendMode = android.graphics.BlendMode.DST_OUT
@@ -180,7 +181,8 @@ internal class MiHomeNavigationState : AppNavigationState {
                 centerX, frame.height / 2f)
             val icon = item?.icon?.takeIf { it.width > 0 && it.height > 0 }
             if (icon != null) {
-                val destination = RectF(centerX - iconSize / 2f, iconCenterY - iconSize / 2f,
+                val destination = iconBounds
+                destination.set(centerX - iconSize / 2f, iconCenterY - iconSize / 2f,
                     centerX + iconSize / 2f, iconCenterY + iconSize / 2f)
                 val save = canvas.save(); canvas.translate(destination.left, destination.top)
                 canvas.scale(destination.width() / icon.width.coerceAtLeast(1),
@@ -192,21 +194,23 @@ internal class MiHomeNavigationState : AppNavigationState {
                 val tintView = icon as? android.widget.ImageView
                 val previousFilter = tintView?.colorFilter
                 try {
-                    icon.alpha = 1f
                     if (tintView != null && !frame.darkGlass) {
                         tintView.setColorFilter(LIGHT_GLASS_ICON_TINT, android.graphics.PorterDuff.Mode.SRC_IN)
                     }
+                    if (alpha != 1f) icon.alpha = 1f
                     icon.draw(canvas)
                 } finally {
                     if (tintView != null && !frame.darkGlass) tintView.colorFilter = previousFilter
-                    icon.alpha = alpha
+                    if (icon.alpha != alpha) icon.alpha = alpha
                     canvas.restoreToCount(save)
                 }
             }
-            val text = item?.label
-            val label = text?.text?.toString()?.trim().orEmpty().ifEmpty { labels.getOrElse(index) { "" } }
-            labelPaint.color = text?.currentTextColor ?: if (index == frame.selectedIndex) 0xFF2587E8.toInt() else normalColor
-            if (!frame.iconOnly || icon == null) canvas.drawText(frame.localizeNavigationLabel(label), centerX, labelBaseline, labelPaint)
+            if (!frame.iconOnly || icon == null) {
+                val text = item?.label
+                val label = text?.text?.toString()?.trim().orEmpty().ifEmpty { labels.getOrElse(index) { "" } }
+                labelPaint.color = text?.currentTextColor ?: if (index == frame.selectedIndex) 0xFF2587E8.toInt() else normalColor
+                canvas.drawText(frame.localizeNavigationLabel(label), centerX, labelBaseline, labelPaint)
+            }
             canvas.restore()
         }
     }

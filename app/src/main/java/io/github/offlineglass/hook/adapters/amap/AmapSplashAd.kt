@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.amap
 
+/* Archived: AMap only customizes the bottom navigation. See WORKSPACE.md.
+
 import android.view.View
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
@@ -34,3 +36,5 @@ internal object AmapSplashAd {
         })
     }
 }
+
+*/

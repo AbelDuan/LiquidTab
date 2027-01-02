@@ -9,9 +9,9 @@ import io.github.offlineglass.hook.adapters.TargetAdapter
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetHookSignal
 import io.github.offlineglass.targets.TargetSpec
-import io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage
+// import io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage
 
-/** Amap home navigation and search. Secondary pages stay native. */
+/** Only the native bottom navigation participates in LiquidTab. */
 internal object AmapAdapter : TargetAdapter {
     override val key = "amap"
     override val ownsNavigationFinding = true
@@ -22,10 +22,14 @@ internal object AmapAdapter : TargetAdapter {
     override val usesCommittedSelection = true
     override val floatingPillUsesSharedInsets = true
     override fun createNavigationState(context: Context): AppNavigationState = AmapNavigationState(context)
+
+    /* Archived along with the non-navigation implementations.
     override fun installHooks(lpparam: XC_LoadPackage.LoadPackageParam, spec: TargetSpec) {
         AmapSplashAd.install(lpparam)
         AmapHomeSearch.install(lpparam)
     }
+    */
+
     override fun suppressNativeBottomChrome(navigation: ViewGroup) {
         runCatching { AmapChrome.suppress(navigation) }
     }

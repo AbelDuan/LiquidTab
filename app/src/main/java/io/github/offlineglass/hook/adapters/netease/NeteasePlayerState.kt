@@ -13,6 +13,17 @@ import io.github.offlineglass.hook.GlassHostLayout
 internal class NeteasePlayerState {
     private var host: GlassHostLayout? = null
     fun bind(host: GlassHostLayout) { this.host = host }
+    private val resourceIds = HashMap<String, Int>()
+    fun id(resources: android.content.res.Resources, name: String): Int = resourceIds.getOrPut(name) {
+        resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+    }
+    fun detach() {
+        host = null
+        navigationTabView = null
+        lastMiniPlayerMaintenance = 0L
+        resourceIds.clear()
+        clipWidth = -1
+    }
     var miniPlayerTarget: View? = null
     var miniPlayerGlassDrawable: NeteaseMiniPlayerGlassDrawable? = null
     var miniPlayerBlurTarget: View? = null
@@ -20,7 +31,28 @@ internal class NeteasePlayerState {
     var navigationTabView: View? = null
     var miniPlayerScene: View? = null
     var lastMiniPlayerMaintenance = 0L
-    var clipGeometrySignature = ""
+    private var clipWidth = -1
+    private var clipHeight = -1
+    private var clipTop = 0f
+    private var clipRadius = 0f
+    private var clipNavigation = false
+    private var clipPlayerVisible = false
+    private val clipPlayer = RectF()
+
+    fun clipChanged(width: Int, height: Int, top: Float, radius: Float): Boolean {
+        val player = playerBarRect
+        if (clipWidth == width && clipHeight == height && top == clipTop && radius == clipRadius &&
+            clipNavigation == hasNavigationBar && (player != null) == clipPlayerVisible &&
+            (player == null || clipPlayer == player)) return false
+        clipWidth = width
+        clipHeight = height
+        clipTop = top
+        clipRadius = radius
+        clipNavigation = hasNavigationBar
+        clipPlayerVisible = player != null
+        if (player != null) clipPlayer.set(player)
+        return true
+    }
     var playerBarRect: RectF? = null
     @Volatile var homeLastInteractionMs = 0L
     var lastChromeSuppress = 0L
@@ -39,7 +71,10 @@ internal class NeteasePlayerState {
     val homeIdleHideRunnable = Runnable {
         host?.takeIf { it.selectedIndex == 0 }?.postInvalidateOnAnimation()
     }
-    var playerContentRects: MutableMap<String, RectF> = HashMap()
+    val playerContentRects: MutableMap<String, RectF> = HashMap()
+    val controlLocation = IntArray(2)
+    val hostLocation = IntArray(2)
+    val playerLocation = IntArray(2)
     val playerChildViews = HashMap<String, View>()
     var albumBitmap: Bitmap? = null
     var albumDrawableState: Drawable.ConstantState? = null
@@ -74,6 +109,34 @@ internal class NeteasePlayerState {
     var extractNs = 0L
     var lastAdjustLogMs = 0L
     var sideDrawer: ViewGroup? = null
+    private var drawerType: Class<*>? = null
+    private var drawerQuery: java.lang.reflect.Method? = null
+    private val gravities = HashMap<Class<*>, java.lang.reflect.Field?>()
+    fun drawerQuery(group: ViewGroup): java.lang.reflect.Method? {
+        val type = group.javaClass
+        if (type !== drawerType) {
+            drawerType = type
+            drawerQuery = runCatching {
+                type.methods.singleOrNull {
+                    it.name == "isDrawerOpen" && it.returnType == Boolean::class.javaPrimitiveType &&
+                        it.parameterCount == 1 && it.parameterTypes[0] == View::class.java &&
+                        !java.lang.reflect.Modifier.isStatic(it.modifiers)
+                }
+            }.getOrNull()
+        }
+        return drawerQuery
+    }
+    fun gravity(params: ViewGroup.LayoutParams): Int {
+        val type = params.javaClass
+        if (!gravities.containsKey(type)) {
+            if (gravities.size >= 8) gravities.clear()
+            gravities[type] = runCatching {
+                type.getField("gravity").takeIf { it.type == Int::class.javaPrimitiveType }
+            }.getOrNull()
+        }
+        val field = gravities[type] ?: return 0
+        return runCatching { field.getInt(params) }.getOrDefault(0)
+    }
     var sideDrawerIsPanel = false
     var sideDrawerWasOpen = false
     var sideDrawerOpenCached = false

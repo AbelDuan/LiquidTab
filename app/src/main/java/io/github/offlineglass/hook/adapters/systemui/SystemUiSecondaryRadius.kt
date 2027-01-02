@@ -72,7 +72,7 @@ internal object SystemUiSecondaryRadius {
         }
         handles += XposedBridge.hookMethod(start, object : XC_MethodHook() {
             override fun afterHookedMethod(p: MethodHookParam) {
-                radii[p.thisObject]?.let { p.result = it }
+                if (SystemUiGlass.config?.controlsShade == true) radii[p.thisObject]?.let { p.result = it }
             }
         })
         handles += XposedBridge.hookMethod(calculate, object : XC_MethodHook() {
@@ -80,7 +80,7 @@ internal object SystemUiSecondaryRadius {
                 if (p.hasThrowable()) return
                 val owner = p.thisObject
                 release(owner)
-                if (SystemUiGlass.config?.enabled != true) return
+                if (SystemUiGlass.config?.controlsShade != true) return
                 runCatching {
                     val values = payload.get(owner) ?: return
                     val from = source.get(owner) ?: return
@@ -109,5 +109,18 @@ internal object SystemUiSecondaryRadius {
             override fun afterHookedMethod(p: MethodHookParam) { release(p.thisObject) }
         })
         if (role == "media") SystemUiMediaReturn.install(animator, sourceType, source, frame, progress, handles)
+        if (role == "brightness" || role == "volume") {
+            val controller = loader.loadClass(if (role == "brightness")
+                "$secondary.brightness.BrightnessPanelController" else "$secondary.volume.VolumePanelController")
+            SystemUiSliderReturn.install(animator, controller, role == "brightness", progress, handles) resolve@{ owner ->
+                // A suppressed native layout can skip calculateViewValues on return.
+                val from = source.get(owner) ?: return@resolve null
+                val group = frame.invoke(from) as? ViewGroup ?: return@resolve null
+                val id = group.resources.getIdentifier("progress_bg", "id", "miui.systemui.plugin")
+                val track = group.findViewById<View>(id) ?: return@resolve null
+                group.takeIf { SystemUiGlass.isSlider(track) && SystemUiGlass.isPlate(track) }
+            }
+        }
+        Unit
     }.onFailure { SystemUiGlass.diagnostic("secondary $role radius contract: ${it.message}") }
 }

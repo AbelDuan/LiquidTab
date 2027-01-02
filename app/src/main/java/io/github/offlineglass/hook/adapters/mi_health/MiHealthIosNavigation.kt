@@ -24,6 +24,8 @@ internal class MiHealthIosNavigation {
     private var source: WeakReference<ViewGroup>? = null
     private var cells = emptyList<Cell>()
     private var lastProbe = 0L
+    private var failedSource: WeakReference<ViewGroup>? = null
+    private var failedChildCount = -1
     private var reportedFailure = false
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
     private val labelPaint = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG)
@@ -35,15 +37,23 @@ internal class MiHealthIosNavigation {
 
     fun update(host: GlassHostLayout) {
         val native = host.navigationSource ?: return
-        val now = android.os.SystemClock.uptimeMillis()
-        if (source?.get() !== native || cells.any { !it.icon.isAttachedToWindow } || cells.size != 4) {
-            if (now - lastProbe < 600L) return
-            lastProbe = now
+        if (source?.get() !== native || cells.size != 4 || cells.any {
+                !it.icon.isAttachedToWindow || !it.label.isAttachedToWindow || !it.tab.isAttachedToWindow
+            }) {
+            if (cells.isNotEmpty()) dispose()
+            if (!native.isAttachedToWindow || native.width <= 0 || native.height <= 0) return
+            val now = android.os.SystemClock.uptimeMillis()
+            if (failedSource?.get() === native && failedChildCount == native.childCount && now - lastProbe < 600L) return
             val next = runCatching { bind(native) }.getOrElse {
+                lastProbe = now
+                failedSource = WeakReference(native)
+                failedChildCount = native.childCount
                 if (!reportedFailure) { reportedFailure = true; android.util.Log.w("MiHealthIosTabs", "Native tab contract unavailable", it) }
                 return
             }
-            dispose(); source = WeakReference(native); cells = next
+            failedSource = null
+            source = WeakReference(native)
+            cells = next
         }
         cells.forEach { it.dot?.let { dot -> if (dot.colorFilter !== red) dot.colorFilter = red } }
     }
@@ -280,7 +290,12 @@ internal class MiHealthIosNavigation {
         canvas.concat(relative)
     }
 
+    fun onLayout() {
+        failedSource = null
+    }
+
     fun dispose() {
+        failedSource = null
         cells.forEach { it.dot?.colorFilter = it.originalDotFilter }
         cells = emptyList(); source = null
     }

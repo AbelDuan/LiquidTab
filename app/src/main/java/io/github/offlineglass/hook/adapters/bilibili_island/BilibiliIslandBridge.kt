@@ -12,8 +12,9 @@ import java.util.WeakHashMap
 /** Only extends the two Bilibili media allowlist decisions; native freeform checks remain authoritative. */
 internal object BilibiliIslandBridge {
     private val bound = Collections.newSetFromMap(WeakHashMap<Class<*>, Boolean>())
-    private val enabled = HashMap<String, Boolean>()
-    private val requested = HashMap<String, Long>()
+    private val enabled = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val requested = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private var application = java.lang.ref.WeakReference<Context>(null)
     private var installed = false
 
     fun install(loader: ClassLoader) {
@@ -43,9 +44,15 @@ internal object BilibiliIslandBridge {
         val now = SystemClock.uptimeMillis()
         if (now - (requested[pkg] ?: -10_000L) < 2000L) return
         requested[pkg] = now
-        HookConfigReader.readFreshAsync(context, pkg) { snapshot ->
-            enabled[pkg] = snapshot?.enabled == true
+        HookConfigReader.readFreshAsync(context, pkg) {
+            enabled[pkg] = HookConfigReader.startupSnapshot(pkg)?.enabled == true
         }
+    }
+
+    fun islandEnabled() {
+        val app = application.get() ?: return
+        refresh(app, "tv.danmaku.bili")
+        refresh(app, "com.bilibili.app.in")
     }
 
     private fun bind(loader: ClassLoader, context: Context) {
@@ -53,7 +60,8 @@ internal object BilibiliIslandBridge {
         if (manager in bound) return
         val eligibility = BilibiliIslandContract.eligibility(manager)
         val app = context.applicationContext ?: context
-        listOf("tv.danmaku.bili", "com.bilibili.app.in").forEach { refresh(app, it) }
+        application = java.lang.ref.WeakReference(app)
+        if (io.github.offlineglass.hook.adapters.systemui.SystemUiConfig.islandEnabled) islandEnabled()
         XposedBridge.hookMethod(eligibility, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val pkg = param.args[0] as? String ?: return

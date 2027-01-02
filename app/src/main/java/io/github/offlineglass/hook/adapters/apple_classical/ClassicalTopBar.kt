@@ -31,6 +31,7 @@ internal class ClassicalTopBar(private val bottom: GlassHostLayout) {
     private val cast by lazy { icon("ic_cast") }
     private val more by lazy { icon("ic_more") }
     private val origin = IntArray(2)
+    private val face = Rect()
     private var visible = false
 
     fun update(
@@ -79,7 +80,8 @@ internal class ClassicalTopBar(private val bottom: GlassHostLayout) {
         }
         geometry = toolbar
         parent.getLocationOnScreen(origin)
-        val face = Rect(toolbar.cast).apply { union(toolbar.overflow) }
+        face.set(toolbar.cast)
+        face.union(toolbar.overflow)
         val inset = (5f * density).roundToInt()
         face.inset(inset, inset)
         if (face.isEmpty) return

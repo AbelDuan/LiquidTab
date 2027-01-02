@@ -1590,6 +1590,9 @@ bl mi_home_transition_begin
  stp q30,q31,[sp,#736]
  mov x0,x\source
  mov x1,x22
+ .if \source == 3
+ mov x2,x27
+ .endif
  bl \route
  str x0,[sp,#(8*\source)]
  ldp q0,q1,[sp,#256]
@@ -1635,6 +1638,9 @@ bl mi_home_transition_begin
 
 menu_bool_route mi_home_opacity_route_hook, mi_home_opacity_route_original, mi_home_menu_opacity_route, 1
 menu_bool_route mi_home_foreground_route_hook, mi_home_foreground_route_original, mi_home_menu_foreground_route, 0
+#ifdef LIQUIDTAB_LSP_INPROCESS
+menu_bool_route mi_home_menu_backing_hook, mi_home_menu_backing_original, mi_home_menu_backing_route, 3
+#endif
 
 #ifdef LIQUIDTAB_LSP_INPROCESS
 .macro menu_divider_alpha hook,original,slot
@@ -2115,8 +2121,6 @@ mov x0,x2
 .type \hook,%function
 \hook:
 .if \new_widget_clip
- cmp w2,w22
- b.eq 992f
  str x16,[sp,#-16]!
  ldur x16,[x1,#-1]
  ubfx x16,x16,#12,#20
@@ -2131,11 +2135,6 @@ mov x0,x2
  cmp w16,w17
  b.ne 991f
 990:
- adrp x17,mi_home_widget_clip_engine_field
- ldr w17,[x17,:lo12:mi_home_widget_clip_engine_field]
- ldr w16,[x1,x17]
- cmp w16,w22
- b.ne 991f
  ldr x16,[sp],#16
 .endif
  sub sp,sp,#784
@@ -2181,14 +2180,18 @@ mov x0,x2
 .endif
  .if \replace_luma
  mov x4,x27
+ .if \replace_luma == 2
+ fmov d0,d1
+ .else
  fmov d0,d3
+ .endif
  .endif
  .if \replace_radius
  mov x3,x30
  mov x4,x27
  .endif
- .if \replace_background
- ldr x3,[sp,#16]
+ .if \replace_background || \new_widget_clip
+  ldr x3,[sp,#16]
  .endif
  .if \redirect_fill
  mov x3,x30
@@ -2201,7 +2204,11 @@ mov x0,x2
  str x1,[sp,#32]
  .endif
  .if \replace_luma
+ .if \replace_luma == 2
+ str d0,[sp,#272]
+ .else
  str d0,[sp,#304]
+ .endif
  .endif
  .if \replace_radius
  str d0,[sp,#256]
@@ -2263,14 +2270,18 @@ mov x0,x2
 .size \hook,.-\hook
 .endm
 observe_dart_value mi_home_widget_floating_seen_hook, mi_home_widget_floating_seen_original, mi_home_observe_floating_widget, x0
+observe_dart_value mi_home_widget_floating_maml_hook, mi_home_widget_floating_maml_original, mi_home_observe_floating_widget, x0
 observe_dart_value mi_home_widget_floating_fill_hook, mi_home_widget_floating_fill_original, mi_home_choose_floating_fill, x1, 0, 0, 0, 1
 observe_dart_value mi_home_widget_return_direction_hook, mi_home_widget_return_direction_original, mi_home_observe_widget_direction, x0
 observe_dart_value mi_home_platform_night_hook, mi_home_platform_night_original, mi_home_observe_platform_night, x2
 observe_dart_value mi_home_calendar_tint_hook, mi_home_calendar_tint_original, mi_home_calendar_tint_luma, x0, 1, 0, 1
+observe_dart_value mi_home_calendar_mask_hook, mi_home_calendar_tint_original, mi_home_calendar_tint_luma, x0, 1, 0, 2
 observe_dart_value mi_home_widget_decoration_hook, mi_home_widget_decoration_original, mi_home_widget_decoration_resource, x3, 1, 1
 #ifdef LIQUIDTAB_LSP_INPROCESS
 observe_dart_value mi_home_widget_clip_mount_hook, mi_home_widget_clip_mount_original, mi_home_observe_widget_clip_mount, x1, 0, 0, 0, 0, 1
 observe_dart_value mi_home_maml_radius_hook, mi_home_maml_radius_original, mi_home_maml_radius, x2, 0, 0, 0, 0, 0, 1
+observe_dart_value mi_home_anim_maml_hook, mi_home_anim_maml_original, mi_home_widget_anim_radius, x29, 0, 0, 0, 0, 0, 1
+observe_dart_value mi_home_anim_widget_hook, mi_home_anim_widget_original, mi_home_widget_anim_radius, x29, 0, 0, 0, 0, 0, 1
 observe_dart_value mi_home_step_background_hook, mi_home_step_background_original, mi_home_step_background_resource, x1, 0, 0, 0, 0, 0, 0, 1
 
 .global mi_home_widget_stack_background_hook

@@ -25,7 +25,6 @@ import io.github.offlineglass.hook.adapters.AppVideoBackdrop
 import io.github.offlineglass.hook.adapters.localizeNavigationLabel
 import io.github.offlineglass.hook.navigation.FeedCollapsePage
 import kotlin.math.min
-import java.util.WeakHashMap
 
 /** Owns YouTube's Shorts visibility rules and tab badge artwork for one glass host. */
 internal class YouTubeNavigationState(
@@ -37,12 +36,39 @@ internal class YouTubeNavigationState(
     override val allowsSoftwareBackdropCapture = false
     private var badgeRects: List<RectF?> = emptyList()
     private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val glyphPath = Path()
 
     private val shortsLayout = YouTubeShortsLayout()
+    private val watchPlayer = YouTubeWatchPlayer()
     private val searchLayout = YouTubeSearchLayout()
     private val videoSampler = YouTubeVideoSampler()
     private val tabsRenderer = YouTubeTabsRenderer()
     private val bottomGradient = YouTubeBottomGradient(host)
+    // YouTube retains the same bottom row and fixed-size host across rotation.
+    // Configuration callbacks still see the old window. Wait for actual layout.
+    private var windowWidth = 0
+    private var windowHeight = 0
+    private val resize = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        val content = host.parent as? View ?: return@OnLayoutChangeListener
+        if (content.width <= 0 || content.height <= 0 ||
+            (windowWidth == content.width && windowHeight == content.height)) return@OnLayoutChangeListener
+        windowWidth = content.width
+        windowHeight = content.height
+        host.updateHostLayoutForConfig()
+    }
+    init { host.addOnLayoutChangeListener(resize) }
+
+    override fun hostPanelWidth(defaultWidth: Int): Int {
+        // Compact bars can be sized from stale display metrics during resize.
+        val width = (host.parent as? View)?.width ?: return defaultWidth
+        if (width <= 0 || defaultWidth < width) return defaultWidth
+        val inset = io.github.offlineglass.hook.symmetricGlassSideMarginPx(host, host.resources.displayMetrics.density)
+        return (width - 2 * inset).coerceAtLeast(1)
+    }
     private val opticalHandler = Handler(Looper.getMainLooper())
     // Native tab Views are painted live; keep their drawing on the UI thread.
     override fun opticalSurfaceCopyHandler(): Handler = opticalHandler
@@ -94,7 +120,14 @@ internal class YouTubeNavigationState(
         artworkRefreshAt = SystemClock.uptimeMillis() + 250L
         return false
     }
-    private val splitSceneBranches = WeakHashMap<View, Boolean>()
+    private var compact = false
+    private var hadDecoder = false
+    private var sceneFrame = Long.MIN_VALUE
+    private val decoderPath = HashSet<View>()
+    private var frameViews: List<View> = emptyList()
+    private var frameRoot: ViewGroup? = null
+    private val sharedGlass get() = host.config.glassmioEnabled && host.config.liquidGlassEnabled &&
+        !host.config.solidBarEnabled
 
     override fun logDiagnostic(message: String) = android.util.Log.i("YouTubeGlassDiag", message).let { }
 
@@ -131,12 +164,13 @@ internal class YouTubeNavigationState(
         return true
     }
 
-    // Ordinary pages use existing RenderNodes. Only an overlapping decoder
-    // snapshot owns the independent Surface, avoiding two optical outputs.
-    override fun skipLiveBackdrop(selectedIndex: Int): Boolean = videoBackdrop() != null
+    // A feed video can touch only the padded edge of the moving lens.
+    // Keep the rest of the feed underneath it. Shorts owns the entire player.
+    override fun skipLiveBackdrop(selectedIndex: Int): Boolean =
+        (!sharedGlass || selectedIndex == 1) && videoBackdrop() != null
 
     override fun updateBackdropRendererMode(host: GlassHostLayout): Boolean {
-        val videoReady = canDrawNavigation() && videoBackdrop() != null
+        val videoReady = !sharedGlass && canDrawNavigation() && videoBackdrop() != null
         host.disableOpticalSurfaceNativeBlurForAdapter()
         if (videoReady) host.enableOpticalSurfaceRendererForAdapter()
         else host.disableOpticalSurfaceRendererForAdapter()
@@ -146,18 +180,35 @@ internal class YouTubeNavigationState(
     override fun opticalSurfaceVisibleDuringTransition(hostVisibility: Int, hostAlpha: Float): Boolean =
         canDrawNavigation() && hostVisibility == View.VISIBLE && hostAlpha > 0.001f
 
-    override fun requestVideoBackdrop(host: View, pageAllowed: Boolean) {
+    override fun requestVideoBackdrop(host: GlassHostLayout) {
+        val pageAllowed = host.currentPageAllowsNavigation()
         if (!host.hasWindowFocus() || host.windowVisibility != View.VISIBLE) { videoSampler.pause(); return }
+        val folded = this.host.usesFeedCollapseGeometry
+        if (compact != folded) {
+            compact = folded
+            videoSampler.recheckOverlap()
+            surfaceDirty = true
+            sceneFrame = Long.MIN_VALUE
+        }
         val shorts = this.host.adapterSelectedIndex == 1
         val player = shortsLayout.player
         videoSampler.request(this.host, pageAllowed && canDrawNavigation() && (!shorts || player != null),
             if (shorts) player else null)
+        val decoder = videoBackdrop() != null
+        if (decoder != hadDecoder) {
+            hadDecoder = decoder
+            sceneFrame = Long.MIN_VALUE
+            surfaceDirty = true
+            this.host.onGlasmioTextureFrame()
+        }
     }
 
     override fun videoBackdrop(): AppVideoBackdrop? = videoSampler.frame(host)
 
     override fun onHostFrame(host: View) {
-        bottomGradient.update(canDrawNavigation())
+        val allowed = canDrawNavigation()
+        bottomGradient.update(allowed)
+        watchPlayer.avoidBar(host, allowed && this.host.config.enabled)
         searchLayout.update(host.rootView, YouTubeSearchPage.active(host.rootView))
         // Resume the existing full-rate probe on a native page redraw rather
         // than increasing the sampling rate of genuinely idle pages.
@@ -166,6 +217,11 @@ internal class YouTubeNavigationState(
     }
 
     override fun onHostFocusLost() {
+        decoderPath.clear()
+        frameViews = emptyList()
+        frameRoot = null
+        hadDecoder = false
+        sceneFrame = Long.MIN_VALUE
         videoSampler.pause()
     }
 
@@ -299,7 +355,7 @@ internal class YouTubeNavigationState(
     }
 
     private fun drawPublishGlyph(canvas: Canvas, cx: Float, cy: Float, box: Float, dark: Boolean) {
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val paint = glyphPaint.apply {
             color = android.graphics.Color.WHITE
             style = Paint.Style.STROKE
             strokeWidth = (box * .045f).coerceAtLeast(1.5f)
@@ -312,14 +368,15 @@ internal class YouTubeNavigationState(
 
     private fun drawFallbackGlyph(canvas: Canvas, index: Int, cx: Float, cy: Float, box: Float, dark: Boolean, tint: Int? = null) {
         val size = (box * .28f).coerceAtLeast(9f)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val paint = glyphPaint.apply {
             color = tint ?: if (dark) android.graphics.Color.WHITE else android.graphics.Color.BLACK
             style = Paint.Style.STROKE; strokeWidth = (box * .055f).coerceAtLeast(1.6f)
             strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
         }
         when (index) {
             0 -> {
-                val path = Path().apply {
+                val path = glyphPath.apply {
+                    rewind()
                     moveTo(cx-size, cy-size*.05f); lineTo(cx, cy-size); lineTo(cx+size, cy-size*.05f)
                     lineTo(cx+size*.72f, cy-size*.05f); lineTo(cx+size*.72f, cy+size)
                     lineTo(cx+size*.2f, cy+size); lineTo(cx+size*.2f, cy+size*.32f)
@@ -329,7 +386,8 @@ internal class YouTubeNavigationState(
                 paint.style = Paint.Style.FILL; canvas.drawPath(path, paint)
             }
             1 -> {
-                val path = Path().apply {
+                val path = glyphPath.apply {
+                    rewind()
                     moveTo(cx-size*.7f, cy-size); cubicTo(cx+size*.6f, cy-size*1.2f, cx-size*.7f, cy-size*.1f, cx+size*.65f, cy-size*.08f)
                     cubicTo(cx-size*.45f, cy+size*.1f, cx+size*.7f, cy+size*1.15f, cx-size*.65f, cy+size)
                 }
@@ -338,7 +396,7 @@ internal class YouTubeNavigationState(
             3 -> {
                 val r = size*.8f
                 canvas.drawRect(cx-r, cy-r*.7f, cx+r, cy+r*.7f, paint)
-                val play = Path().apply { moveTo(cx-size*.22f, cy-size*.38f); lineTo(cx+size*.43f, cy); lineTo(cx-size*.22f, cy+size*.38f); close() }
+                val play = glyphPath.apply { rewind(); moveTo(cx-size*.22f, cy-size*.38f); lineTo(cx+size*.43f, cy); lineTo(cx-size*.22f, cy+size*.38f); close() }
                 paint.style = Paint.Style.FILL; canvas.drawPath(play, paint)
             }
             4 -> {
@@ -348,33 +406,54 @@ internal class YouTubeNavigationState(
         }
     }
 
+    // Use the host parent as a transparent scene when a decoder is present.
+    // Drawing the window background over that decoder would erase its pixels.
+    override val backdropSceneViewsAreDescendants = true
+    override fun resolveBackdropScene(host: View): View? =
+        if (sharedGlass && hadDecoder) host.parent as? ViewGroup else null
+
     override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> {
+        val root = host.parent as? ViewGroup ?: return emptyList()
+        val end = root.indexOfChild(host)
+        if (end <= 0) return emptyList()
+        val frame = host.drawingTime
+        if (frame > 0 && frame == sceneFrame && root === frameRoot) return frameViews
         val safe = ArrayList<View>()
+        // The shared renderer already tracks SurfaceView attach/detach and
+        // reconstructs their ancestors. No per-row walk on ordinary feed frames.
+        val retained = sharedGlass && io.github.offlineglass.hook.glasmio.SurfaceSafeScene.canReplay()
+        if (retained && hadDecoder) videoSampler.decoderPathInto(decoderPath) else decoderPath.clear()
+        var remaining = 4096
         // Never retain a RenderNode whose descendants include a SurfaceView
         // compositor hole or a TextureView external texture. Split such a
         // branch into safe siblings, retaining Android's native draw order.
-        fun collect(view: View): Boolean {
+        fun collect(view: View, depth: Int): Boolean {
+            if (--remaining < 0 || depth > 40) return true
             if (view === host || view === host.adapterNavigationSource ||
                 view is io.github.offlineglass.hook.adapters.AdapterOwnedOverlay ||
                 view is GlassHostLayout) return true
             if (view.visibility != View.VISIBLE || view.alpha <= 0.001f) return false
             if (view is SurfaceView || view is TextureView) return true
             val start = safe.size
-            // A removed player can still be in the preceding display list.
-            // Once split, never replay that ancestor as a whole again.
-            var split = splitSceneBranches.containsKey(view)
-            if (view is ViewGroup) {
-                for (index in 0 until view.childCount) split = collect(view.getChildAt(index)) || split
+            // Recycled holders stop being video branches as soon as the
+            // player leaves. A lifetime split discarded the feed background.
+            var split = false
+            if (view is ViewGroup && (!retained || view in decoderPath)) {
+                for (index in 0 until view.childCount) {
+                    if (remaining <= 0) return true
+                    if (collect(view.getChildAt(index), depth + 1)) split = true
+                }
             }
             if (!split) {
                 while (safe.size > start) safe.removeAt(safe.lastIndex)
                 safe += view
-            } else if (view is ViewGroup) {
-                splitSceneBranches[view] = true
             }
             return split
         }
-        for (index in 0 until hostIndex) collect(content.getChildAt(index))
+        for (index in 0 until end) collect(root.getChildAt(index), 0)
+        sceneFrame = frame
+        frameRoot = root
+        frameViews = safe
         return safe
     }
 
@@ -401,13 +480,26 @@ internal class YouTubeNavigationState(
     }
 
     private var watchPanel: View? = null
+    private var watchWindow: View? = null
+    private var watchPanelId = 0
     private var nextWatchProbeAt = 0L
 
     private fun expandedWatchPageVisible(root: View): Boolean {
+        if (root.width <= 0 || root.height <= 0) return false
+        if (root !== watchWindow) {
+            watchWindow = root
+            watchPanelId = 0
+            watchPanel = null
+            nextWatchProbeAt = 0L
+        }
         val now = SystemClock.uptimeMillis()
-        if (now >= nextWatchProbeAt || watchPanel?.isAttachedToWindow == false) {
-            val id = root.resources.getIdentifier("watch_panel", "id", host.context.packageName)
-            watchPanel = if (id != 0) root.findViewById(id) else null
+        val current = watchPanel
+        val stale = current != null && (!current.isAttachedToWindow || current.rootView !== root ||
+            current.id != watchPanelId)
+        if (stale || now >= nextWatchProbeAt && current?.isShown != true) {
+            if (watchPanelId == 0) watchPanelId =
+                root.resources.getIdentifier("watch_panel", "id", host.context.packageName)
+            watchPanel = if (watchPanelId != 0) root.findViewById(watchPanelId) else null
             nextWatchProbeAt = now + 100L
         }
         val panel = watchPanel ?: return false
@@ -415,44 +507,46 @@ internal class YouTubeNavigationState(
             nativeBottomBounds.height() > root.height / 3
     }
 
-    override fun retainNavigationWhenNativeRowHidden(selectedIndex: Int): Boolean =
-        host.config.feedScrollCollapse && selectedIndex == 0 && feedCollapsePage(host) != null &&
-            !expandedWatchPageVisible(host.rootView)
+    override fun retainNavigationWhenNativeRowHidden(selectedIndex: Int): Boolean {
+        // The shared feed fold only runs in portrait. A retained Home tab
+        // under fullscreen playback must not override a hidden native row.
+        val root = host.rootView
+        return host.config.feedScrollCollapse && selectedIndex == 0 && root.width <= root.height &&
+            feedCollapsePage(host) != null && !expandedWatchPageVisible(root)
+    }
 
-    // Native visibility still owns pages outside the home-feed collapse scene.
+    // The pivot can remain laid out behind the video. Veto the visibility
+    // target, leaving the artwork available for the shared exit animation.
     private fun navigationVisible(): Boolean =
-        canDrawNavigation() && (nativeBottomVisible() ||
+        canDrawNavigation() && !watchPlayer.landscapeActive(host.rootView) && (nativeBottomVisible() ||
             retainNavigationWhenNativeRowHidden(host.adapterSelectedIndex))
 
     override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?): Boolean = navigationVisible()
     override fun forceNavigationBarImmersed(host: GlassHostLayout): Boolean? =
         if (YouTubeSearchPage.active(host.rootView)) false else null
 
-    override fun suppressNativeChromeEarly(source: ViewGroup?) = suppressNativeChrome(source)
-
     override fun suppressNativeChrome(source: ViewGroup?) {
         source ?: return
-        source.background = null
-        source.backgroundTintList = null
-        source.isHorizontalFadingEdgeEnabled = false
-        source.isHorizontalScrollBarEnabled = false
-        (source.parent as? ViewGroup)?.let { shell ->
-            shell.background = null
-            shell.backgroundTintList = null
+        fun clearBackground(view: View) {
+            if (view.background != null) view.background = null
+            if (view.backgroundTintList != null) view.backgroundTintList = null
         }
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += source to 0
-        while (stack.isNotEmpty()) {
-            val (view, depth) = stack.removeLast()
+        clearBackground(source)
+        if (source.isHorizontalFadingEdgeEnabled) source.isHorizontalFadingEdgeEnabled = false
+        if (source.isHorizontalScrollBarEnabled) source.isHorizontalScrollBarEnabled = false
+        (source.parent as? ViewGroup)?.let(::clearBackground)
+        // Preserve the native reverse-child traversal without a stack and a
+        // Pair allocation for every pivot descendant on every frame.
+        fun suppress(view: View, depth: Int) {
             if (view !== source && (view is android.widget.Button || view.isClickable)) {
-                view.background = null
-                view.backgroundTintList = null
-                view.foreground = null
+                clearBackground(view)
+                if (view.foreground != null) view.foreground = null
             }
             if (view is ViewGroup && depth < 5) {
-                for (index in 0 until view.childCount) stack += view.getChildAt(index) to (depth + 1)
+                for (index in view.childCount - 1 downTo 0) suppress(view.getChildAt(index), depth + 1)
             }
         }
+        suppress(source, 0)
     }
 
     override fun transformNavigationSnapshot(
@@ -558,22 +652,33 @@ internal class YouTubeNavigationState(
         tabsRenderer.clear()
         shortsLayout.restore()
         videoSampler.dispose()
-        resetShortsState()
+        resetPageState()
     }
 
     override fun dispose() {
+        host.removeOnLayoutChangeListener(resize)
         bottomGradient.release()
         pivot = null
         tabsRenderer.clear()
         shortsLayout.restore()
         videoSampler.dispose()
-        resetShortsState()
+        resetPageState()
         badgeRects = emptyList()
-        splitSceneBranches.clear()
     }
 
-    private fun resetShortsState() {
+    private fun resetPageState() {
+        decoderPath.clear()
+        sceneFrame = Long.MIN_VALUE
+        frameRoot = null
+        frameViews = emptyList()
+        compact = false
+        hadDecoder = false
+        watchPlayer.clear()
+        windowWidth = 0
+        windowHeight = 0
         watchPanel = null
+        watchWindow = null
+        watchPanelId = 0
         nextWatchProbeAt = 0L
     }
 

@@ -411,7 +411,8 @@ internal object BilibiliStoryCommentHooks {
                 if (ancestor !== source && ancestor.clipBounds != null) ancestor.clipBounds = null
                 if (ancestor is ViewGroup) {
                     ancestor.clipChildren = true
-                    ancestor.clipToPadding = false
+                    // The comment RecyclerView requests another layout even on an unchanged write.
+                    if (ancestor.clipToPadding) ancestor.clipToPadding = false
                 }
                 if (ancestor === container) break
                 ancestor = ancestor.parent as? View
@@ -432,7 +433,7 @@ internal object BilibiliStoryCommentHooks {
     private class Glass(val host: View, val scene: View, val source: View, val circular: Boolean) : Drawable() {
         private val node = RenderNode("BiliStoryCommentGlass")
         private val ambient = RenderNode("BiliStoryCommentAmbient")
-        private val lens = io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER)
+        private val lens by lazy(LazyThreadSafetyMode.NONE) { io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER) }
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val path = Path()
         private val glassEdge = io.github.offlineglass.rendering.NativeGlassEdge()
@@ -459,7 +460,7 @@ internal object BilibiliStoryCommentHooks {
             val d = host.resources.displayMetrics.density
             val dark = host.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
             val w = bounds.width(); val h = bounds.height(); val radius = min(w, h) / 2f
-            if (config.glassmioEnabled) {
+            if (config.glassmioEnabled && config.liquidGlassEnabled && !config.solidBarEnabled) {
                 sampleMatrix.reset()
                 (scene.parent as? View)?.transformMatrixToGlobal(sampleMatrix)
                 host.transformMatrixToLocal(sampleMatrix)
@@ -472,8 +473,8 @@ internal object BilibiliStoryCommentHooks {
                         signature = ""
                         invalidateAmbient()
                     }
-                    return
                 }
+                return
             } else control.release()
             rect.set(bounds)
             if (circular) { path.reset(); path.addOval(rect, Path.Direction.CW) }
@@ -491,18 +492,20 @@ internal object BilibiliStoryCommentHooks {
                 return
             }
             val pad = (26f * d).roundToInt()
-            io.github.offlineglass.rendering.PostureGlass.sync(lens, host,
+            if (config.liquidGlassEnabled) io.github.offlineglass.rendering.PostureGlass.sync(lens, host,
                 config.postureEffectsEnabled && config.liquidGlassEnabled && !config.solidBarEnabled, config.liquidViscosity, config.flowHorizontalStrength, config.flowVerticalStrength)
             val key = "$w/$h/$dark/${config.blurRadius}/${config.liquidGlassEnabled}/${config.cornerSmoothing}:${config.refractionStrength}"
-            val postureChanged = io.github.offlineglass.rendering.PostureGlass.effectChanged(lens)
+            val postureChanged = config.liquidGlassEnabled && io.github.offlineglass.rendering.PostureGlass.effectChanged(lens)
             val geometryChanged = signature != key
             if (geometryChanged || postureChanged) {
-                lens.setFloatUniform("size", w.toFloat(), h.toFloat())
-                lens.setFloatUniform("offset", -pad.toFloat(), -pad.toFloat())
-                lens.setFloatUniform("cornerRadii", radius, radius, radius, radius)
-                lens.setFloatUniform("refractionHeight", min(h / 2f, 24f * d))
-                lens.setFloatUniform("refractionAmount", -24f * d * config.refractionScale)
-                lens.setFloatUniform("depthEffect", 0f)
+                if (config.liquidGlassEnabled) {
+                    lens.setFloatUniform("size", w.toFloat(), h.toFloat())
+                    lens.setFloatUniform("offset", -pad.toFloat(), -pad.toFloat())
+                    lens.setFloatUniform("cornerRadii", radius, radius, radius, radius)
+                    lens.setFloatUniform("refractionHeight", min(h / 2f, 24f * d))
+                    lens.setFloatUniform("refractionAmount", -24f * d * config.refractionScale)
+                    lens.setFloatUniform("depthEffect", 0f)
+                }
                 val blur = NativeBackdropBlur.effect(config.blurRadius * .8f * d)
                 node.setRenderEffect(if (config.liquidGlassEnabled) RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "content"), blur) else blur)
             }

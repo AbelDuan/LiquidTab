@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.amap
 
+/* Archived: AMap only customizes the bottom navigation. See WORKSPACE.md.
+
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.util.Log
@@ -60,7 +62,7 @@ internal object AmapHomeSearch {
         var node = this
         repeat(16) {
             node = node.parent as? ViewGroup ?: return null
-            if (node.id == id) return node as ViewGroup
+            if (node.id == id) return node
         }
         return null
     }
@@ -79,6 +81,7 @@ internal object AmapHomeSearch {
         private val voiceId = header.idFor("btn_voice")
         private val fragmentId = header.idFor("fragment_container")
         private val mapId = header.idFor("map_container")
+        private val widgetsId = header.idFor("widget_container")
         private val surfaceParentId = header.idFor("atmapsView")
         private val observer = header.viewTreeObserver
         private var binding: Binding? = null
@@ -123,8 +126,12 @@ internal object AmapHomeSearch {
                 return reject("Unexpected home search decoration")
             val content = header.parentWithId(android.R.id.content)
             val host = content?.unique { it is GlassHostLayout } as? GlassHostLayout
-            val scene = header.parentWithId(fragmentId)?.parent as? ViewGroup
+            val fragment = header.parentWithId(fragmentId)
+            val scene = fragment?.parent as? ViewGroup
             val map = scene?.child(mapId) as? ViewGroup
+            val widgets = scene?.child(widgetsId)?.takeIf {
+                map != null && scene.indexOfChild(it) in (scene.indexOfChild(map) + 1) until scene.indexOfChild(fragment)
+            }
             val maps = map?.child(surfaceParentId) as? ViewGroup
             val surface = maps?.unique { it is SurfaceView } as? SurfaceView
             val old = binding
@@ -134,6 +141,7 @@ internal object AmapHomeSearch {
             }
             binding?.host = host
             binding?.surface = surface
+            binding?.bindScene(map, widgets)
             if (surface == null && failure != "map") Log.w(TAG, "No unique SurfaceView under map_container/atmapsView")
             failure = if (surface == null) "map" else null
         }
@@ -174,6 +182,14 @@ internal object AmapHomeSearch {
         var host: GlassHostLayout? = null
         var surface: SurfaceView? = null
         private val glass = AmapHomeMaterial(owner)
+        private val scene = AmapHomeScene(header)
+        private var map: ViewGroup? = null
+        private var widgets: View? = null
+        fun bindScene(map: ViewGroup?, widgets: View?) {
+            this.map = map
+            this.widgets = widgets
+            if (active) scene.bind(map)
+        }
         private val blur = if (Build.VERSION.SDK_INT >= 37) AmapMapBlur() else null
         private var original: Drawable? = null
         private var outer: Drawable? = null
@@ -202,7 +218,9 @@ internal object AmapHomeSearch {
                 shadowAlpha = shadow.alpha
                 shadow.alpha = 0f
             }
+            if (!active) scene.bind(map)
             active = true
+            glass.bindSources(header, widgets)
             glass.configure(config, host, !visible)
             visible = true
             blur?.sync(owner, surface, glass.radius, glass.blurPx)
@@ -218,6 +236,7 @@ internal object AmapHomeSearch {
         fun restore() {
             pause()
             if (!active) return
+            scene.unbind()
             if (owner.background == null && original != null) owner.background = original
             if (container.background === glass) container.background = inner
             if (header.background == null && outer != null) header.background = outer
@@ -227,3 +246,5 @@ internal object AmapHomeSearch {
         }
     }
 }
+
+*/

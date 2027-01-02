@@ -46,6 +46,7 @@ internal class YouTubeShortsLayout {
             player?.parent === current && pager?.isShown == true &&
             pager?.parent?.parent === current) return current
         if (current != null) restore()
+        if (root.width <= 0 || root.height <= 0 || !root.isAttachedToWindow) return null
         val now = android.os.SystemClock.uptimeMillis()
         if (now < nextProbe) return null
         nextProbe = now + 200L
@@ -120,8 +121,8 @@ internal class YouTubeShortsLayout {
         while (ancestor != null) {
             val group = ancestor
             clips.getOrPut(group) { group.clipChildren to group.clipToPadding }
-            group.clipChildren = false
-            group.clipToPadding = false
+            if (group.clipChildren) group.clipChildren = false
+            if (group.clipToPadding) group.clipToPadding = false
             if (group === content || group.id == android.R.id.content) break
             ancestor = group.parent as? ViewGroup
         }

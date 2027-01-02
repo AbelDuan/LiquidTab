@@ -2,6 +2,25 @@
 #include <stdint.h>
 #include "surface_role_policy.h"
 namespace home_role_cache {
+// More than one surface can discover its initial contour while the same
+// canvas is being replayed. One successful follow-up request covers them
+// all. Never consume a failed request or suppress a nested canvas.
+struct ReplayRequests {
+ const void* canvases[8]{};
+ unsigned count=0;
+ template<class Request> void once(const void* canvas,Request request){
+  if(!canvas||!request)return;
+  for(unsigned i=0;i<count;++i)if(canvases[i]==canvas)return;
+  if(request()&&count<8)canvases[count++]=canvas;
+ }
+ void finish(const void* canvas){
+  for(unsigned i=0;i<count;++i)if(canvases[i]==canvas){
+   canvases[i]=canvases[--count];
+   canvases[count]=nullptr;
+   return;
+  }
+ }
+};
 template<class RoleAt>unsigned victim(unsigned incoming,unsigned&next,RoleAt role_at){
  for(unsigned n=0;n<128;n++){unsigned i=next++&127;if(role_at(i)==4)return i;}
  // A menu animation must never displace persistent folder/search bindings.
@@ -34,9 +53,12 @@ public:
   if(after)first=slot+1;
  }
  template<class RoleAt> unsigned roles(Key key,RoleAt at)const{
+  return distinct_roles(key,[&](unsigned slot,Key candidate,unsigned){return at(slot,candidate);});
+ }
+ template<class RoleAt> unsigned distinct_roles(Key key,RoleAt at)const{
   unsigned result=0;
   for(unsigned link=head[bucket(key)];link;link=next[link-1])
-   result|=at(link-1,key);
+   result|=at(link-1,key,result);
   return result;
  }
  template<class Match> unsigned find(Key key,Match matches)const{

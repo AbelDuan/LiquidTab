@@ -23,6 +23,7 @@ import io.github.offlineglass.targets.TargetSpec
 /** Xiaomi Market's native-tab binding and settings synchronization. */
 internal object MiMarketAdapter : TargetAdapter {
     override val key = "mi_market"
+    override val handlesNavigationBack = true
     override val glasmioTabLabels get() = targetSpec.entryLabels
     override val ownsNavigationFinding = true
     override val ownsNavigationDrawing = true
@@ -76,7 +77,7 @@ internal object MiMarketAdapter : TargetAdapter {
         return io.github.offlineglass.hook.adapters.AdapterBarLayout(
             mainWidth = actionLeft - 12f * density, actionLeft = actionLeft,
             actionSize = height.toFloat(), actionIndex = 2, navigationIndices = listOf(0, 1),
-            actionFillColor = accentColor, localActionOptics = true, localMainOptics = true,
+            localActionOptics = true, localMainOptics = true,
         )
     }
     override fun normalizeConfig(config: GlassConfig): GlassConfig =
@@ -167,49 +168,48 @@ internal object MiMarketAdapter : TargetAdapter {
         return null
     }
 
+    private fun suppressBackground(view: View) {
+        val drawable = view.background
+        if (drawable !is ColorDrawable || drawable.color != Color.TRANSPARENT ||
+            drawable.colorFilter != null) {
+            view.background = ColorDrawable(Color.TRANSPARENT)
+        }
+        if (view.backgroundTintList != null) view.backgroundTintList = null
+    }
+
+    private fun suppressDecorations(view: View, depth: Int) {
+        when (resourceEntryName(view)) {
+            "tab_blur_bg", "tab_shadow_bg", "dark_navigation_bar_spacing" -> {
+                suppressBackground(view)
+                if (view.visibility != View.INVISIBLE) view.visibility = View.INVISIBLE
+            }
+        }
+        if (view is ViewGroup && depth < 9) {
+            for (i in view.childCount - 1 downTo 0) suppressDecorations(view.getChildAt(i), depth + 1)
+        }
+    }
+
     override fun suppressNativeBottomChrome(navigation: ViewGroup) {
-        navigation.background = ColorDrawable(Color.TRANSPARENT)
-        navigation.backgroundTintList = null
+        suppressBackground(navigation)
         var shell: ViewGroup? = navigation
-        repeat(4) {
-            val current = shell ?: return@repeat
-            if (resourceEntryName(current) == "tab_container_layout") return@repeat
+        for (i in 0 until 4) {
+            val current = shell ?: break
+            if (resourceEntryName(current) == "tab_container_layout") break
             shell = current.parent as? ViewGroup
         }
         val root = shell?.takeIf { resourceEntryName(it) == "tab_container_layout" }
             ?: (navigation.parent as? ViewGroup)
             ?: return
-        root.background = ColorDrawable(Color.TRANSPARENT)
-        root.backgroundTintList = null
-        root.clipChildren = false
-        root.clipToPadding = false
+        suppressBackground(root)
+        if (root.clipChildren) root.clipChildren = false
+        if (root.clipToPadding) root.clipToPadding = false
 
         var scanRoot = root
         repeat(3) {
             scanRoot = (scanRoot.parent as? ViewGroup) ?: scanRoot
         }
-        val chromeIds = setOf(
-            "tab_blur_bg",
-            "tab_shadow_bg",
-            "dark_navigation_bar_spacing",
-        )
         extendFeedIntoGestureArea(root)
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += scanRoot to 0
-        while (stack.isNotEmpty()) {
-            val (view, depth) = stack.removeLast()
-            if (resourceEntryName(view) in chromeIds) {
-                view.background = ColorDrawable(Color.TRANSPARENT)
-                view.backgroundTintList = null
-                view.visibility = View.INVISIBLE
-            }
-            if (view is ViewGroup && depth < 9) {
-                for (index in 0 until view.childCount) {
-                    stack += view.getChildAt(index) to (depth + 1)
-                }
-            }
-        }
-        root.invalidate()
+        suppressDecorations(scanRoot, 0)
     }
 
     /** Remove only Market's reserved gesture strip; keep its tab controller intact. */

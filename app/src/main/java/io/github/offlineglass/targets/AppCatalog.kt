@@ -46,7 +46,6 @@ data class TargetSpec(
     val installUiHooks: Boolean = true,
     /** Visual targets whose own installer manages non-Activity floating windows. */
     val ownsFloatingWindowHooks: Boolean = false,
-    val hooksAllProcesses: Boolean = false,
     /** Keep externally bridged system-app controls reachable even when PM hides the package. */
     val alwaysShowInManager: Boolean = false,
     /** Per-target initial value for the independent publish action. */
@@ -58,20 +57,15 @@ data class TargetSpec(
 
 object AppCatalog {
     private val archivedKeys = setOf(
-        "mi_phone", "mi_calendar", "mi_notes",
+        "mi_phone", "mi_notes",
         "mi_messages", "hellobike",
-        "mi_file_manager", "mi_theme", "system_picker",
+        "mi_theme", "system_picker",
         "qishui",
     )
     // Stable display order for supported targets. Dedicated adapters take precedence.
-    private val allTargets: List<TargetSpec> = TargetSpecRegistry.all
-    val targets: List<TargetSpec> = allTargets.filterNot { it.key in archivedKeys }
-    // Network-only hooks remain registered, but are not visual app adaptations.
-    val uiTargets: List<TargetSpec> = targets.filter { it.installUiHooks }
-    private val byPackage = targets.associateBy(TargetSpec::packageName)
-    private val byAlias = targets.flatMap { spec ->
-        spec.aliasPackages.map { pkg -> pkg to spec }
-    }.toMap()
+    val targets: List<TargetSpec> by lazy { TargetSpecRegistry.all.filterNot { it.key in archivedKeys } }
+    val uiTargets: List<TargetSpec> by lazy { targets.filter { it.installUiHooks } }
+
     fun forPackage(packageName: String): TargetSpec? =
-        byPackage[packageName] ?: byAlias[packageName]
+        TargetSpecRegistry.forPackage(packageName)?.takeUnless { it.key in archivedKeys }
 }

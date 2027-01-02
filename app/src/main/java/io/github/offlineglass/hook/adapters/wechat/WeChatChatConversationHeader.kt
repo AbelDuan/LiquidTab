@@ -78,11 +78,10 @@ internal class WeChatChatConversationHeader(private val scene: View) {
             val titleLabel = labels.singleOrNull { it.textSize == titleSize } ?: continue
             val end = branches.filterIsInstance<ViewGroup>().singleOrNull { isEndAligned(it) } ?: continue
             if (end === backBranch || end === title) continue
-            // The launcher has multiple visible actions. Conversation chrome
-            // has one native icon action alongside its back control and title.
+            // Only inside the verified chat toolbar. Keep both native click targets.
             val menu = descendants(end).filterIsInstance<ImageView>()
-                .singleOrNull { it.visibility == View.VISIBLE && it.isShown && it.hasOnClickListeners() }
-                ?: continue
+                .filter { it.isShown && it.hasOnClickListeners() }.take(3).toList()
+            if (menu.size !in 1..2) continue
             return Chrome(scene, owner, header, toolbar, layout, backBranch, back, title, titleLabel, end, menu, ancestors)
         }
         return null
@@ -99,13 +98,14 @@ internal class WeChatChatConversationHeader(private val scene: View) {
         private val title: ViewGroup,
         private val titleLabel: TextView,
         private val end: ViewGroup,
-        private val menu: ImageView,
+        private val menu: List<ImageView>,
         ancestors: List<ViewGroup>,
     ) {
         // Android tests each ancestor's bounds before dispatching to the
         // native back button. Move its toolbar branch with the button.
         private val leftNative = HorizontalOffset(backBranch)
         private val titleNative = HorizontalOffset(title)
+        private val actionWidth = end.width
         private val rightNative = HorizontalOffset(end)
         private val rect = Rect()
         private val backBounds = Rect()
@@ -134,13 +134,13 @@ internal class WeChatChatConversationHeader(private val scene: View) {
         private val typography = WeChatActionTitleTypography(titleLabel)
 
         fun isAttached(): Boolean = header.parent === owner && toolbar.parent === header &&
-            layout.parent === toolbar && title.parent === layout && end.parent === layout &&
+            layout.parent === toolbar && title.parent === layout && end.parent === layout && end.width == actionWidth &&
             backBranch.parent === layout && isInside(back, backBranch) && back.hasOnClickListeners() &&
-            isInside(titleLabel, title) && isInside(menu, end)
+            isInside(titleLabel, title) && menu.all { isInside(it, end) && it.isShown && it.hasOnClickListeners() }
 
         fun update(settings: GlassConfig, availableWidth: Int): Boolean {
             if (!header.isShown || !toolbar.isShown || !layout.isShown || !back.isShown ||
-                !title.isShown || !menu.isShown || menu.width == 0 || header.height == 0) {
+                !title.isShown || menu.any { it.width == 0 } || header.height == 0) {
                 finishTouch(completeTap = false)
                 leftGlass?.visibility = View.INVISIBLE
                 rightGlass?.visibility = View.INVISIBLE
@@ -157,13 +157,18 @@ internal class WeChatChatConversationHeader(private val scene: View) {
             if (!contentBounds(back, backBounds) || !contentBounds(title, titleBounds)) return false
             val leftShift = near - backBounds.left
             val titleStart = backBounds.right + leftShift + gap
-            val rightStart = far - side
+            val first = bounds(menu.first()).exactCenterX()
+            val last = bounds(menu.last()).exactCenterX()
+            val span = kotlin.math.abs(last - first).roundToInt()
+            if (menu.size == 2 && span !in side / 2..side * 2) return false
+            val rightWidth = side + span
+            val rightStart = far - rightWidth
             val leftLimit = rightStart - gap
             if (leftLimit <= near) return false
             val titleSpace = (leftLimit - titleStart - titleEndInset).coerceAtLeast(0)
             val titleWidthOnScreen = minOf(titleBounds.width(), titleSpace)
             val leftEnd = (titleStart + titleWidthOnScreen + titleEndInset).coerceAtMost(leftLimit)
-            val rightShift = rightStart + side / 2f - bounds(menu).exactCenterX()
+            val rightShift = rightStart + rightWidth / 2f - (first + last) / 2f
             val y = (header.height - side) / 2
 
             if (leftGlass == null) {
@@ -196,7 +201,7 @@ internal class WeChatChatConversationHeader(private val scene: View) {
             updateBackButton(near, y, leftEnd - near, side)
             rightGlass?.apply {
                 visibility = View.VISIBLE
-                update(settings, rightStart, y, side, side, 50f)
+                update(settings, rightStart, y, rightWidth, side, 50f)
             }
             val dark = when (settings.themeMode) {
                 GlassConfig.THEME_LIGHT -> false
@@ -209,7 +214,7 @@ internal class WeChatChatConversationHeader(private val scene: View) {
                 darkGradient = dark
                 gradient.colors = WeChatStatusGradientSurface.conversationColors(dark)
             }
-            WeChatStatusGradientSurface.showConversation(owner, gradient, scene.takeIf { settings.topGradientBlurEnabled }, settings.topGradientBlurEnabled)
+            WeChatStatusGradientSurface.showConversation(owner, gradient, dark, scene.takeIf { settings.topGradientBlurEnabled }, settings.topGradientBlurEnabled)
             return true
         }
 
@@ -384,10 +389,12 @@ internal class WeChatChatConversationHeader(private val scene: View) {
         fun installTouchObserver() {
             WeChatUiHooks.hookAllMethods(Activity::class.java, "dispatchTouchEvent", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (touchOwners.isEmpty()) return
-                    val root = (param.thisObject as? Activity)?.window?.peekDecorView() ?: return
-                    val owner = touchOwners[root]?.get() ?: return
+                    val activity = param.thisObject as? Activity ?: return
                     val event = param.args[0] as? MotionEvent ?: return
+                    WeChatSubscriptionBar.observe(activity, event)
+                    if (touchOwners.isEmpty()) return
+                    val root = activity.window?.peekDecorView() ?: return
+                    val owner = touchOwners[root]?.get() ?: return
                     owner.observeTouch(root, event)
                 }
             })

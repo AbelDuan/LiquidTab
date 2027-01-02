@@ -44,18 +44,27 @@ import top.yukonga.miuix.kmp.blur.drawBackdrop
 
 internal data class ManagerAppSection(val letter: String?, val apps: List<TargetSpec>)
 
+// Only catalog labels are cached. Query strings and app enablement never enter the cache.
+private val appSortKeys by lazy {
+    val pinyin = Transliterator.getInstance("Han-Latin; Latin-ASCII")
+    io.github.offlineglass.targets.AppCatalog.uiTargets.associate {
+        it.displayName to pinyin.transliterate(it.displayName.trim()).uppercase(Locale.ROOT)
+    }
+}
+
+internal fun warmAppSortKeys() { appSortKeys }
+
 internal fun managerAppSections(
     apps: List<TargetSpec>,
     appEnabled: Map<String, Boolean>,
     insideHyperOs: Boolean,
 ): List<ManagerAppSection> {
     val (pinned, ordinary) = apps.partition { it.key == HyperOsApps.route }
-    val (enabled, disabled) = ordinary.partition { appEnabled[it.packageName] != false }
+    val (enabled, disabled) = ordinary.partition { it.managerEnabled(appEnabled) }
     if (insideHyperOs) return listOf(ManagerAppSection(null, enabled + disabled))
 
-    val pinyin = Transliterator.getInstance("Han-Latin; Latin-ASCII")
     val names = enabled.map { target ->
-        pinyin.transliterate(target.displayName.trim()).uppercase(Locale.ROOT) to target
+        (appSortKeys[target.displayName] ?: target.displayName.uppercase(Locale.ROOT)) to target
     }.sortedWith(compareBy({ it.first }, { it.second.packageName }))
     val sections = names.groupBy { (name, _) ->
         name.firstOrNull()?.takeIf { it in 'A'..'Z' }?.toString() ?: "#"

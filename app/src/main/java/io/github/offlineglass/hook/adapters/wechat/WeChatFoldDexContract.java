@@ -92,7 +92,8 @@ final class WeChatFoldDexContract {
         }
 
         Binding inspect(int method, int code) throws IOException {
-            boolean toggle = false, store = false, state = false;
+            boolean toggle = false, state = false;
+            int storeRegister = -1, storeEnd = -1;
             var factories = new java.util.LinkedHashSet<Binding>();
             int start = code + 16, size = word(code + 12);
             for (int i = 0; i < size;) {
@@ -106,14 +107,21 @@ final class WeChatFoldDexContract {
                 if (op == 0x1a || op == 0x1b) {
                     String value = string(op == 0x1a ? unit(argument) : word(argument));
                     toggle |= value.startsWith("performFoldItemClick");
-                    store |= STORE.equals(value);
+                    // Both list implementations pass the literal directly. Recycler
+                    // also opens an unrelated store through a same-signature factory.
+                    if (STORE.equals(value)) {
+                        storeRegister = instruction >>> 8;
+                        storeEnd = i + width;
+                    }
                     state |= STATE.equals(value);
                 }
-                if (op == 0x71 || op == 0x77) {
+                if (i == storeEnd && (op == 0x71 || op == 0x77)) {
+                    int count = instruction >>> (op == 0x71 ? 12 : 8);
+                    int register = unit(argument + 2) & (op == 0x71 ? 15 : 65535);
                     int call = methods + unit(argument) * 8;
                     int args = word(proto(call) + 8);
                     String owner = type(unit(call));
-                    if (args != 0 && word(args) == 1 &&
+                    if (count == 1 && register == storeRegister && args != 0 && word(args) == 1 &&
                             type(unit(args + 4)).equals("Ljava/lang/String;") && owner.equals(result(call))) {
                         factories.add(new Binding(name(method),
                                 owner.substring(1, owner.length() - 1).replace('/', '.'), name(call)));
@@ -121,7 +129,7 @@ final class WeChatFoldDexContract {
                 }
                 i += width;
             }
-            return toggle && store && state && factories.size() == 1 ? factories.iterator().next() : null;
+            return toggle && state && factories.size() == 1 ? factories.iterator().next() : null;
         }
 
         private final class Cursor {

@@ -17,8 +17,13 @@ import io.github.offlineglass.config.ManagerLanguage
 internal val LocalManagerLanguage = staticCompositionLocalOf { ManagerLanguage.CHINESE }
 
 @Composable
-internal fun managerText(text: String): String =
-    ManagerTranslations.translate(text, LocalManagerLanguage.current)
+internal fun managerText(text: String): String {
+    val language = LocalManagerLanguage.current
+    if (language == ManagerLanguage.CHINESE) return text
+    // Match dynamic templates once per visible string, never retain a global
+    // history of search queries, app labels or diagnostics.
+    return androidx.compose.runtime.remember(language, text) { ManagerTranslations.translate(text, language) }
+}
 
 /** Localize at the display boundary, including dynamic labels and remembered messages. */
 @Composable
@@ -66,6 +71,7 @@ internal fun ManagerArrowPreference(
     startAction: (@Composable () -> Unit)? = null,
     endActions: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
     versionMismatch: Boolean = false,
+    showTopSeparator: Boolean = true,
     onClick: () -> Unit,
 ) {
     if (versionMismatch && summary != null) {
@@ -91,7 +97,7 @@ internal fun ManagerArrowPreference(
         DemoSurface {
             io.github.neoruaa.glasmio.ui.GlasmioListRow(
                 title = managerText(title), subtitle = summary?.let { managerText(it) },
-                leading = startAction, onClick = onClick, showDisclosure = true,
+                leading = startAction, onClick = onClick, showDisclosure = true, showTopSeparator = showTopSeparator,
                 trailing = endActions?.let { actions -> { androidx.compose.foundation.layout.Row(content = actions) } },
             )
         }

@@ -20,9 +20,9 @@ import kotlin.math.roundToInt
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import io.github.offlineglass.hook.GlassHostLayout
-import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
+import io.github.offlineglass.hook.adapters.localizeNavigationLabel
 import io.github.offlineglass.hook.glassHostHeightPx
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
@@ -95,24 +95,108 @@ internal object ChatGptBottomBar {
             byActivity[activity]?.takeIf { it.anchor === anchor && it.hasPresentedArtwork() }?.selected
         }
 
+    // The native tab row is destroyed during IME and page transitions. Its
+    // successor may arrive after the grace period, with no Activity lifecycle
+    // event. Only watch unresolved owners, and coalesce short bursts of changes.
+    private val recovering = WeakHashMap<View, Recovery>()
+    private class Recovery(view: View) : Runnable, ViewTreeObserver.OnGlobalLayoutListener,
+        View.OnAttachStateChangeListener {
+        private val owner = WeakReference(view)
+        private var scheduled = false
+        private var next = 0L
+        private var attempts = 0
+        private var lastHeight = view.height
+        private var blocked = unavailable(view)
+        init {
+            view.addOnAttachStateChangeListener(this)
+            view.viewTreeObserver.addOnGlobalLayoutListener(this)
+        }
+        private fun unavailable(view: View) = !view.isAttachedToWindow || !view.isShown ||
+            view.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+
+        override fun onGlobalLayout() {
+            val view = owner.get() ?: return
+            val wasBlocked = blocked
+            blocked = unavailable(view)
+            val resized = lastHeight != view.height
+            lastHeight = view.height
+            if (!blocked && (wasBlocked || resized)) {
+                attempts = 0
+                next = 0L
+                schedule()
+            }
+        }
+        override fun onViewAttachedToWindow(view: View) = Unit
+        override fun onViewDetachedFromWindow(view: View) = resolved(view)
+        fun close(view: View) {
+            view.removeCallbacks(this)
+            view.removeOnAttachStateChangeListener(this)
+            if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnGlobalLayoutListener(this)
+        }
+        fun schedule() {
+            val view = owner.get() ?: return
+            if (scheduled) return
+            blocked = unavailable(view)
+            if (blocked) return
+            val delay = (next - SystemClock.uptimeMillis()).coerceAtLeast(32L)
+            scheduled = view.postDelayed(this, delay)
+        }
+        override fun run() {
+            scheduled = false
+            val view = owner.get() ?: return
+            if (recovering[view] !== this) return
+            blocked = unavailable(view)
+            if (blocked) return
+            val activity = ChatGptWindows.activity(view.context) ?: return
+            if (activity.isDestroyed || activity.isFinishing ||
+                !ChatGptLiveConfig.snapshot(activity).enabled) return resolved(view)
+            next = SystemClock.uptimeMillis() + (96L shl attempts.coerceAtMost(4))
+            attempts++
+            runCatching {
+                ChatGptComposerGlass.scanBottomBar(activity, view)
+                byActivity[activity]?.takeIf { it.anchor === view }?.retryPendingArtwork()
+            }.onFailure {
+                ChatGptDiagnostics.report(view.context, "bottomBarRecovery", it.javaClass.simpleName)
+            }
+            if (attempts < 5 && recovering[view] === this) schedule()
+        }
+    }
+    fun onSemanticsChanged(view: View) { recovering[view]?.schedule() }
+    private fun awaitRow(view: View) {
+        if (!view.isAttachedToWindow || recovering.containsKey(view)) return
+        val recovery = Recovery(view)
+        recovering[view] = recovery
+        recovery.schedule()
+    }
+    private fun resolved(view: View) {
+        recovering.remove(view)?.close(view)
+    }
+
     fun update(activity: Activity, anchor: View, candidate: Candidate?) {
         val current = byActivity[activity]
+        if (!ChatGptLiveConfig.snapshot(activity).enabled) {
+            resolved(anchor)
+            remove(activity)
+            return
+        }
         if (candidate == null) {
-            if (current?.anchor === anchor && !current.nativePlaced()) current.awaitNative()
+            if (current == null || !current.anchor.isAttachedToWindow || current.anchor === anchor && !current.nativePlaced()) {
+                awaitRow(anchor)
+                current?.awaitNative()
+            }
             return
         }
         val content = activity.findViewById<FrameLayout>(android.R.id.content) ?: return
         val row = runCatching { findRow(anchor, candidate) }.getOrNull()
-        if (!HookConfigReader.read(activity, PACKAGE).enabled) {
-            remove(activity)
-            return
-        }
         if (row == null) {
+            awaitRow(anchor)
             ChatGptDiagnostics.report(activity, "bottomBar", "tab semantics found; native layout ownership unresolved")
             current?.awaitNative()
             return
         }
         val icons = runCatching { findIcons(anchor, row, candidate) }.getOrNull()
+        // Semantic ownership can precede both placement and native recording.
+        if (icons == null || current == null || current.row !== row || !current.ownsRowDrawing()) awaitRow(anchor)
         if (icons == null && current?.hasPresentedArtwork() != true) {
             current?.awaitNative()
             ChatGptDiagnostics.report(activity, "bottomBarArtwork", "native icon ownership unresolved")
@@ -181,16 +265,19 @@ internal object ChatGptBottomBar {
             kotlin.math.abs(a.right - b.right) <= 4 && kotlin.math.abs(a.bottom - b.bottom) <= 4
 
     fun remove(activity: Activity) {
+        recovering.keys.toList().filter { ChatGptWindows.activity(it.context) === activity }.forEach(::resolved)
         val binding = byActivity.remove(activity) ?: return
+        resolved(binding.anchor)
         byHost.remove(binding.host)
         binding.dispose()
     }
 
     fun refreshConfig(appearanceChanged: Boolean) {
         byActivity.entries.toList().forEach { (activity, binding) ->
-            if (!HookConfigReader.read(activity, PACKAGE).enabled) remove(activity)
+            val snapshot = ChatGptLiveConfig.snapshot(activity)
+            if (!snapshot.enabled) remove(activity)
             else {
-                binding.host.refreshAdapterDerivedConfig()
+                binding.host.syncAdapterConfig(snapshot)
                 if (appearanceChanged) binding.refreshStableArtwork()
             }
         }
@@ -199,7 +286,10 @@ internal object ChatGptBottomBar {
     fun capturesNativeLayout(layout: Any): Boolean = byRow.containsKey(layout) || byIcon.containsKey(layout)
     fun ownsNativeRowDrawing(layout: Any): Boolean = byRow[layout]?.ownsRowDrawing() == true
     fun onBackdropReady(row: Any) {
-        byRow[row]?.host?.postInvalidateOnAnimation()
+        byRow[row]?.host?.let { host ->
+            host.onGlasmioTextureFrame()
+            host.postInvalidateOnAnimation()
+        }
     }
 
     fun suppressesChrome(layout: Any): Boolean =
@@ -294,13 +384,13 @@ internal object ChatGptBottomBar {
 
     private class Binding(
         val content: FrameLayout,
-        anchor: View,
-        row: Any,
-        chrome: List<Any>,
+        initialAnchor: View,
+        initialRow: Any,
+        initialChrome: List<Any>,
         private var candidate: Candidate,
         icons: List<Any>,
     ) {
-        val host = GlassHostLayout(content.context, HookConfigReader.read(content.context, PACKAGE),
+        val host = GlassHostLayout(content.context, ChatGptLiveConfig.snapshot(content.context),
             3, nativeSelectionReliable = true, primaryNavigationHost = true, ownsNavigationEdge = true,
             adjustsBottomBarMargins = true).apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -318,16 +408,20 @@ internal object ChatGptBottomBar {
             content.clipToPadding = false
         }
 
-        var anchor = anchor
+        // Never capture constructor arguments in the retained pre-draw callback.
+        // Compose can replace all three identities without replacing the Activity.
+        var anchor = initialAnchor
             private set
-        var row = row
+        var row = initialRow
             private set
-        private var chrome = chrome
+        private var chrome = initialChrome
         val fades = WeakHashMap<Any, WeakReference<Any>>()
         private var rowCapture = Capture("LiquidTab-ChatGPT-native-navigation", anchor, row)
         private var active = false
         private var disposed = false
         private var generation = 0
+        private var reportedGeneration = -1
+        private var reportedMode = -1
         var titles = candidate.icons.map { it?.title.orEmpty() }
             private set
         private var visibleGlyphs: List<Glyph> = emptyList()
@@ -335,6 +429,7 @@ internal object ChatGptBottomBar {
             private set
         private val stableArtwork = arrayOfNulls<Bitmap>(3)
         private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
         private var artworkRevision = 0
         private var artworkPending = false
         private var captureAttempts = 0
@@ -401,15 +496,35 @@ internal object ChatGptBottomBar {
                 if (!nativeRowPlaced()) {
                     parked = true
                     setActive(false)
+                    phase("parked")
+                    awaitRow(anchor)
                 }
                 waitingSince = -1L
                 releaseRetiringRows()
             }
         }
 
+        fun retryPendingArtwork() {
+            if (disposed || !nativeRowPlaced() || glyphsReady()) return
+            val missing = glyphs.filter { !it.drawing.ready() && b.placed(it.layout) }
+            if (missing.isEmpty()) return
+            missing.forEach { b.invalidateParent(it.layout) }
+            b.invalidateParent(row)
+            anchor.invalidate()
+        }
+
+        private var phase = ""
+        private fun phase(value: String) {
+            if (phase == value) return
+            phase = value
+            ChatGptDiagnostics.report(anchor.context, "bottomBarState",
+                "$value; generation=$generation; active=$active; glyphs=${glyphs.count { it.drawing.ready() }}; host=${host.width}x${host.height}; alpha=${host.alpha}")
+        }
+
         fun hasPresentedArtwork() = visibleGlyphs.isNotEmpty()
         fun ownsRowDrawing() = active && hasPresentedArtwork()
-        private fun nativeRowPlaced() = anchor.isAttachedToWindow && anchor.isShown && b.placed(row)
+        private fun nativeRowPlaced() = anchor.isAttachedToWindow && anchor.isShown &&
+            b.placed(row) && b.read("layout.owner", row) === anchor
 
         private fun releaseRetiringRows() {
             val rows = retiringRows.entries.filter { it.value === this }.map { it.key }
@@ -445,7 +560,8 @@ internal object ChatGptBottomBar {
             host.invalidateNavigationSnapshot()
         }
 
-        fun nativePlaced() = nativeRowPlaced() && glyphs.all { b.placed(it.layout) }
+        fun nativePlaced() = nativeRowPlaced() && glyphs.all { b.placed(it.layout) &&
+            b.read("layout.owner", it.layout) === anchor }
 
         private fun glyphsReady() = glyphs.size == 3 && nativePlaced() && glyphs.all { it.drawing.ready() }
 
@@ -501,12 +617,16 @@ internal object ChatGptBottomBar {
         }
 
         fun replaceNative(nextAnchor: View, nextRow: Any, nextChrome: List<Any>, next: Candidate, icons: List<Any>) {
+            content.removeCallbacks(expire)
+            waitingSince = -1L
+            phase = ""
             val retiring = row.takeIf { active && it !== nextRow && b.placed(it) }
             unregisterNative()
             if (retiring != null) retiringRows[retiring] = this
             rowCapture.clear()
             glyphs.filterNot(visibleGlyphs::contains).forEach { it.drawing.clear() }
             val anchorChanged = anchor !== nextAnchor
+            if (anchorChanged) resolved(anchor)
             anchor = nextAnchor
             row = nextRow
             parked = false
@@ -524,14 +644,11 @@ internal object ChatGptBottomBar {
 
         fun awaitNative() {
             val now = SystemClock.uptimeMillis()
-            if (waitingSince < 0L) {
+            if (!parked && waitingSince < 0L) {
                 waitingSince = now
                 content.postDelayed(expire, 600L)
             }
-            if (!parked && now >= nextScan) {
-                nextScan = now + 100L
-                ChatGptWindows.activity(anchor.context)?.let(ChatGptComposerGlass::requestScan)
-            }
+            if (!nativePlaced() || glyphs.isEmpty()) awaitRow(anchor)
         }
 
         private fun resumeNative() {
@@ -564,8 +681,18 @@ internal object ChatGptBottomBar {
 
         fun drawNativeIcons(canvas: Canvas, frame: AdapterNavigationFrame) {
             if (!canvas.isHardwareAccelerated) return
-            val density = frame.density
-            val scale = frame.iconScale * frame.extraScale * 1.3f
+            val mode = frame.enabledIndices.size * 4 + (if (frame.glasmio) 2 else 0) + (if (frame.iconOnly) 1 else 0)
+            if (reportedGeneration != generation || reportedMode != mode) {
+                reportedGeneration = generation
+                reportedMode = mode
+                ChatGptDiagnostics.report(anchor.context, "bottomBarDraw",
+                    "Glasmio=${frame.glasmio}; iconOnly=${frame.iconOnly}; slots=${frame.enabledIndices.size}; generation=$generation")
+            }
+            // Glasmio renders its own separate captions. Other material modes
+            // use the same native slot titles in the adapter artwork pass.
+            val captions = !frame.iconOnly && !frame.glasmio
+            val scale = frame.iconScale * frame.extraScale * if (captions) 1f else 1.3f
+            if (captions) labelPaint.textSize = minOf(frame.textSize * frame.scaledDensity, frame.height * .21f)
             frame.enabledIndices.forEachIndexed { position, slot ->
                 if (slot == frame.selectedIndex && frame.hideSelectedForOptics) return@forEachIndexed
                 val bitmap = stableArtwork.getOrNull(slot)
@@ -574,7 +701,17 @@ internal object ChatGptBottomBar {
                 val halfHeight = (bitmap?.height ?: glyph?.height ?: return@forEachIndexed) * .5f
                 val save = canvas.save()
                 try {
-                    canvas.translate(4f * density + (position + .5f) * frame.slotWidth, frame.height * .5f)
+                    val center = frame.channelCenter(position)
+                    if (captions) {
+                        labelPaint.color = when {
+                            slot == frame.selectedIndex -> frame.accentColor
+                            frame.darkGlass -> 0xffdddddd.toInt()
+                            else -> 0xff444444.toInt()
+                        }
+                        canvas.drawText(frame.localizeNavigationLabel(titles[slot]), center,
+                            frame.height * .86f - labelPaint.descent(), labelPaint)
+                    }
+                    canvas.translate(center, frame.height * if (captions) .37f else .5f)
                     canvas.scale(scale, scale)
                     canvas.clipRect(-halfWidth, -halfHeight, halfWidth, halfHeight)
                     canvas.translate(-halfWidth, -halfHeight)
@@ -588,34 +725,53 @@ internal object ChatGptBottomBar {
 
         var selected = candidate.selected
         private var lastSelectionCheck = 0L
+        private var lastAnchorAttached = true
         private val contentLocation = IntArray(2)
-        val frames = ViewTreeObserver.OnPreDrawListener {
-            val activity = ChatGptWindows.activity(anchor.context) ?: return@OnPreDrawListener true
-            val config = HookConfigReader.read(activity, PACKAGE)
-            if (!config.enabled || !content.isShown || !content.isAttachedToWindow) {
+        val frames = ViewTreeObserver.OnPreDrawListener(::updateFrame)
+        private fun updateFrame(): Boolean {
+            if (disposed) return true
+            val activity = ChatGptWindows.activity(anchor.context) ?: return true
+            val config = ChatGptLiveConfig.snapshot(activity)
+            if (!config.enabled || !content.isAttachedToWindow || host.parent !== content) {
                 remove(activity)
-                return@OnPreDrawListener true
+                if (config.enabled && content.isAttachedToWindow) ChatGptComposerGlass.requestScan(activity)
+                return true
             }
+            // Transient window occlusion must not dispose the only observer
+            // capable of binding the next generation of native tabs.
+            if (!content.isShown) return true
             val now = SystemClock.uptimeMillis()
-            val needsProbe = now < probeUntil || (!parked && (!nativePlaced() || glyphs.isEmpty()))
-            if (needsProbe && now >= nextScan) {
+            if (lastAnchorAttached != anchor.isAttachedToWindow) {
+                lastAnchorAttached = anchor.isAttachedToWindow
+                ChatGptComposerGlass.requestScan(activity)
+            }
+            if (now < probeUntil && now >= nextScan) {
                 nextScan = now + 48L
                 ChatGptComposerGlass.scanBottomBar(activity, anchor)
-                if (disposed) return@OnPreDrawListener true
+                if (disposed) return true
             }
             if (!nativePlaced()) {
+                phase(if (!anchor.isShown) "hidden" else if (!nativeRowPlaced()) "row detached" else "glyph detached")
                 awaitNative()
-                return@OnPreDrawListener true
+                return true
             }
             val area = ChatGptComposeBackground.coordinateBounds(b.outer(row), anchor)
             if (area == null || area.isEmpty) {
+                phase("await bounds")
+                awaitRow(anchor)
                 awaitNative()
-                return@OnPreDrawListener true
+                return true
             }
-            if (glyphsReady()) {
+            // GPU list eviction on backgrounding preserves the List identities.
+            // A retained bitmap can bridge that gap but does not finish recovery.
+            val artworkReady = glyphsReady()
+            if (artworkReady) {
+                parked = false
                 commitGlyphs()
                 resumeNative()
-            } else if (active) awaitNative()
+            } else {
+                awaitRow(anchor)
+            }
             val density = content.resources.displayMetrics.density
             val slots = candidate.slots.indices.count { config.hiddenMask and (1 shl it) == 0 }.coerceAtLeast(1)
             val height = glassHostHeightPx(density, config, PACKAGE, slots)
@@ -670,7 +826,7 @@ internal object ChatGptBottomBar {
                 }
                 if (!ready) ChatGptPageSource.bindNavigation(row, anchor, chrome)
                 ChatGptDiagnostics.report(anchor.context, "bottomBarOptics",
-                    "sceneReady=$ready; capture=${config.backdropCapture}; liquid=${config.liquidGlassEnabled}; blur=${config.blurRadius}; solid=${config.solidBarEnabled}")
+                    "sceneReady=$ready; capture=${config.backdropCapture}; liquid=${config.liquidGlassEnabled}; face=${host.config.activeGlasmioFace}; blur=${host.config.activeGlasmioFace?.blurRadius ?: config.blurRadius}; solid=${config.solidBarEnabled}")
             }
             if (now - lastSelectionCheck >= 350L) {
                 lastSelectionCheck = now
@@ -680,9 +836,19 @@ internal object ChatGptBottomBar {
                 area.top >= contentLocation[1] + content.height * .65f
             if (visible && host.width == width && host.height == height && visibleGlyphs.isNotEmpty()) {
                 setActive(true)
-            } else if (!active) setActive(false)
-            else awaitNative()
-            true
+                if (artworkReady && visibleGlyphs === glyphs) {
+                    resolved(anchor)
+                    phase("presenting")
+                } else phase(if (visibleGlyphs === glyphs) "refresh artwork" else "handoff")
+            } else {
+                phase(when {
+                    !visible -> "out of bounds"
+                    visibleGlyphs.isEmpty() -> "await artwork"
+                    else -> "await measure"
+                })
+                if (active) awaitNative()
+            }
+            return true
         }
 
         private fun setActive(active: Boolean) {
@@ -704,9 +870,16 @@ internal object ChatGptBottomBar {
 
         fun syncSelection() {
             val provider = anchor.accessibilityNodeProvider ?: return
-            val current = candidate.slots.mapNotNull { id -> provider.createAccessibilityNodeInfo(id) }
-            val index = current.indexOfFirst { it.isSelected }
-            if (current.size == candidate.slots.size && index >= 0 && current.count { it.isSelected } == 1 && selected != index) {
+            var index = -1
+            for (i in candidate.slots.indices) {
+                val node = provider.createAccessibilityNodeInfo(candidate.slots[i]) ?: run {
+                    awaitRow(anchor)
+                    return
+                }
+                if (node.isSelected) index = if (index == -1) i else -2
+            }
+            // Missing nodes rebind. An ambiguous selection keeps the last committed tab.
+            if (index >= 0 && selected != index) {
                 commitSelection(index)
                 host.invalidateNavigationSnapshot()
             }
@@ -714,11 +887,10 @@ internal object ChatGptBottomBar {
 
         private fun commitSelection(index: Int) {
             if (selected == index) return
-            val changesExplore = selected == 2 || index == 2
             selected = index
             refreshStableArtwork()
             ChatGptPageSource.onPageChanged(row, anchor)
-            if (changesExplore) ChatGptWindows.activity(anchor.context)?.let(ChatGptComposerGlass::requestScan)
+            ChatGptWindows.activity(anchor.context)?.let(ChatGptComposerGlass::requestScan)
         }
 
         fun tap(index: Int): Boolean {

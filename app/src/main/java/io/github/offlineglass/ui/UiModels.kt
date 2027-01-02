@@ -18,6 +18,8 @@ internal const val ASSISTANT_SCALE_TITLE = "桌面缩放幅度"
 internal const val ASSISTANT_TINT_TITLE = "小组件底色不透明度"
 internal const val ASSISTANT_BLUR_TITLE = "负一屏背景模糊半径"
 internal const val ASSISTANT_BLUR_SUMMARY = "100% 使用系统原生半径，0% 关闭整页背景模糊。"
+internal const val MI_SETTINGS_CARDS_TITLE = "首页卡片布局"
+internal const val MI_SETTINGS_CARDS_SUMMARY = "使用 Glasmio 分组卡片，将搜索框移至底部。"
 
 enum class ManagerPage(
     private val baseTitle: String,
@@ -63,22 +65,22 @@ internal enum class HomeParameterSection(val route: String, val title: String) {
 }
 
 internal enum class SystemUiSection(val route: String, val title: String, val summary: String) {
-    GESTURE_HINT("systemui/gesture-hint", "手势提示线", "自动隐藏与窗口跟随"),
+    GESTURE_HINT("systemui/gesture-hint", "手势提示线", "显示状态与窗口跟随"),
     ISLAND("systemui/island", "超级岛", "媒体适配和实时音频动画"),
-    SHADE("systemui/shade", "通控中心", "通知、控制中心和音量面板的材质与模糊"),
+    SHADE("systemui/shade", "通控中心", "通知和控制中心的材质与模糊"),
+    VOLUME("systemui/volume", "侧边音量条", "液态玻璃与背景模糊半径"),
     LOCKSCREEN("systemui/lockscreen", "锁屏", "底部快捷按钮、通知和媒体卡片"),
-    LOCK_MATERIAL("systemui/lockscreen/material", "材质", "应用于锁屏底部按钮、通知和媒体卡片。"),
-    SHADE_MATERIAL("systemui/shade/material", "材质", "材质与连续曲线"),
-    SHADE_LIQUID("systemui/shade/material/liquid", "液态玻璃", "模糊与折射");
+    LOCK_MATERIAL("systemui/lockscreen/material", "材质", "应用于锁屏底部按钮、通知和媒体卡片。");
 
-    val hasSwitch get() = this == GESTURE_HINT || this == ISLAND || this == LOCKSCREEN
+    val hasSwitch get() = this == GESTURE_HINT || this == ISLAND || this == LOCKSCREEN || this == SHADE || this == VOLUME
 
     fun enabled(config: GlassConfig): Boolean = when (this) {
         LOCKSCREEN -> config.lockEnabled
         LOCK_MATERIAL -> config.usesLockGlass
         GESTURE_HINT -> config.gestureHint
         ISLAND -> config.systemUiIslandEnabled
-        SHADE, SHADE_MATERIAL, SHADE_LIQUID -> config.systemUiShadeEnabled
+        SHADE -> config.systemUiControlCenterEnabled
+        VOLUME -> config.systemUiVolumeEnabled
     }
 
     fun update(config: GlassConfig, enabled: Boolean): GlassConfig = when (this) {
@@ -86,7 +88,8 @@ internal enum class SystemUiSection(val route: String, val title: String, val su
         LOCK_MATERIAL -> config
         GESTURE_HINT -> config.copy(gestureHint = enabled)
         ISLAND -> config.copy(systemUiIslandEnabled = enabled)
-        SHADE, SHADE_MATERIAL, SHADE_LIQUID -> config.copy(systemUiShadeEnabled = enabled)
+        SHADE -> config.copy(systemUiControlCenterEnabled = enabled)
+        VOLUME -> config.copy(systemUiVolumeEnabled = enabled)
     }
 
     companion object {
@@ -133,6 +136,8 @@ internal fun entryLabels(targetKey: String, settings: io.github.offlineglass.con
     // YouTube controls retain semantic bit positions, with unavailable roles omitted.
     if (targetKey == "youtube" || targetKey == "netease") return spec?.entryLabels.orEmpty()
     settings?.appEntryLabels?.get(spec?.packageName)?.takeIf { it.isNotEmpty() }?.let { labels ->
+        if (targetKey == "reddit" && (labels.size != 5 || labels[2] !in listOf("", "创建")))
+            return spec?.entryLabels.orEmpty()
         return if (targetKey == "zhihu")
             labels.mapIndexed { index, label -> if (index == 2) "发布" else label }
         else labels

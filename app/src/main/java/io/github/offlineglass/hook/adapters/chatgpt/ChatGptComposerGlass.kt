@@ -27,6 +27,7 @@ internal object ChatGptComposerGlass {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val owner = param.thisObject as? View ?: return
                     missingHeaders[owner]?.get()?.onSemanticsChanged()
+                    ChatGptBottomBar.onSemanticsChanged(owner)
                 }
             })
     }
@@ -77,7 +78,7 @@ internal object ChatGptComposerGlass {
     fun scan(activity: Activity) {
         if (!ChatGptBindings.ensure(activity)) return
         if (settingsEnabled == null) settingsEnabled =
-            io.github.offlineglass.hook.HookConfigReader.read(activity, PACKAGE).enabled
+            ChatGptLiveConfig.snapshot(activity).enabled
         ChatGptLiveConfig.install(activity)
         val windows = ChatGptWindows.roots(activity)
         val all = windows.flatMap { root ->
@@ -104,7 +105,7 @@ internal object ChatGptComposerGlass {
     }
 
     fun scanBottomBar(activity: Activity, anchor: View) {
-        if (anchor.isAttachedToWindow && anchor.isShown) {
+        if (anchor.isAttachedToWindow && anchor.isShown && anchor.rootView === activity.window.decorView) {
             findControls(anchor, tabsOnly = true, onTabs = { owner, tabs ->
                 ChatGptBottomBar.update(activity, owner, tabs)
             })
@@ -126,10 +127,16 @@ internal object ChatGptComposerGlass {
         var best: ComposerCandidate? = null
         var bestArea = Int.MAX_VALUE
         fun walk(view: View, depth: Int) {
-            if (depth > 24 || !view.isShown || view.width <= 0 || view.height <= 0) return
+            if (view is io.github.offlineglass.hook.GlassHostLayout || view is io.github.offlineglass.hook.adapters.AdapterOwnedOverlay || depth > 24 || !view.isShown || view.width <= 0 || view.height <= 0) return
             val provider = runCatching { view.accessibilityNodeProvider }.getOrNull()
             if (provider != null) {
-                data class Entry(val id: Int, val node: AccessibilityNodeInfo, val parent: Entry?)
+                // Entries live for one provider snapshot only. Never retain
+                // virtual geometry or text across pages, IME or animations.
+                class Entry(val id: Int, val node: AccessibilityNodeInfo, val parent: Entry?) {
+                    var area: Rect? = null
+                    var name: String? = null
+                }
+                fun bounds(e: Entry) = e.area ?: Rect().also(e.node::getBoundsInScreen).also { e.area = it }
                 val entries = mutableListOf<Entry>()
                 val pending = ArrayDeque<Entry>()
                 runCatching { provider.createAccessibilityNodeInfo(View.NO_ID) }
@@ -145,17 +152,25 @@ internal object ChatGptComposerGlass {
                     val node = entry.node
                     try {
                         if (tabsOnly) {
-                            val area = Rect().also(node::getBoundsInScreen)
+                            val area = bounds(entry)
                             if (!area.isEmpty && area.bottom < bottomStart) continue
                         }
-                        val label = listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
-                            .joinToString(" ").lowercase()
+                        val label = if (tabsOnly) "" else {
+                            val text = node.text?.toString()
+                            val description = node.contentDescription?.toString()
+                            when {
+                                text == null -> description.orEmpty()
+                                description == null -> text
+                                else -> "$text $description"
+                            }.lowercase()
+                        }
                         if (!tabsOnly && (label.contains("回复 chatgpt") || label.contains("reply to chatgpt") ||
-                            label.contains("ask anything") || label.contains("有问题，随便问") || label.contains("询问 chatgpt") || label.contains("ask chatgpt") || node.isEditable)) {
-                            val inner = Rect().also(node::getBoundsInScreen)
+                            label.contains("ask anything") || label.contains("有问题，随便问") || label.contains("询问 chatgpt") || label.contains("ask chatgpt") ||
+                            label.contains("向 dot 发消息") || label.contains("message dot") || node.isEditable)) {
+                            val inner = bounds(entry)
                             var ancestor: Entry? = entry
                             while (ancestor != null) {
-                                val outer = Rect().also(ancestor.node::getBoundsInScreen)
+                                val outer = bounds(ancestor)
                                 // First wider branching ancestor owns the native controls.
                                 if (ancestor.node.childCount > 1 && outer.contains(inner) &&
                                     (outer.width() > inner.width() || ancestor.node.childCount >= 3) && outer.height() >= inner.height() &&
@@ -181,35 +196,62 @@ internal object ChatGptComposerGlass {
                         }
                     } catch (_: Throwable) { /* Semantics may change during traversal. */ }
                 }
-                fun label(e: Entry) = (e.node.contentDescription?.toString()?.takeIf { it.isNotBlank() }
-                    ?: e.node.text?.toString().orEmpty()).trim().lowercase()
-                fun bounds(e: Entry) = Rect().also(e.node::getBoundsInScreen)
+                fun label(e: Entry) = e.name ?: (e.node.contentDescription?.toString()?.takeIf { it.isNotBlank() }
+                    ?: e.node.text?.toString().orEmpty()).trim().lowercase().also { e.name = it }
                 fun ancestry(e: Entry): List<Entry> {
                     val result = mutableListOf<Entry>()
                     var current: Entry? = e
                     while (current != null) { result.add(current); current = current.parent }
                     return result
                 }
-                fun inside(entry: Entry, parent: Entry) = ancestry(entry).any { it === parent }
+                fun inside(entry: Entry, parent: Entry): Boolean {
+                    var current: Entry? = entry
+                    while (current != null) {
+                        if (current === parent) return true
+                        current = current.parent
+                    }
+                    return false
+                }
                 if (!popup && ChatGptBindings.method("owner.nodes").declaringClass.isInstance(view)) {
+                    if (!tabsOnly && view.width >= root.width * .85f && view.height >= root.height * .65f) {
+                        // Keep only virtual IDs. The feed and a full-window scrim may have
+                        // identical bounds. Only the feed owns visible scrolling/content.
+                        val middle = entries.asSequence().filter { entry ->
+                            val n = entry.node
+                            if (n.isEditable || !n.isVisibleToUser ||
+                                (!n.isScrollable && n.text.isNullOrBlank())) return@filter false
+                            val r = bounds(entry)
+                            !r.isEmpty && r.bottom > viewOrigin[1] + view.height * .23f &&
+                                r.top < viewOrigin[1] + view.height * .76f &&
+                                r.centerX() in viewOrigin[0]..(viewOrigin[0] + view.width)
+                        }.take(48).toList()
+                        ChatGptPageSource.observeContent(view, middle.filter { it.node.isScrollable }.take(4).map { it.id },
+                            middle.filter { !it.node.isScrollable }.take(8).map { it.id })
+                    }
                     val previousSelection = ChatGptBottomBar.verifiedSelection(view)
                     val candidates = entries.mapNotNull { row ->
                         val area = bounds(row)
                         if (area.isEmpty || area.width() < view.width * .65f || area.height() > view.height * .13f) return@mapNotNull null
-                        if (area.top < view.height * .72f || row.node.childCount != 3) return@mapNotNull null
-                        val slots = entries.filter { it.parent === row }.sortedBy { bounds(it).left }
+                        if (area.top < viewOrigin[1] + view.height * .65f || row.node.childCount !in 3..6) return@mapNotNull null
+                        val slots = entries.filter { it.parent === row && (it.node.isClickable || it.node.isSelected) }.sortedBy { bounds(it).left }
                         if (slots.size != 3 ||
                             slots.any { (!it.node.isClickable && !it.node.isSelected) || !area.contains(bounds(it)) }) return@mapNotNull null
-                        val selected = slots.indices.singleOrNull { slots[it].node.isSelected }
-                            ?: previousSelection ?: return@mapNotNull null
+                        if ((1 until slots.size).any { bounds(slots[it - 1]).right > bounds(slots[it]).left + 2 }) return@mapNotNull null
+                        val marked = slots.indices.filter { slots[it].node.isSelected }
+                        if (marked.size > 1) return@mapNotNull null
+                        val selected = marked.singleOrNull() ?: previousSelection ?: return@mapNotNull null
                         val labels = listOf(setOf("chat", "聊天", "對話"), setOf("dot", "dots"), setOf("explore", "探索"))
                         val density = view.resources.displayMetrics.density
                         val icons = slots.mapIndexed { index, slot ->
                             val slotBounds = bounds(slot)
-                            entries.asSequence().filter { it !== slot && inside(it, slot) && label(it) in labels[index] }
+                            // A non-interactive badge may share the icon's group. Only a
+                            // single square glyph within that tab can supply the artwork.
+                            entries.asSequence().filter { it !== slot && inside(it, slot) &&
+                                (label(it) in labels[index] || label(it).isEmpty() && label(slot) in labels[index]) }
                                 .map { ChatGptBottomBar.Icon(it.id, bounds(it),
                                     (it.node.contentDescription?.toString()?.takeIf(String::isNotBlank)
-                                        ?: it.node.text?.toString().orEmpty()).trim()) }
+                                        ?: it.node.text?.toString()?.takeIf(String::isNotBlank)
+                                        ?: slot.node.contentDescription?.toString() ?: slot.node.text?.toString().orEmpty()).trim()) }
                                 .filter { (_, icon) ->
                                     slotBounds.contains(icon) && icon.width() in (20f * density).toInt()..(28f * density).toInt() &&
                                         kotlin.math.abs(icon.height() - icon.width()) <= 2
@@ -243,6 +285,10 @@ internal object ChatGptComposerGlass {
                             selected, icons, chrome)
                     }
                     val tabs = candidates.singleOrNull()
+                    if (view.width >= root.width * .85f && view.height >= root.height * .65f) {
+                        ChatGptDiagnostics.report(view.context, "tabScan",
+                            "matches=${candidates.size}; icons=${tabs?.icons?.count { it != null } ?: 0}; selected=${tabs?.selected}")
+                    }
                     onTabs(view, tabs)
                     if (!tabsOnly && tabs?.selected == 2) {
                         val search = entries.asSequence().filter {
@@ -318,7 +364,20 @@ internal object ChatGptComposerGlass {
                             buttons.size == 2 && buttons[0].right <= buttons[1].left &&
                                 buttons.all { it.width() in (area.height() * .8f).toInt()..(area.height() * 1.17f).toInt() }
                         }
-                        groups.singleOrNull()?.let {
+                        // On an empty conversation the same header has a single voice
+                        // button. Accept one mirrored circle only if there is no capsule.
+                        val left = header[ChatGptSurface.SIDEBAR]?.bounds
+                        val right = if (groups.isEmpty() && left != null) {
+                            entries.filter { it.parent === row }.singleOrNull { group ->
+                                val area = bounds(group)
+                                area.left >= viewOrigin[0] + view.width * .5f &&
+                                    kotlin.math.abs(area.centerY() - left.centerY()) <= 3 &&
+                                    kotlin.math.abs(area.width() - left.width()) <= 3 &&
+                                    kotlin.math.abs(area.height() - left.height()) <= 3 &&
+                                    entries.any { inside(it, group) && it.node.isClickable }
+                            }
+                        } else groups.singleOrNull()
+                        right?.let {
                             header[ChatGptSurface.ACTIONS] = ComposerCandidate(view, bounds(it), it.id, ChatGptSurface.ACTIONS)
                         }
                     }
@@ -333,7 +392,7 @@ internal object ChatGptComposerGlass {
     fun refreshConfig(appearanceChanged: Boolean = false) {
         val activities = attached.keys.toList()
         val activity = activities.firstOrNull() ?: return
-        val enabled = io.github.offlineglass.hook.HookConfigReader.read(activity, PACKAGE).enabled
+        val enabled = ChatGptLiveConfig.snapshot(activity).enabled
         val reenable = enabled && settingsEnabled != true
         settingsEnabled = enabled
         ChatGptBottomBar.refreshConfig(appearanceChanged)
@@ -392,7 +451,7 @@ internal object ChatGptComposerGlass {
         }
         private var lastSourceCheck = 0L
         private val frameListener = android.view.ViewTreeObserver.OnPreDrawListener {
-            val config = io.github.offlineglass.hook.HookConfigReader.read(anchor.context, PACKAGE)
+            val config = ChatGptLiveConfig.snapshot(anchor.context)
             if (config.enabled != wasEnabled) refreshConfig()
             val now = android.os.SystemClock.uptimeMillis()
             if (config.enabled && backgrounds.any { !attached(it) }) requestRebind(now)
@@ -408,7 +467,7 @@ internal object ChatGptComposerGlass {
             val moved = backgrounds.filter { node ->
                 val bounds = ChatGptComposeBackground.screenBounds(node,anchor) ?: return@filter false
                 val old = lastBounds.put(node,bounds)
-                old != bounds
+                old != bounds || boundRoles[node]?.let { materials[it]?.refreshOutput(node) } == true
             }.toSet()
             if (moved.isNotEmpty()) ChatGptComposeBackground.invalidate(moved)
             val enabledPose = config.enabled && config.postureEffectsEnabled && !config.glassmioEnabled
@@ -431,7 +490,7 @@ internal object ChatGptComposerGlass {
             update(initial)
         }
         fun update(candidates: List<ComposerCandidate>) {
-            val enabled = io.github.offlineglass.hook.HookConfigReader.read(anchor.context,PACKAGE).enabled
+            val enabled = ChatGptLiveConfig.snapshot(anchor.context).enabled
             wasEnabled = enabled
             if (!enabled) {
                 ChatGptComposeBackground.replace(backgrounds,emptySet())
@@ -450,11 +509,11 @@ internal object ChatGptComposerGlass {
                 io.github.offlineglass.rendering.PostureGlass.track(anchor,false)
                 return
             }
-            val key = candidates.joinToString { "${it.semanticsId}/${it.surface}" }
+            val localCandidates = candidates.filter { it.anchor === anchor }
+            val key = localCandidates.joinToString { "${it.semanticsId}/${it.surface}" }
             if (key == candidateKey && !missingCandidates && backgrounds.isNotEmpty() && backgrounds.all(::attached)) return
             candidateKey = key
             val bindings = linkedMapOf<Any, ChatGptSurface>()
-            val localCandidates = candidates.filter { it.anchor === anchor }
             localCandidates.forEach { candidate ->
                 ChatGptComposeBackground.find(anchor, candidate.semanticsId, candidate.bounds,
                     dock = candidate.surface == ChatGptSurface.COMPOSER || candidate.surface == ChatGptSurface.SEARCH)
@@ -481,8 +540,8 @@ internal object ChatGptComposerGlass {
             boundRoles = bindings.toMap()
             ChatGptPageSource.bindAll(next, anchor)
             anchor.removeCallbacks(retryHeader)
-            // Both actions must be present before taking ownership of their
-            // shared capsule. Semantics may expose the menu button first.
+            // A header can be published later than the editor, after the
+            // accessibility tree for the new conversation has been populated.
             val waitingForHeader = !popup && ChatGptSurface.COMPOSER in bindings.values &&
                 ChatGptSurface.SIDEBAR in bindings.values && ChatGptSurface.ACTIONS !in bindings.values
             if (waitingForHeader) {
@@ -500,7 +559,7 @@ internal object ChatGptComposerGlass {
             ChatGptDiagnostics.report(anchor.context, "controls", bindings.values.joinToString())
         }
         fun refreshConfig() {
-            val enabled = io.github.offlineglass.hook.HookConfigReader.read(anchor.context, PACKAGE).enabled
+            val enabled = ChatGptLiveConfig.snapshot(anchor.context).enabled
             if (wasEnabled != enabled) {
                 if (enabled) {
                     wasEnabled = true

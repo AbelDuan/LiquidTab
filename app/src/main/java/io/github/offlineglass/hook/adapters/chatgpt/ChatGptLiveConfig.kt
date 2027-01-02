@@ -1,7 +1,6 @@
 package io.github.offlineglass.hook.adapters.chatgpt
 
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -12,6 +11,34 @@ import io.github.offlineglass.hook.HookConfigReader
 /** Same protected configuration broadcasts as the shared glass host; no polling or sensors. */
 internal object ChatGptLiveConfig {
     private var installed = false
+    private var nextSyncAt = 0L
+    private const val PACKAGE = "com.openai.chatgpt"
+    private const val SYNC_INTERVAL = 5_000L
+    private var raw: GlassConfig? = null
+    private var projected: GlassConfig? = null
+
+    // All surfaces read the current pushed value. Only one surface per sync
+    // interval needs to enter the shared recovery path for a missed broadcast.
+    fun snapshot(context: Context): GlassConfig {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now < nextSyncAt) HookConfigReader.cachedSnapshot(PACKAGE)?.let { return it }
+        nextSyncAt = now + SYNC_INTERVAL
+        return HookConfigReader.read(context, PACKAGE)
+    }
+
+    // Use the same policy and five face parameters as the navigation host.
+    // Cache per immutable snapshot, never copy a config per control per frame.
+    fun material(context: Context): GlassConfig {
+        val source = snapshot(context)
+        if (source !== raw) {
+            val normalized = source.normalized().copy(backdropCapture = true, nativeBlur = false)
+            projected = io.github.offlineglass.config.GlassMaterialMode.forHost(
+                normalized, ChatGptAdapter.normalizeConfig(normalized), "com.openai.chatgpt")
+            raw = source
+        }
+        return checkNotNull(projected)
+    }
+
     fun install(context: Context) {
         if (installed) return
         val app = context.applicationContext ?: context

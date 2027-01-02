@@ -1,6 +1,8 @@
 package io.github.offlineglass.hook.adapters.tiktok;
 
 import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.zip.*;
@@ -13,6 +15,56 @@ public final class TikTokTextureContract {
     private record Field(String owner,String name,String type) {}
     private record Body(Ref ref,int code) {}
 
+    // On Android, uncompressed DEX entries support direct skips. Binary-search the
+    // sorted string table for the public player descriptor before reading any code.
+    // Compressed or unsupported entries still use full structural inspection.
+    private static int word(byte[] bytes,int at) {
+        return ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt(at);
+    }
+    private static void readAt(ZipFile zip, ZipEntry entry, int at, byte[] out, int size) throws IOException {
+        if(at<0 || (long)at+size>entry.getSize()) throw new IOException("DEX offset");
+        try(InputStream in=zip.getInputStream(entry)) {
+            long left=at;
+            while(left>0) {
+                long skipped=in.skip(left);
+                if(skipped<=0) throw new IOException("Stored entry cannot seek");
+                left-=skipped;
+            }
+            new DataInputStream(in).readFully(out,0,size);
+        }
+    }
+    private static boolean mayContainPlayer(ZipFile zip,ZipEntry entry) {
+        if(entry.getMethod()!=ZipEntry.STORED) return true;
+        byte[] data=new byte[112];
+        try {
+            readAt(zip,entry,0,data,112);
+            if(data[0]!='d'||data[1]!='e'||data[2]!='x'||word(data,32)!=entry.getSize()) return true;
+            int count=word(data,56),offset=word(data,60);
+            if(count<1 || offset<112 || (long)offset+4L*count>entry.getSize()) return true;
+            int lo=0,hi=count;
+            while(lo<hi){
+                int mid=(lo+hi)>>>1;
+                readAt(zip,entry,offset+4*mid,data,4);
+                int string=word(data,0);
+                readAt(zip,entry,string,data,PLAYER.length()+6);
+                int start=0;
+                while(data[start++]<0) if(start==5) return true;
+                // PLAYER is ASCII. MUTF-8 encodings starting with non-ASCII bytes
+                // sort after it, except the special two-byte representation of NUL.
+                int cmp=0;
+                for(int i=0;i<=PLAYER.length();i++){
+                    int ch=data[start+i]&255;
+                    if(ch==0xc0) return true;
+                    cmp=ch-(i==PLAYER.length()?0:PLAYER.charAt(i));
+                    if(cmp!=0||ch==0) break;
+                }
+                if(cmp==0) return true;
+                if(cmp<0) lo=mid+1; else hi=mid;
+            }
+            return false;
+        } catch(IOException unsupported){return true;}
+    }
+
     public static Binding inspect(String[] apks) throws IOException {
         for(String apk:apks) try(ZipFile zip=new ZipFile(apk)) {
             var entries=zip.entries();
@@ -20,8 +72,11 @@ public final class TikTokTextureContract {
                 var entry=entries.nextElement();
                 if(!entry.getName().matches("classes[0-9]*\\.dex"))continue;
                 if(entry.getSize()<112 || entry.getSize()>64L*1024*1024)throw new IOException("DEX size limit");
+                if(!mayContainPlayer(zip,entry))continue;
                 try(InputStream in=zip.getInputStream(entry)) {
-                    Dex dex=new Dex(in.readAllBytes());
+                    byte[] bodyBytes=new byte[(int)entry.getSize()];
+                    new DataInputStream(in).readFully(bodyBytes);
+                    Dex dex=new Dex(bodyBytes);
                     List<Body> player=dex.methods(PLAYER);
                     if(player.isEmpty())continue;
                     Set<String> factories=new LinkedHashSet<>();
@@ -65,8 +120,13 @@ public final class TikTokTextureContract {
         Ref ref(int id){int p=u4(92)+id*8,proto=u4(76)+u2(p+2)*12,params=u4(proto+8);List<String> args=new ArrayList<>();if(params!=0)for(int i=0;i<u4(params);i++)args.add(type(u2(params+4+i*2)));return new Ref(type(u2(p)),str(u4(p+4)),type(u4(proto+4)),args);}
         Field field(int id){int p=u4(84)+id*8;return new Field(type(u2(p)),str(u4(p+4)),type(u2(p+2)));}
         List<Body> methods(String owner){
-            for(int i=0;i<u4(96);i++){
-                int def=u4(100)+i*32;if(!type(u4(def)).equals(owner))continue;
+            int classes=u4(96),base=u4(100),typeBase=u4(68),stringBase=u4(60);
+            for(int i=0;i<classes;i++){
+                int def=base+i*32;
+                int stringId=u4(typeBase+u4(def)*4);
+                int ptr=u4(stringBase+stringId*4);
+                if(owner.length()<128 && (b[ptr]&255)!=owner.length())continue;
+                if(!str(stringId).equals(owner))continue;
                 int data=u4(def+24);if(data==0)return List.of();
                 int[] p={data};int s=leb(p),f=leb(p),d=leb(p),v=leb(p);
                 for(int n=0;n<s+f;n++){leb(p);leb(p);}

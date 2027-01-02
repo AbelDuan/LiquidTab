@@ -103,6 +103,11 @@ internal object AppleClassicalAdapter : TargetAdapter {
 
     private class Source(private val content: FrameLayout) : FrameLayout(content.context) {
         private var lastRead = -1L
+        private val origin = IntArray(2)
+        private var retryDrawAt = 0L
+        private var artworkTags = emptyList<String>()
+        var labels: List<String> = emptyList()
+            private set
         var row: ClassicalNavigationSemantics.Row? = null
             private set
         var native: ClassicalNavigationDraw.Binding? = null
@@ -119,23 +124,34 @@ internal object AppleClassicalAdapter : TargetAdapter {
 
         fun refresh(force: Boolean = false) {
             val now = SystemClock.uptimeMillis()
-            if (!force && lastRead >= 0L && now - lastRead < 280L) return
+            val previous = row
+            if (!force && lastRead >= 0L && now - lastRead < 280L &&
+                (previous == null || previous.owner.isAttachedToWindow &&
+                    previous.owner.accessibilityNodeProvider === previous.provider)) return
             lastRead = now
             val next = ClassicalNavigationSemantics.find(content)
-            val previous = row
-            if (next == null || next.owner !== previous?.owner ||
-                next.branchId != previous.branchId || next.tabs.map { it.virtualId } != previous.tabs.map { it.virtualId }) {
+            val replaced = next == null || previous == null || next.owner !== previous.owner ||
+                next.provider !== previous.provider || next.branchId != previous.branchId ||
+                next.tabs.size != previous.tabs.size ||
+                next.tabs.indices.any { next.tabs[it].virtualId != previous.tabs[it].virtualId }
+            if (replaced || native == null && now >= retryDrawAt) {
                 setMask(false)
                 native = next?.let(ClassicalNavigationDraw::bind)
                 if (next != null && native == null) {
-                    XposedBridge.log("[LiquidTab][Classical] navigation draw rejected: ${ClassicalNavigationDraw.trace}")
+                    // A valid provider can precede its first draw node. Retry
+                    // only on natural reads, without scheduling idle frames.
+                    retryDrawAt = now + if (replaced) 280L else 1500L
+                    if (replaced) XposedBridge.log("[LiquidTab][Classical] navigation draw rejected: ${ClassicalNavigationDraw.trace}")
                 }
             }
             row = next
             if (next == null) return
-            if (artwork.isEmpty()) artwork = next.tabs.mapNotNull { load(it.tag) }
-                .takeIf { it.size == 3 }.orEmpty()
-            val origin = IntArray(2).also(content::getLocationOnScreen)
+            if (artwork.isEmpty() || next.tabs.indices.any { next.tabs[it].tag != artworkTags.getOrNull(it) }) {
+                artworkTags = next.tabs.map { it.tag }
+                artwork = artworkTags.mapNotNull(::load).takeIf { it.size == 3 }.orEmpty()
+                labels = artwork.map { it.label }
+            }
+            content.getLocationOnScreen(origin)
             val bounds = next.bounds
             val params = layoutParams as FrameLayout.LayoutParams
             if (params.width != bounds.width() || params.height != bounds.height() ||
@@ -162,6 +178,9 @@ internal object AppleClassicalAdapter : TargetAdapter {
             setMask(false)
             row = null
             native = null
+            lastRead = -1L
+            artwork = emptyList()
+            labels = emptyList()
             super.onDetachedFromWindow()
         }
     }
@@ -175,7 +194,27 @@ internal object AppleClassicalAdapter : TargetAdapter {
         private var searchTab = 2
         private var pendingSelection = -1
         private var pendingUntil = 0L
-        private var selectionProbe = 0
+        private val probeOffsets = longArrayOf(40L, 120L, 280L, 850L)
+        private var probeIndex = 0
+        private var probeStarted = 0L
+        private val selectionProbe = object : Runnable {
+            override fun run() {
+                val current = source ?: return
+                if (pendingSelection < 0 || !host.isAttachedToWindow || !ownsBranch) return
+                val live = resolveSelectedIndex(current, 3)
+                if (live == null) current.refresh()
+                host.postInvalidateOnAnimation()
+                if (live == pendingSelection) return
+                val elapsed = SystemClock.uptimeMillis() - probeStarted
+                while (probeIndex < probeOffsets.size && probeOffsets[probeIndex] <= elapsed) probeIndex++
+                if (probeIndex < probeOffsets.size) host.postDelayed(this, probeOffsets[probeIndex] - elapsed)
+            }
+        }
+
+        private fun stopProbe() {
+            if (pendingSelection >= 0) host.removeCallbacks(selectionProbe)
+            pendingSelection = -1
+        }
         private var sampleTime = -1L
         private var sampledRow: ClassicalNavigationSemantics.Row? = null
         private var sampledIndex: Int? = null
@@ -217,6 +256,7 @@ internal object AppleClassicalAdapter : TargetAdapter {
         override fun onHostPreDraw(host: View, source: ViewGroup?, selected: () -> Int, enabled: Boolean,
                                    density: Float, barHeightPx: Int, surfaceColor: () -> Int) {
             val current = source as? Source
+            if (!enabled || current !== this.source) stopProbe()
             if (current !== this.source) this.source?.setMask(false)
             this.source = current
             if (enabled) current?.refresh()
@@ -262,24 +302,20 @@ internal object AppleClassicalAdapter : TargetAdapter {
         override fun acceptNativeNavigationSelection(index: Int, now: Long): Boolean {
             if (pendingSelection < 0) return true
             if (index != pendingSelection && now < pendingUntil) return false
-            pendingSelection = -1
+            stopProbe()
             return true
         }
 
         private fun dispatch(current: Source, index: Int): Boolean {
             if (current.row?.select(index) != true) return false
+            stopProbe()
             sampleTime = -1L
             pendingSelection = index
-            pendingUntil = SystemClock.uptimeMillis() + 850L
-            val probe = ++selectionProbe
-            for (delay in listOf(0L, 40L, 120L, 280L, 850L)) {
-                host.postDelayed({
-                    if (selectionProbe == probe && source === current && host.isAttachedToWindow) {
-                        if (delay > 0L && resolveSelectedIndex(current, 3) == null) current.refresh()
-                        host.postInvalidateOnAnimation()
-                    }
-                }, delay)
-            }
+            probeStarted = SystemClock.uptimeMillis()
+            pendingUntil = probeStarted + probeOffsets.last()
+            probeIndex = 0
+            host.postInvalidateOnAnimation()
+            host.postDelayed(selectionProbe, probeOffsets.first())
             return true
         }
 
@@ -288,7 +324,7 @@ internal object AppleClassicalAdapter : TargetAdapter {
             return ownsBranch && compact.fraction < .65f && dispatch(current, index)
         }
 
-        override val glasmioTabLabels get() = source?.takeIf { ownsBranch }?.artwork?.map { it.label }
+        override val glasmioTabLabels get() = source?.takeIf { ownsBranch }?.labels
         override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
             val current = source?.takeIf { ownsBranch } ?: return
             paint.textSize = frame.textSize * frame.scaledDensity * frame.extraScale
@@ -327,11 +363,10 @@ internal object AppleClassicalAdapter : TargetAdapter {
         }
 
         override fun onHostDetached() {
-            selectionProbe++
+            stopProbe()
             sampledRow = null
             sampledIndex = null
             lastObservedIndex = null
-            pendingSelection = -1
             topBar.clear()
             compact.clear()
             player.clear()

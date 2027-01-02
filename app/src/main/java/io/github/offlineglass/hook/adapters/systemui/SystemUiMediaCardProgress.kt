@@ -106,10 +106,14 @@ internal class SystemUiMediaCardProgress(context: Context, private val source: S
         val current = source.read()
         track = current
         val duration = current?.duration ?: 0L
-        seek.isEnabled = current?.seekable == true
+        val seekable = current?.seekable == true
+        val enabledChanged = seek.isEnabled != seekable
+        if (enabledChanged) seek.isEnabled = seekable
         val position = current?.position ?: 0L
-        seek.progress = if (duration > 0) (position * 1000.0 / duration).toInt() else 0
-        seek.invalidate()
+        val progress = if (duration > 0) (position * 1000.0 / duration).toInt() else 0
+        val moved = seek.progress != progress
+        if (moved) seek.progress = progress
+        if (moved || enabledChanged) seek.invalidate()
         time(duration, position)
     }
 

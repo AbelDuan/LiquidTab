@@ -25,8 +25,10 @@ static int home_target_protect(void* page,size_t length,int protection){
  return mprotect(page,length,protection);
 }
 static uintptr_t home_engine_value(unsigned index){
- auto handle=dlopen(home_runtime_path("libliquidtab_home_runtime.so"),RTLD_NOW|RTLD_NOLOAD);
- auto resolve=handle?reinterpret_cast<uintptr_t(*)(unsigned)>(dlsym(handle,"mi_home_engine_offset")):nullptr;
+ // The owning runtime loads these libraries after publication and outlives
+ // them. Share its entry point, never cache a resolved engine offset.
+ static auto handle=dlopen(home_runtime_path("libliquidtab_home_runtime.so"),RTLD_NOW|RTLD_NOLOAD);
+ static auto resolve=handle?reinterpret_cast<uintptr_t(*)(unsigned)>(dlsym(handle,"mi_home_engine_offset")):nullptr;
  return resolve?resolve(index):0;
 }
 static int home_checked_memcmp(const void*a,const void*b,size_t n){

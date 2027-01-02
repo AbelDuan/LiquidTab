@@ -134,10 +134,6 @@ internal object SystemUiControlGeometry {
         ControlCenterStack.detailRadius(view.width, view.height, it.native, percent(view) ?: fallbackPercent, it.limit)
     }
 
-    fun usesSliderCurve(view: View): Boolean = !compactNetwork(view) &&
-        (usesSliderCardCurve(view) || roles[view]?.let(ControlCenterLayout::usesSliderCurve) == true)
-    fun usesSliderCardCurve(view: View): Boolean = !compactNetwork(view) &&
-        (wideTiles.containsKey(view) || roles[view]?.let(ControlCenterLayout::usesSliderCardCurve) == true)
     fun isStackDetail(view: View): Boolean = roles[view]?.let(ControlCenterStack::isDetailCornerGroup) == true
 
     fun identify(view: View, role: String) {

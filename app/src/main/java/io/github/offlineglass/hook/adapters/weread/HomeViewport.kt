@@ -12,6 +12,18 @@ import kotlin.math.roundToInt
  * Observe layout changes, including lazy pager mounts and native inset redispatch.
  * Never walk a list's items or change the window, a reader, or a detail fragment. */
 internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable {
+    private companion object {
+        val recyclerTypes = object : ClassValue<Boolean>() {
+            override fun computeValue(type: Class<*>): Boolean {
+                var current: Class<*>? = type
+                while (current != null) {
+                    if (current.name == "androidx.recyclerview.widget.RecyclerView") return true
+                    current = current.superclass
+                }
+                return false
+            }
+        }
+    }
     private var home: WeReadBinding? = null
     private var observer: ViewTreeObserver? = null
     private var gap = 0
@@ -142,7 +154,7 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
             val child = parent.getChildAt(i) as? ViewGroup ?: continue
             if (child.visibility != View.VISIBLE || child.height < page.height / 2 ||
                 child.width < page.width * .4f || child.bottom < parent.height - 1) continue
-            if (child is ScrollView || child.isRecycler()) {
+            if (child is ScrollView || recyclerTypes.get(child.javaClass)) {
                 // ViewPager2 also uses RecyclerView, but scrolls horizontally.
                 if (child !is ScrollView && !child.canScrollVertically(1) && !child.canScrollVertically(-1) &&
                     (child.canScrollHorizontally(1) || child.canScrollHorizontally(-1))) {
@@ -153,15 +165,6 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
             } else budget = bindLists(page, child, depth + 1, budget)
         }
         return budget
-    }
-
-    private fun ViewGroup.isRecycler(): Boolean {
-        var type: Class<*>? = javaClass
-        while (type != null) {
-            if (type.name == "androidx.recyclerview.widget.RecyclerView") return true
-            type = type.superclass
-        }
-        return false
     }
 
     fun restore() {

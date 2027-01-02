@@ -18,6 +18,8 @@ internal class JdLayoutProbe(
     private var scrollListener: ViewTreeObserver.OnScrollChangedListener? = null
     private var scrollRoot: WeakReference<View>? = null
     private var lastLayoutDetect = 0L
+    var layoutVersion = 0
+        private set
 
     fun attach(
         root: View,
@@ -36,6 +38,7 @@ internal class JdLayoutProbe(
         if (layoutRoot?.get() === root && layoutListener != null) return
         layoutListener?.let { layoutRoot?.get()?.viewTreeObserver?.removeOnGlobalLayoutListener(it) }
         val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            layoutVersion++
             val flashBanner = flash.banner?.get()
             val flashCart = flash.cart?.get()
             val flashBannerLive = flashBanner != null && flashBanner.isAttachedToWindow

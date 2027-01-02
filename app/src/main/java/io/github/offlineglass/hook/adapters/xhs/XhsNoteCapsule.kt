@@ -25,7 +25,7 @@ import kotlin.math.sqrt
 internal class XhsNoteCapsule(private val owner: View, name: String) {
     private val backdrop = RenderNode("LiquidTab-XhsNote-$name")
     private val shadow = RenderNode("LiquidTab-XhsNoteShadow-$name")
-    private val lens = runCatching { PostureGlass.shader(KYANT_LENS_SHADER) }.getOrNull()
+    private val lens by lazy(LazyThreadSafetyMode.NONE) { runCatching { PostureGlass.shader(KYANT_LENS_SHADER) }.getOrNull() }
     private val bloom by lazy { runCatching { io.github.offlineglass.rendering.GlassEdgeHighlight.shader() }.getOrNull() }
     private val clip = Path()
     private val lightingPath = Path()
@@ -89,10 +89,10 @@ internal class XhsNoteCapsule(private val owner: View, name: String) {
         val width = rect.width().toInt() + padding * 2
         val height = rect.height().toInt() + padding * 2
         val dimensionsChanged = backdrop.setPosition(0, 0, width, height)
-        lens?.let { PostureGlass.sync(it, owner, config.postureEffectsEnabled && config.liquidGlassEnabled,
+        if (config.liquidGlassEnabled) lens?.let { PostureGlass.sync(it, owner, config.postureEffectsEnabled && config.liquidGlassEnabled,
             config.liquidViscosity, config.flowHorizontalStrength, config.flowVerticalStrength) }
         val key = "$width:$height:$density:${config.blurRadius}:${config.liquidGlassEnabled}:${config.refractionStrength}"
-        val postureChanged = lens?.let(PostureGlass::effectChanged) == true
+        val postureChanged = config.liquidGlassEnabled && lens?.let(PostureGlass::effectChanged) == true
         if (effectKey != key || postureChanged) {
             effectKey = key
             // Near-clear sampling keeps letters legible as they enter the lens.
@@ -137,12 +137,12 @@ internal class XhsNoteCapsule(private val owner: View, name: String) {
         }
         val length = sqrt(gx * gx + gy * gy)
         if (length > 0.1f) { gx /= length; gy /= length } else { gx = 0f; gy = -1f }
-        val c = 0.70710677f
+
         shader.setFloatUniform("halfView", rect.width() / 2f, rect.height() / 2f)
         shader.setFloatUniform("highlightAlpha", 0.50f * strength * config.darkBarHighlightStrength)
         shader.setColorUniform("strokeColor", Color.WHITE)
         shader.setFloatUniform("strokeAlphaMul", 0.12f)
-        shader.setFloatUniform("lightDir1", c * gx + c * gy, -c * gx + c * gy, -0.05f)
+        shader.setFloatUniform("lightDir1", gx, gy, -0.05f)
         shader.setColorUniform("lightColor1", Color.WHITE)
         shader.setFloatUniform("lightIntensity1", 1f)
         shader.setFloatUniform("lightDir2", 0f, 0.19611613f, -0.9805807f)

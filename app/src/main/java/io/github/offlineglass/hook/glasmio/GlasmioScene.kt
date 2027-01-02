@@ -7,13 +7,15 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.HardwareRenderer
+import android.graphics.Rect
 import android.graphics.RenderNode
 import android.os.Handler
 import android.os.Looper
 import android.view.View
-import io.github.offlineglass.hook.compat.XC_MethodHook
+import io.github.libxposed.api.XposedInterface
 import io.github.offlineglass.hook.compat.XposedBridge
 import java.lang.ref.WeakReference
+import java.util.IdentityHashMap
 import java.util.WeakHashMap
 
 /**
@@ -30,38 +32,62 @@ internal class GlasmioScene(
     private val input = RenderNode("GlasmioScene").apply { setClipToBounds(false) }
     private var suspended = false
     private var still: Bitmap? = null
+    // Only a successfully installed transition image supersedes live pixels.
+    // On return suspendReplay(false) clears this before the first live paint.
+    val presentingSnapshot: Boolean get() = suspended && still != null
+    private var slice: Rect? = null
+    private var lastFrozen: WeakReference<Bitmap>? = null
     private var paused = false
     private var tracking = false
     private var liveRecordingPending = false
+    private var inputOnlyPending = false
     private val resume = Runnable { if (!paused && !tracking) suspendReplay(false) }
 
     // The host may be detached or reparented when Activity.onResume runs.
     // A focused window is another reliable return signal. Never replay while
     // the platform is tracking transformed positions.
-    fun windowReady() {
-        if (!host.isAttachedToWindow) return
+    fun windowReady(): Boolean {
+        if (!host.isAttachedToWindow) return false
+        val wasSuspended = suspended
         if (paused) returning()
         // Focus confirms return even when the feed has not scrolled yet.
         if (!tracking && host.hasWindowFocus()) {
             host.removeCallbacks(resume)
             suspendReplay(false)
         }
-        if (!tracking && !suspended) liveRecordingPending = true
+        if (!tracking) invalidateInput()
+        return wasSuspended && !suspended
     }
 
-    fun onScroll() {
-        if (!suspended || tracking || !host.hasWindowFocus() || !host.isShown) return
-        host.removeCallbacks(resume)
-        paused = false
-        suspendReplay(false)
+    fun onScroll(): Boolean {
+        // A fling may outlive prePause by several frames. Only a real return
+        // may end the pause, otherwise the first tracker freezes us twice.
+        if (paused || tracking) return false
+        if (suspended && host.hasWindowFocus() && host.isShown) {
+            host.removeCallbacks(resume)
+            suspendReplay(false)
+        }
+        return !suspended
     }
 
     // A Compose layer can be reused even after a sibling has changed.
     // Update the bridge that existing layers already reference before replay.
     private var preparedForPaint = false
 
-    fun invalidateInput() {
-        if (!suspended) liveRecordingPending = true
+    // An existing capture contains drawRenderNode(input) and an overscan
+    // translation. Reuse only that command, never the pixels inside the input.
+    fun canRefreshInput(): Boolean = !paused && !tracking && !suspended &&
+        (!liveRecordingPending || inputOnlyPending) &&
+        lastFrozen == null && host.width > 0 && host.height > 0 &&
+        input.width == host.width + 2 * overscan && input.height == host.height + 2 * overscan &&
+        input.hasDisplayList()
+
+    fun invalidateInput(inputOnly: Boolean = false) {
+        if (suspended) return
+        // Scroll, then pre-draw can arrive before a single paint. A full
+        // invalidation always wins over any subsequent input-only request.
+        inputOnlyPending = inputOnly && (!liveRecordingPending || inputOnlyPending)
+        liveRecordingPending = true
     }
 
     fun beforePaint() {
@@ -83,10 +109,10 @@ internal class GlasmioScene(
         input.setUseCompositingLayer(true, null)
     }
 
-    fun leaving() {
+    fun leaving(pending: MutableList<GlasmioScene>) {
         paused = true
         host.removeCallbacks(resume)
-        suspendReplay(true)
+        if (!suspended) pending.add(this)
     }
 
     fun returning() {
@@ -99,11 +125,14 @@ internal class GlasmioScene(
         }
     }
 
-    fun track(value: Boolean) {
+    fun track(pending: MutableList<GlasmioScene>?) {
+        val value = pending != null
         if (tracking == value) return
         tracking = value
         host.removeCallbacks(resume)
-        if (value || !paused) suspendReplay(value)
+        if (pending != null) {
+            if (!suspended) pending.add(this)
+        } else if (!paused) suspendReplay(false)
     }
 
     fun attach() = PositionTracking.attach(this)
@@ -111,58 +140,192 @@ internal class GlasmioScene(
     fun release() {
         host.removeCallbacks(resume)
         still = null
+        lastFrozen = null
+        slice = null
         PositionTracking.detach(this)
         input.discardDisplayList()
     }
 
-    private fun suspendReplay(value: Boolean) {
+    private fun suspendReplay(value: Boolean, image: Bitmap? = null, region: Rect? = null) {
         if (suspended == value) return
         suspended = value
         // Preserve the exact pre-transition pixels once, in GPU memory. Re-record
         // the bridge itself so even already-retained lens layers see the change.
-        still = if (value && input.hasDisplayList() && input.width > 0 && input.height > 0 &&
-            input.width.toLong() * input.height <= 1024 * 1024) runCatching {
-            copyFrame(input)
-        }.getOrNull() else null
+        inputOnlyPending = false
         liveRecordingPending = !value
-        if (value && input.width > 0 && input.height > 0) {
-            val recording = input.beginRecording()
-            try { drawStill(recording) } finally { input.endRecording() }
+        if (value) {
+            val reusable = image != null && lastFrozen?.get() === image && input.hasDisplayList()
+            lastFrozen = null
+            still = image
+            slice = region
+            if (!reusable && input.width > 0 && input.height > 0) {
+                val recording = input.beginRecording()
+                try { drawStill(recording) } finally { input.endRecording() }
+            }
+        } else {
+            // A hidden owner may never draw again. Do not pin its atlas.
+            lastFrozen = still?.let { WeakReference(it) }
+            still = null
         }
         // The next host paint must replace the bitmap in the original node
         // even when Compose reuses its display list without calling draw().
         refresh()
-        host.invalidate()
     }
 
     private fun drawStill(canvas: Canvas) {
         val image = still
-        if (image != null) canvas.drawBitmap(image, 0f, 0f, null)
+        val src = slice
+        if (image != null && src != null) {
+            canvas.drawBitmap(image, src, Rect(0, 0, src.width(), src.height()), null)
+        } else if (image != null) canvas.drawBitmap(image, 0f, 0f, null)
         else canvas.drawColor(if (host.resources.configuration.isNightModeActive) 0xff282828.toInt() else Color.WHITE)
     }
 
-    // Only used during a transition. The wrapped bitmap retains its own buffer reference.
-    private fun copyFrame(node: RenderNode): Bitmap? {
-        val usage = android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or
-            android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
-        android.media.ImageReader.newInstance(node.width, node.height,
-            android.graphics.PixelFormat.RGBA_8888, 1, usage).use { reader ->
-            val renderer = HardwareRenderer()
-            try {
-                renderer.setSurface(reader.surface)
-                renderer.setContentRoot(node)
-                renderer.setOpaque(false)
-                renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
-                reader.acquireNextImage()?.use { image ->
-                    image.hardwareBuffer?.use { buffer ->
-                        return Bitmap.wrapHardwareBuffer(buffer, null)
-                    }
+    companion object {
+        // Optional host-process capability only. Blocked lookup or invocation
+        // returns null and uses drawStill's existing fallback for this transition.
+        @android.annotation.SuppressLint("BlockedPrivateApi")
+        private fun resolveFrameCopy() = runCatching {
+            HardwareRenderer::class.java.getDeclaredMethod("createHardwareBitmap",
+                RenderNode::class.java, Integer.TYPE, Integer.TYPE).apply {
+                check(java.lang.reflect.Modifier.isStatic(modifiers) && returnType == Bitmap::class.java)
+                isAccessible = true
+            }
+        }.getOrNull()
+
+        private val copyFrame by lazy { resolveFrameCopy() }
+
+        private fun capture(node: RenderNode) = runCatching {
+            copyFrame?.invoke(null, node, node.width, node.height) as? Bitmap
+        }.getOrNull()
+
+        private val inputOrder = Comparator<GlasmioScene> { a, b -> b.input.width.compareTo(a.input.width) }
+
+        private fun needsCapture(scene: GlasmioScene): Boolean {
+            val node = scene.input
+            // A cancelled transition may register again before the next live paint.
+            val frozen = scene.lastFrozen?.get()
+            val recorded = node.hasDisplayList()
+            if (frozen != null && recorded) {
+                scene.suspendReplay(true, frozen, scene.slice)
+                return false
+            }
+            if (recorded && node.width > 0 && node.height > 0 &&
+                node.width.toLong() * node.height <= 1024 * 1024) return true
+            scene.suspendReplay(true)
+            return false
+        }
+
+        // Only group inputs from the same window and transition. Keep their
+        // full pixel dimensions, including the lens overscan. A single HWUI
+        // submission avoids serial UI -> RenderThread waits for each control.
+        fun freeze(pending: List<GlasmioScene>) {
+            if (pending.isEmpty()) return
+            if (pending.size == 1) {
+                val scene = pending[0]
+                if (needsCapture(scene)) scene.suspendReplay(true, capture(scene.input))
+                return
+            }
+            val inputs = pending.filterTo(ArrayList(pending.size)) { needsCapture(it) }
+            inputs.sortWith(inputOrder)
+            var start = 0
+            while (start < inputs.size) {
+                val width = inputs[start].input.width
+                var height = inputs[start].input.height
+                var end = start + 1
+                while (end < inputs.size) {
+                    val next = inputs[end].input
+                    if (!TransitionStrip.fits(width, height, next.width, next.height)) break
+                    height += next.height
+                    end++
                 }
-            } finally {
-                renderer.destroy()
+                // Only plan an alternative before the first split. Never recapture
+                // scenes that a preceding strip has already suspended.
+                if (start == 0 && end < inputs.size && freezeRow(inputs)) return
+                val group = inputs.subList(start, end)
+                if (group.size == 1 || !freezeStrip(group, width, height, horizontal = false)) {
+                    for (scene in group) scene.suspendReplay(true, capture(scene.input))
+                }
+                start = end
             }
         }
-        return null
+
+        private fun freezeRow(group: List<GlasmioScene>): Boolean {
+            var width = 0
+            var height = 0
+            var pixels = 0L
+            for (scene in group) {
+                val node = scene.input
+                width += node.width
+                height = maxOf(height, node.height)
+                if (!TransitionStrip.fits(width, 0, width, height)) return freezeMixed(group)
+                pixels += node.width.toLong() * node.height
+            }
+            // Same texture bounds and 25% padding budget as vertical strips.
+            if (width.toLong() * height * 4 > pixels * 5) return freezeMixed(group)
+            return freezeStrip(group, width, height, horizontal = true)
+        }
+
+        private fun freezeMixed(group: List<GlasmioScene>): Boolean {
+            if (group.size !in 3..16) return false
+            val sizes = IntArray(group.size * 2)
+            group.forEachIndexed { i, scene ->
+                sizes[2 * i] = scene.input.width
+                sizes[2 * i + 1] = scene.input.height
+            }
+            TransitionStrip.mixed(sizes)?.let { layout ->
+                return freezeStrip(group, layout.width, layout.height, horizontal = false, xy = layout.xy)
+            }
+            val strips = TransitionStrip.split(sizes) ?: return false
+            var start = 0
+            for (strip in strips) {
+                val part = group.subList(start, strip.end)
+                if (part.size == 1 || !freezeStrip(part, strip.width, strip.height, strip.horizontal)) {
+                    // Never recapture an earlier group after its live node was replaced.
+                    for (scene in part) scene.suspendReplay(true, capture(scene.input))
+                }
+                start = strip.end
+            }
+            return true
+        }
+
+        private fun freezeStrip(group: List<GlasmioScene>, width: Int, height: Int, horizontal: Boolean,
+                                xy: IntArray? = null): Boolean {
+            val atlas = captureStrip(group, width, height, horizontal, xy) ?: return false
+            var x = 0
+            var y = 0
+            group.forEachIndexed { i, scene ->
+                val node = scene.input
+                if (xy != null) { x = xy[2 * i]; y = xy[2 * i + 1] }
+                scene.suspendReplay(true, atlas, Rect(x, y, x + node.width, y + node.height))
+                if (horizontal) x += node.width else y += node.height
+            }
+            return true
+        }
+
+        private fun captureStrip(group: List<GlasmioScene>, width: Int, height: Int, horizontal: Boolean,
+                                 xy: IntArray?): Bitmap? = runCatching {
+            val strip = RenderNode("GlasmioTransition")
+            strip.setPosition(0, 0, width, height)
+            val canvas = strip.beginRecording()
+            try {
+                var x = 0
+                var y = 0
+                group.forEachIndexed { i, scene ->
+                    val node = scene.input
+                    if (xy != null) { x = xy[2 * i]; y = xy[2 * i + 1] }
+                    val save = canvas.save()
+                    canvas.translate(x.toFloat(), y.toFloat())
+                    canvas.clipRect(0, 0, node.width, node.height)
+                    canvas.drawRenderNode(node)
+                    canvas.restoreToCount(save)
+                    if (horizontal) x += node.width else y += node.height
+                }
+            } finally {
+                strip.endRecording()
+            }
+            try { capture(strip) } finally { strip.discardDisplayList() }
+        }.getOrNull()
     }
 
     fun draw(canvas: Canvas) {
@@ -177,7 +340,7 @@ internal class GlasmioScene(
             recordInput(w, h)
         }
         // The transition bitmap includes the entire gutter. Offset only when
-        // presenting it, never in the node copied for the transition.
+        // presenting it, never in the node copied by createHardwareBitmap.
         val p = overscan
         if (p == 0) {
             canvas.drawRenderNode(input)
@@ -204,7 +367,13 @@ internal class GlasmioScene(
         } finally {
             input.endRecording()
         }
-        if (!suspended) liveRecordingPending = false
+        if (!suspended) {
+            // Replacing the node's frozen display list ends its reuse window.
+            lastFrozen = null
+            slice = null
+            inputOnlyPending = false
+            liveRecordingPending = false
+        }
     }
 }
 
@@ -215,12 +384,14 @@ private object PositionTracking : Application.ActivityLifecycleCallbacks {
 
     private fun visit(activity: Activity, action: (GlasmioScene) -> Unit) {
         val root = activity.window?.peekDecorView() ?: return
-        scenes.keys.toList().filter { it.host.rootView === root }.forEach(action)
+        for (scene in scenes.keys.toList()) if (scene.host.rootView === root) action(scene)
     }
 
     override fun onActivityPrePaused(activity: Activity) {
-        if (!activity.isFinishing && !activity.isChangingConfigurations)
-            visit(activity) { it.leaving() }
+        if (activity.isFinishing || activity.isChangingConfigurations) return
+        val pending = ArrayList<GlasmioScene>()
+        visit(activity) { it.leaving(pending) }
+        GlasmioScene.freeze(pending)
     }
     override fun onActivityResumed(activity: Activity) = visit(activity) { it.returning() }
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
@@ -253,9 +424,9 @@ private object PositionTracking : Application.ActivityLifecycleCallbacks {
                 val listener = Class.forName("android.graphics.RenderNode\$PositionUpdateListener")
                 val add = type.getDeclaredMethod("addPositionUpdateListener", listener)
                 val remove = type.getDeclaredMethod("removePositionUpdateListener", listener)
-                val unregister = XposedBridge.hookMethod(remove, observer(false))
+            val unregister = observe(remove, false)
                 try {
-                    XposedBridge.hookMethod(add, observer(true))
+                observe(add, true)
                 } catch (error: Throwable) {
                     unregister.unhook()
                     throw error
@@ -281,38 +452,80 @@ private object PositionTracking : Application.ActivityLifecycleCallbacks {
         scenes.remove(scene)
     }
 
-    private fun observer(added: Boolean) = object : XC_MethodHook() {
-        override fun afterHookedMethod(param: MethodHookParam) {
-            if (param.hasThrowable()) return
-            val listener = param.args.singleOrNull() ?: return
-            if (!listener.javaClass.name.startsWith("android.app.hyperviewscale.")) return
-            // Registration can be on the animation thread. Never touch Views there.
-            main.post {
-                if (added) {
-                    val view = sourceView(listener) ?: return@post
-                    tracked[listener] = WeakReference(view)
-                } else if (tracked.remove(listener) == null) return@post
-                main.removeCallbacks(expire)
-                // Only a safety net for an aborted transition with no unregister.
-                if (tracked.isNotEmpty()) main.postDelayed(expire, 5000L)
-                update()
-            }
+    // The platform registers a burst of listeners for a single transition.
+    // Consume the last operation per listener at the next main-loop turn,
+    // before touching any Views. Never hold the queue lock across rendering.
+    private val changeLock = Any()
+    private var changes = IdentityHashMap<Any, Boolean>()
+    private val drain = Runnable {
+        val batch = synchronized(changeLock) {
+            changes.also { changes = IdentityHashMap() }
+        }
+        var changed = false
+        for ((listener, added) in batch) {
+            val view = if (added) sourceView(listener) else null
+            if (view != null) {
+                tracked[listener] = WeakReference(view)
+                changed = true
+            } else if (tracked.remove(listener) != null) changed = true
+        }
+        if (changed) {
+            main.removeCallbacks(expire)
+            // Safety net for an aborted transition with no unregister.
+            if (tracked.isNotEmpty()) main.postDelayed(expire, 5000L)
+            update()
         }
     }
 
+    // The framework registers many unrelated drawing listeners. Observe a
+    // single argument without copying the call's parameter or result arrays.
+    private fun observe(method: java.lang.reflect.Method, added: Boolean) =
+        XposedBridge.framework().hook(method)
+            .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
+            .intercept { chain ->
+                val listener = chain.getArg(0)
+                val result = chain.proceed()
+                if (listener != null && listener.javaClass.name.startsWith("android.app.hyperviewscale.")) {
+                    runCatching {
+                        synchronized(changeLock) {
+                            val schedule = changes.isEmpty()
+                            changes[listener] = added
+                            if (schedule && !main.post(drain)) changes.clear()
+                        }
+                    }.onFailure { android.util.Log.w("LiquidTabGlasmio", "Position update unavailable", it) }
+                }
+                result
+            }
+
+    // Cache the field contract, never the referenced View. Each listener
+    // still needs exactly one live source, including after a window rebuild.
+    private val sourceFields = object : ClassValue<List<java.lang.reflect.Field>>() {
+        override fun computeValue(type: Class<*>) = runCatching {
+            type.declaredFields.filter {
+                it.type == WeakReference::class.java && !java.lang.reflect.Modifier.isStatic(it.modifiers)
+            }.onEach { it.isAccessible = true }
+        }.getOrDefault(emptyList())
+    }
+
     private fun sourceView(listener: Any): View? = runCatching {
-        listener.javaClass.declaredFields.asSequence()
-            .filter { it.type == WeakReference::class.java && !java.lang.reflect.Modifier.isStatic(it.modifiers) }
-            .mapNotNull { field ->
-                field.isAccessible = true
-                (field.get(listener) as? WeakReference<*>)?.get() as? View
-            }.singleOrNull()
+        var unique: View? = null
+        for (field in sourceFields.get(listener.javaClass)) {
+            val view = (field.get(listener) as? WeakReference<*>)?.get() as? View ?: continue
+            if (unique != null) return@runCatching null
+            unique = view
+        }
+        unique
     }.getOrNull()
 
     private fun update() {
-        scenes.keys.toList().forEach { scene ->
-            val root = scene.host.rootView
-            scene.track(tracked.values.any { it.get()?.rootView === root })
+        val roots = IdentityHashMap<View, MutableList<GlasmioScene>>()
+        for (ref in tracked.values) {
+            val root = ref.get()?.rootView ?: continue
+            roots.getOrPut(root) { ArrayList() }
         }
+        scenes.keys.toList().forEach { scene ->
+            scene.track(roots[scene.host.rootView])
+        }
+        roots.values.forEach { GlasmioScene.freeze(it) }
     }
 }

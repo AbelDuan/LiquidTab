@@ -33,3 +33,6 @@ internal fun formatSystemUiButtonBlurPx(radiusPx: Float): String = "${radiusPx.r
 
 // The manager may open before the first SystemUI capability report.
 internal fun lockBlurLimit(reported: Int): Int = reported.takeIf { it > 0 } ?: 130
+
+// Same fallback on both sides of the config bridge until SystemUI reports its cap.
+internal fun volumeBlurMaximum(reported: Int): Int = reported.takeIf { it > 0 } ?: 130

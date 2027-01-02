@@ -12,6 +12,7 @@ public final class XApkIndex {
     public static final String COMPOSER = "Landroidx/compose/runtime/Composer;";
     public static final String FUNCTION0 = "Lkotlin/jvm/functions/Function0;";
     public static final String FUNCTION1 = "Lkotlin/jvm/functions/Function1;";
+    private static final String FUNCTION3 = "Lkotlin/jvm/functions/Function3;";
     public static final String MODIFIER = "Landroidx/compose/ui/Modifier;";
     public static final class MethodRef {
         public final String owner, name, result;
@@ -75,49 +76,7 @@ public final class XApkIndex {
                 new Dex(data,index).scan();
             }
         }
-        for (MethodRef candidate : index.matches.getOrDefault("bottomShape", Collections.emptyList())) {
-            if (index.semantics.getOrDefault(candidate, Collections.emptySet()).contains("BottomBarOffsetAnimation") ||
-                index.calls.getOrDefault(candidate, Collections.emptyList()).stream().anyMatch(call ->
-                    index.semantics.getOrDefault(call, Collections.emptySet()).contains("BottomBarOffsetAnimation"))) {
-                index.add("bottom", candidate);
-                for (MethodRef call : index.calls.getOrDefault(candidate, Collections.emptyList())) {
-                    if (index.semantics.getOrDefault(call, Collections.emptySet()).contains("BottomBarOffsetAnimation"))
-                        index.add("bottomAnimationDependency", call);
-                }
-            }
-        }
-        index.matches.remove("bottomShape");
-        MethodRef bottom=index.unique("bottom");
-        for(MethodRef m:index.landingCandidates) {
-            long enums=m.args.stream().filter(p->index.tabFields.getOrDefault(p,Collections.emptySet()).containsAll(TAB_NAMES)).count();
-            Set<String> anchors=index.semantics.getOrDefault(m,Collections.emptySet());
-            if(enums==1 && m.args.contains(FUNCTION1) &&
-                anchors.contains("onBottomBarHeightChanged") && m.owner.startsWith("Lcom/x/main/") &&
-                bottom!=null && index.reaches(m,bottom,3,new HashSet<>())) index.add("landing",m);
-        }
-        MethodRef landing=index.unique("landing");
-        if(landing!=null) for(Map.Entry<MethodRef,Set<String>> entry:index.semantics.entrySet()) {
-            MethodRef renderer=entry.getKey();
-            List<String> args=renderer.args;
-            if(entry.getValue().contains("GlassBottomBarExpansion") && renderer.owner.startsWith("Lcom/x/ui/common/glass/") &&
-                renderer.result.equals("V") && args.size()==19 &&
-                args.subList(0,4).equals(Arrays.asList("Lkotlin/jvm/functions/Function3;","Z",bottom.args.get(1),"Z")) &&
-                args.subList(6,10).equals(Arrays.asList("Z","Z",FUNCTION1,FUNCTION1)) && args.contains(MODIFIER) &&
-                args.subList(17,19).equals(Arrays.asList(COMPOSER,"I")) &&
-                index.reaches(landing,renderer,3,new HashSet<>())) {
-                String tabType=args.get(11);
-                if(!index.tabFields.getOrDefault(tabType,Collections.emptySet()).containsAll(TAB_NAMES)) continue;
-                for(MethodRef tabs:index.calls.getOrDefault(renderer,Collections.emptyList())) {
-                    List<String> p=tabs.args;
-                    if(!tabs.owner.equals(renderer.owner) || !tabs.result.equals("V") || p.size()!=19 ||
-                        !p.get(3).equals(args.get(2)) || !p.subList(6,11).equals(Arrays.asList(
-                            "Ljava/util/List;","Ljava/util/Map;",FUNCTION1,FUNCTION1,FUNCTION1)) ||
-                        !p.get(12).equals(tabType) || !p.subList(15,19).equals(Arrays.asList(MODIFIER,COMPOSER,"I","I"))) continue;
-                    index.add("glassBottom",renderer);
-                    index.add("glassBottomTabs",tabs);
-                }
-            }
-        }
+        index.resolveNavigation();
         for(MethodRef m:index.fabCandidates)
             if(index.reachesNamespace(m,"Lcom/x/composer/fab/ui/",3,new HashSet<>())) index.add("postFab",m);
         Set<MethodRef> drawerBranches=new HashSet<>();
@@ -141,13 +100,12 @@ public final class XApkIndex {
             if(!landingDrawerHost) continue;
             for(MethodRef renderer:entry.getValue()) {
                 List<String> args=renderer.args;
-                if(renderer.owner.startsWith("Lcom/x/main/drawer/") && renderer.result.equals("V") &&
-                    args.size()==7 && args.get(0).startsWith("Lcom/x/main/drawer/") &&
-                    args.get(1).equals("Z") && args.get(2).equals(args.get(4)) &&
-                    args.get(2).startsWith("Landroidx/compose/runtime/internal/") && args.get(3).equals(MODIFIER) &&
-                    args.subList(5,7).equals(Arrays.asList(COMPOSER,"I"))) {
+                int modifier=args.indexOf(MODIFIER);
+                if(isDrawer(renderer.owner) && renderer.result.equals("V") && composeTail(args) &&
+                    modifier>=3 && modifier+2==args.indexOf(COMPOSER) && isDrawer(args.get(0)) &&
+                    args.get(1).equals("Z") && isContent(args.get(modifier-1)) && isContent(args.get(modifier+1))) {
                     for(MethodRef reader:index.drawerOpenReaders)
-                        if(reader.owner.equals(args.get(0)) && reader.name.equals("isOpen")) {
+                        if(reader.owner.equals(args.get(0))) {
                             index.add("gestureDrawerContainer",container);
                             index.add("gestureDrawerRenderer",renderer);
                             index.add("gestureDrawerOpen",reader);
@@ -220,8 +178,12 @@ public final class XApkIndex {
                     call.args.stream().anyMatch(p->p.startsWith("Ldev/chrisbanes/haze/") && surface.args.contains(p)));
                 if(depth<=5 && (appliesHaze || entry.getValue().contains(border))) surfaceDepths.put(surface,depth);
             }
+            // A preview may contain the editor tag directly, while the editable branch
+            // delegates through a lambda. Prefer their common material producer.
+            boolean shared=index.resolveSharedReply(surfaceDepths.keySet(),editors,border);
             int nearest=surfaceDepths.values().stream().min(Integer::compareTo).orElse(Integer.MAX_VALUE);
             for(Map.Entry<MethodRef,Integer> candidate:surfaceDepths.entrySet()) {
+                if(shared) break;
                 if(candidate.getValue()!=nearest) continue;
                 MethodRef surface=candidate.getKey();
                 index.add("replySurface",surface);
@@ -273,11 +235,147 @@ public final class XApkIndex {
         index.tabFields.clear();index.landingCandidates.clear();index.fabCandidates.clear();
         return index;
     }
+    private static boolean isDrawer(String type) {
+        return type.startsWith("Lcom/x/main/drawer/") || type.startsWith("Lcom/x/ui/common/drawer/");
+    }
+    private static boolean composeTail(List<String> args) {
+        int slot=args.indexOf(COMPOSER);
+        return slot>=0 && slot<args.size()-1 && args.size()-slot<=4 &&
+            args.subList(slot+1,args.size()).stream().allMatch("I"::equals);
+    }
+    private static boolean isContent(String type) {
+        // Optimized ComposableLambda and the Function2 it implements can occur
+        // independently, even in different slots of the same renderer.
+        return type.startsWith("Landroidx/compose/runtime/internal/") || type.equals("Lkotlin/jvm/functions/Function2;");
+    }
+    private boolean hasAnchor(MethodRef method,String anchor) {
+        return semantics.getOrDefault(method,Collections.emptySet()).contains(anchor);
+    }
+    private String tabType(MethodRef method) {
+        String tab=null;
+        for(String arg:method.args) if(tabFields.getOrDefault(arg,Collections.emptySet()).containsAll(TAB_NAMES)) {
+            if(tab!=null) return null;
+            tab=arg;
+        }
+        return tab;
+    }
+    private static String glassState(MethodRef method) {
+        List<String> args=method.args;
+        if(!composeTail(args) || !args.contains(MODIFIER) || !args.contains("Ljava/util/List;") ||
+            !args.contains("Ljava/util/Map;") || Collections.frequency(args,FUNCTION1)<3) return null;
+        String state=null;
+        for(String arg:args) if(arg.startsWith("Ldev/chrisbanes/haze/")) {
+            if(state!=null) return null;
+            state=arg;
+        }
+        return state;
+    }
+    private boolean selectsTab(MethodRef tabs) {
+        for(MethodRef call:calls.getOrDefault(tabs,Collections.emptyList()))
+            if(call.owner.equals("Ljava/util/List;") && call.name.equals("indexOf") &&
+                call.args.equals(Collections.singletonList("Ljava/lang/Object;")) && call.result.equals("I")) return true;
+        return false;
+    }
+    private void resolveNavigation() {
+        // The two branches are siblings. Never require the legacy branch to
+        // identify the glass one (or vice versa). Only the tab row is replaced;
+        // its parent must still run to provide the dock and native actions.
+        List<MethodRef> legacy=new ArrayList<>();
+        for(MethodRef candidate:matches.getOrDefault("bottomShape",Collections.emptyList())) {
+            boolean animated=hasAnchor(candidate,"BottomBarOffsetAnimation");
+            for(MethodRef call:calls.getOrDefault(candidate,Collections.emptyList()))
+                if(hasAnchor(call,"BottomBarOffsetAnimation")) {
+                    animated=true;
+                    add("bottomAnimationDependency",call);
+                }
+            if(animated) legacy.add(candidate);
+        }
+        matches.remove("bottomShape");
+        Map<MethodRef,List<MethodRef>> glass=new LinkedHashMap<>();
+        for(MethodRef renderer:landingCandidates) {
+            if(!renderer.args.contains(FUNCTION3)) continue;
+            String tab=tabType(renderer), state=glassState(renderer);
+            if(tab==null || state==null) continue;
+            for(MethodRef tabs:calls.getOrDefault(renderer,Collections.emptyList())) {
+                if(!tabs.result.equals("V") || !tabs.args.contains(tab) || !tabs.args.contains(state) ||
+                    !landingCandidates.contains(tabs) || !tab.equals(tabType(tabs)) || !state.equals(glassState(tabs))) continue;
+                if(hasAnchor(tabs,"GlassBottomBarPress") || hasAnchor(renderer,"GlassBottomBarExpansion") ||
+                    (renderer.owner.startsWith("Lcom/x/ui/common/glass/") && selectsTab(tabs)))
+                    glass.computeIfAbsent(renderer,k->new ArrayList<>()).add(tabs);
+            }
+        }
+        for(MethodRef landing:landingCandidates) {
+            if(!hasAnchor(landing,"onBottomBarHeightChanged") || !composeTail(landing.args)) continue;
+            String tab=tabType(landing);
+            if(tab==null) continue;
+            for(MethodRef bottom:legacy) if(reaches(landing,bottom,3,new HashSet<>())) {
+                add("landing",landing);
+                add("bottom",bottom);
+            }
+            for(Map.Entry<MethodRef,List<MethodRef>> branch:glass.entrySet()) {
+                MethodRef renderer=branch.getKey();
+                if(!renderer.args.contains(tab) || !reaches(landing,renderer,3,new HashSet<>())) continue;
+                add("landing",landing);
+                add("glassBottom",renderer);
+                for(MethodRef tabs:branch.getValue()) add("glassBottomTabs",tabs);
+            }
+        }
+        // A pair is atomic: never combine the parent of one candidate with
+        // the row of another, even if one of the two descriptors is shared.
+        if(unique("glassBottom")==null || unique("glassBottomTabs")==null) {
+            matches.remove("glassBottom");
+            matches.remove("glassBottomTabs");
+        }
+    }
     private boolean reachesHazeMember(MethodRef draw,MethodRef target,int depth) {
         if(depth<=0) return false;
         for(MethodRef call:calls.getOrDefault(draw,Collections.emptyList()))
             if(call.equals(target) || (call.owner.equals(draw.owner) && reachesHazeMember(call,target,depth-1))) return true;
         return false;
+    }
+    private boolean resolveSharedReply(Set<MethodRef> layouts,List<MethodRef> editors,MethodRef border) {
+        Map<MethodRef,Set<MethodRef>> producers=new LinkedHashMap<>();
+        for(MethodRef layout:layouts) {
+            for(MethodRef helper:composerCalls.get(layout)) {
+                if(!helper.result.equals(MODIFIER) || !helper.args.contains(MODIFIER) ||
+                    !composerCalls.containsKey(helper)) continue;
+                String state=layout.args.stream().filter(t->t.startsWith("Ldev/chrisbanes/haze/")).findFirst().orElseThrow();
+                if(!helper.args.contains(state) || helper.args.stream().filter(t->t.startsWith("Ldev/chrisbanes/haze/")).count()!=1 ||
+                    composerCalls.get(helper).stream().noneMatch(call->
+                        call.result.equals(MODIFIER) && call.args.contains(state) && call.args.contains(MODIFIER))) continue;
+                producers.computeIfAbsent(helper,k->new LinkedHashSet<>()).add(layout);
+            }
+        }
+        for(Map.Entry<MethodRef,Set<MethodRef>> entry:producers.entrySet()) {
+            MethodRef helper=entry.getKey();
+            if(entry.getValue().size()<2) continue;
+            Set<MethodRef> tags=new LinkedHashSet<>();
+            for(MethodRef layout:entry.getValue()) for(MethodRef editor:editors)
+                if(reachesEditorLayout(layout,editor,5,new HashSet<>())) tags.add(editor);
+            if(tags.size()<2) continue;
+            add("replySurface",helper);
+            for(MethodRef tag:tags) {
+                add("replyEditor",tag);
+                if(tag.name.equals("invoke")) add("replyComposer",tag);
+            }
+            // A sibling modifier must actually use the same native outline. It
+            // need not be in the same class as the material or either layout.
+            for(MethodRef layout:entry.getValue()) for(MethodRef sibling:composerCalls.get(layout)) {
+                if(!composerCalls.getOrDefault(sibling,Collections.emptyList()).contains(border)) continue;
+                for(MethodRef shape:replyShapeReads.getOrDefault(sibling,Collections.emptyList())) {
+                    if(!replyShapeReads.getOrDefault(helper,Collections.emptyList()).contains(shape)) continue;
+                    add("replyBorderScope",sibling);
+                    add("replyBorderShape",shape);
+                    // Only bypass a dedicated border wrapper. Composite surfaces
+                    // must preserve every other modifier in their chain.
+                    if(sibling.result.equals(MODIFIER) && sibling.args.get(0).equals(MODIFIER) &&
+                        Collections.frequency(sibling.args,MODIFIER)==1 &&
+                        composerCalls.get(sibling).stream().filter(call->call.result.equals(MODIFIER)).count()==1)
+                        add("replyBorderOnly",sibling);
+                }
+            }
+        }
+        return matches.containsKey("replySurface");
     }
     private void resolveGlassFooter() {
         MethodRef surface=unique("replySurface");
@@ -285,16 +383,18 @@ public final class XApkIndex {
         String state=surface.args.stream().filter(t->t.startsWith("Ldev/chrisbanes/haze/")).findFirst().orElseThrow();
         for(Map.Entry<MethodRef,List<MethodRef>> entry:composerCalls.entrySet()) {
             MethodRef owner=entry.getKey();
-            if(owner.equals(surface) || !owner.args.contains(state) || !reachesEditorLayout(owner,surface,5,new HashSet<>())) continue;
+            if(owner.equals(surface) || !owner.args.contains(state) || !reachesEditorLayout(owner,surface,6,new HashSet<>())) continue;
             for(MethodRef footer:entry.getValue()) {
-                if(footer.equals(surface) || !footer.owner.equals(surface.owner) || !footer.result.equals("V") ||
+                if(footer.equals(surface) || !footer.result.equals("V") ||
                     !footer.args.containsAll(Arrays.asList(state,FUNCTION0,MODIFIER,COMPOSER))) continue;
                 for(MethodRef wrapper:composerCalls.getOrDefault(footer,Collections.emptyList())) {
                     if(!isGlassFooterModifier(wrapper,state)) continue;
                     for(MethodRef scope:calls.getOrDefault(wrapper,Collections.emptyList())) {
                         if(!isGlassFooterModifier(scope,state)) continue;
                         for(MethodRef factory:calls.getOrDefault(scope,Collections.emptyList())) if(isFooterFactory(factory) && factory.args.get(1).equals(state)) {
-                            add("replyMaskOwner",owner);
+                            // The common footer directly owns the glass call even if
+                            // different outer wrappers select preview and edit modes.
+                            add("replyMaskOwner",footer);
                             add("replyMaskScope",scope);
                             add("replyMaskFactory",factory);
                         }
@@ -309,10 +409,13 @@ public final class XApkIndex {
     }
     private static boolean isFooterFactory(MethodRef call) {
         List<String> p=call.args;
-        return call.result.equals(MODIFIER) && (p.size()==11 || p.size()==12) && p.get(0).equals(MODIFIER) &&
-            p.get(1).startsWith("Ldev/chrisbanes/haze/") && p.get(2).equals("J") &&
-            p.subList(4,7).equals(Arrays.asList("F","Z","F")) && p.get(p.size()-4).equals(FUNCTION1) &&
-            p.subList(p.size()-3,p.size()).equals(Arrays.asList(COMPOSER,"I","I"));
+        int composer=p.indexOf(COMPOSER);
+        return call.result.equals(MODIFIER) && composer>=8 && composer<=14 &&
+            p.get(0).equals(MODIFIER) && p.get(1).startsWith("Ldev/chrisbanes/haze/") &&
+            p.get(2).equals("J") && p.subList(4,7).equals(Arrays.asList("F","Z","F")) &&
+            p.subList(7,composer-1).stream().allMatch(t->t.startsWith("L")) &&
+            p.get(composer-1).equals(FUNCTION1) && p.size()-composer>=3 && p.size()-composer<=5 &&
+            p.subList(composer+1,p.size()).stream().allMatch("I"::equals);
     }
     private boolean reachesEditorLayout(MethodRef from,MethodRef layout,int depth,Set<MethodRef> seen) {
         if(from.equals(layout)) return true;
@@ -408,7 +511,8 @@ public final class XApkIndex {
                 if(value.equals("BottomBarOffsetAnimation") || value.equals("inbox_action_button") ||
                     value.equals("inline-composer-slot") || value.equals("android_scribe_conversation_reply_dwell_linger_enabled") ||
                     value.equals("post-detail-reply-text-field") || value.equals("hazeAlpha") || value.equals("onBottomBarHeightChanged") ||
-                    value.equals("GlassBottomBarExpansion") || value.equals("DrawerState(accounts=") || value.startsWith("Attempting to drawContent for a `null` node") ||
+                    value.equals("GlassBottomBarExpansion") || value.equals("GlassBottomBarPress") ||
+                    value.equals("DrawerState(accounts=") || value.startsWith("Attempting to drawContent for a `null` node") ||
                     value.startsWith("BackgroundElement(") || value.equals("HazeArea(") || value.startsWith("Modifier.hazeEffect nodes cannot draw an ancestor")) anchors.put(i,value);
             }
             int fieldCount=u4(80),fieldOff=u4(84); range(fieldOff,(long)fieldCount*8);
@@ -456,21 +560,26 @@ public final class XApkIndex {
                 p.get(2).equals(MODIFIER) && p.get(3).equals(COMPOSER) && p.get(4).equals("I")) index.fabCandidates.add(m);
         }
         void inspect(MethodRef m,int code,boolean isStatic) throws IOException {
+            // Typed candidates (including relocated FABs) are collected before
+            // this filter. Keep cross-package Compose edges and lifecycle calls.
+            boolean composable=m.args.contains(COMPOSER);
+            if(!composable && !m.name.equals("onDestroy") && !m.owner.startsWith("Lcom/x/") &&
+                !m.owner.startsWith("Landroidx/compose/") && !m.owner.startsWith("Ldev/chrisbanes/haze/")) return;
             range(code,16); int size=u4(code+12),start=code+16; range(start,(long)size*2);
             boolean drawerReader=!isStatic && m.args.isEmpty() && m.result.equals("Z") &&
-                (m.owner.startsWith("Landroidx/compose/material3/") || m.owner.startsWith("Lcom/x/main/drawer/"));
+                (m.owner.startsWith("Landroidx/compose/material3/") || isDrawer(m.owner));
             boolean readsOpen=false, readsState=false;
             Set<String> found=new HashSet<>(); int visibleCalls=0;
             List<MethodRef> detailExits=new ArrayList<>();
             List<MethodRef> reads=new ArrayList<>();
             Set<MethodRef> overlayFields=new HashSet<>();
             Set<String> visibleOwners=new HashSet<>();
-            boolean trackCalls=m.args.contains(COMPOSER) || m.owner.startsWith("Lcom/x/main/") ||
+            boolean trackCalls=composable || m.owner.startsWith("Lcom/x/main/") ||
                 m.owner.startsWith("Lcom/x/android/main/landing/") || m.owner.startsWith("Lcom/x/composer/fab/") ||
                 m.owner.startsWith("Landroidx/compose/ui/layout/") || m.owner.startsWith("Lcom/x/composer/minimal/") ||
                 m.owner.startsWith("Ldev/chrisbanes/haze/") ||
                 (m.name.equals("<init>") && m.owner.startsWith("Lcom/x/postdetail/"));
-            boolean composerCall=m.owner.startsWith("Lcom/x/composer/minimal/") && m.args.contains(COMPOSER);
+            boolean composerCall=composable && m.owner.startsWith("Lcom/x/composer/minimal/");
             boolean coordinateBounds=m.owner.startsWith("Landroidx/compose/ui/layout/") && m.args.size()==2 &&
                 m.args.get(0).startsWith("Landroidx/compose/ui/layout/") && m.args.get(1).equals("Z") && m.result.startsWith("Landroidx/compose/ui/geometry/");
             boolean overlay=m.result.equals("V") && m.args.size()==2 && m.args.get(1).equals("Z") && m.owner.startsWith("Lcom/x/ui/common/");
@@ -529,8 +638,6 @@ public final class XApkIndex {
                     if(node.startsWith("Landroidx/compose/foundation/")) index.nodeConstructors.computeIfAbsent(m.owner,k->new ArrayList<>())
                         .add(new MethodRef(node,"<init>","V",Collections.emptyList()));
                 }
-                if(composerCall && ((op>=0x6e&&op<=0x72)||(op>=0x74&&op<=0x78)))
-                    index.composerCalls.computeIfAbsent(m,k->new ArrayList<>()).add(method(u2(start+(pos+1)*2)));
                 if(coordinateBounds && (op==0x71 || op==0x77)) {
                     MethodRef call=method(u2(start+(pos+1)*2));
                     if(call.result.equals(m.args.get(0)) && call.args.equals(Collections.singletonList(m.args.get(0))))
@@ -554,6 +661,7 @@ public final class XApkIndex {
                 }
                 pos+=width;
             }
+            if(composerCall && index.calls.containsKey(m)) index.composerCalls.put(m,index.calls.get(m));
             if(readsOpen && readsState) index.drawerOpenReaders.add(m);
             List<String> p=m.args;
             if(m.result.equals("V") && p.size()==3 && p.get(0).startsWith("Ldev/chrisbanes/haze/") &&
@@ -576,14 +684,13 @@ public final class XApkIndex {
             }
             if(m.name.equals("toString") && p.isEmpty() && m.result.equals("Ljava/lang/String;") &&
                 m.owner.startsWith("Landroidx/compose/foundation/") && found.stream().anyMatch(v->v.startsWith("BackgroundElement("))) index.add("backgroundElement",m);
-            if(isStatic && m.owner.startsWith("Lcom/x/ui/common/") && m.result.equals("V") && p.size()==11 &&
-                p.get(0).startsWith("Landroidx/compose/runtime/internal/") && p.get(0).equals(p.get(4)) && p.get(0).equals(p.get(8)) &&
-                p.get(2).equals(FUNCTION1) && p.get(3).equals(MODIFIER) && p.subList(5,8).equals(Arrays.asList("Z","Z","Z")) &&
-                p.get(9).equals(COMPOSER) && p.get(10).equals("I")) index.add("bottomShape",m);
+            if(isStatic && m.result.equals("V") && p.size()>=11 && isContent(p.get(0)) &&
+                p.get(1).startsWith("Ldev/chrisbanes/haze/") && p.get(2).equals(FUNCTION1) &&
+                p.get(3).equals(MODIFIER) && isContent(p.get(4)) && p.subList(5,8).equals(Arrays.asList("Z","Z","Z")) &&
+                isContent(p.get(8)) && p.get(9).equals(COMPOSER) && composeTail(p)) index.add("bottomShape",m);
             if(isStatic && found.contains("inbox_action_button") && m.result.equals("V") &&
-                m.owner.startsWith("Lcom/x/dm/convlist/") && Collections.frequency(p,FUNCTION0)==1 &&
-                p.stream().anyMatch(t->t.startsWith("Lcom/x/dm/convlist/")) &&
-                p.size()>=4 && p.subList(p.size()-2,p.size()).equals(Arrays.asList(COMPOSER,"I"))) index.add("chatFab",m);
+                Collections.frequency(p,FUNCTION0)==1 && p.contains(MODIFIER) && composeTail(p) &&
+                p.stream().anyMatch(t->t.startsWith("Lcom/x/dm/convlist/"))) index.add("chatFab",m);
             if(m.name.equals("<init>") && m.owner.startsWith("Lcom/x/postdetail/") && found.contains("inline-composer-slot")) {
                 index.add("detailSlotOwner",m);
                 if(found.contains("android_scribe_conversation_reply_dwell_linger_enabled")) index.add("detailConstructor",m);

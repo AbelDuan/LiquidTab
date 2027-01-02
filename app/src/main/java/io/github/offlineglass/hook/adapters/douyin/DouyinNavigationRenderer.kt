@@ -16,6 +16,7 @@ import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 
 /** Douyin-owned TikTok artwork; shared host supplies only generic frame geometry. */
 internal class DouyinNavigationRenderer(private val context: Context) {
+    val badges = DouyinTabBadges()
     private val tabLabels = arrayOf("首页", "朋友", "", "消息", "我")
     private val iconBounds = RectF()
     private val metrics = Paint.FontMetrics()
@@ -52,11 +53,12 @@ internal class DouyinNavigationRenderer(private val context: Context) {
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
     }
 
+    var lightMall = false
     fun normalTint(index: Int, dark: Boolean): Int =
         if (selectedTint(index, dark) == lightSelectedColor) lightNormalColor else darkNormalColor
 
     fun selectedTint(index: Int, dark: Boolean): Int =
-        if (!dark && (index == 3 || index == 4)) lightSelectedColor else Color.WHITE
+        if (index == 0 && lightMall || !dark && (index == 3 || index == 4)) lightSelectedColor else Color.WHITE
 
     fun draw(canvas: Canvas, frame: AdapterNavigationFrame) = with(frame) {
         if (width <= 0 || height <= 0) return
@@ -147,6 +149,7 @@ internal class DouyinNavigationRenderer(private val context: Context) {
                     labelPaint.alpha = (255f * labelVisibility).toInt()
                     if (labelPaint.alpha > 0) canvas.drawText(labels[slot], centerX, labelBaseline, labelPaint)
                 }
+                badges.draw(canvas, slot, centerX, drawCenterY, iconHeight, sw, badgeTopLimit)
                 canvas.restoreToCount(artwork)
             }
             return
@@ -222,6 +225,8 @@ internal class DouyinNavigationRenderer(private val context: Context) {
             labelPaint.color = if (accented) selectedColor else normalColor
             labelPaint.alpha = (255f * labelVisibility).toInt()
             if (!iconOnly && labelPaint.alpha > 0) canvas.drawText(labels[i], cx, labelY, labelPaint)
+            badges.draw(canvas, slot, cx, height / 2f + (iconY - height / 2f) * labelVisibility,
+                iconSize, slotWidth, badgeTopLimit)
             canvas.restoreToCount(artwork)
         }
     }

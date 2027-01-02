@@ -93,3 +93,9 @@ internal fun ManagerCompactTopBar(
     }
     }
 }
+
+@Composable
+internal fun ShadeEditorNotice() {
+    Text("下拉控制中心即可直接自定义编辑", Modifier.padding(start = 4.dp),
+        color = VersionRed, fontSize = 17.sp, fontWeight = FontWeight(590))
+}

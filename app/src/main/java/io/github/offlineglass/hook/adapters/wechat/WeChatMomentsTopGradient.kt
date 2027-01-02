@@ -52,6 +52,7 @@ internal object WeChatMomentsTopGradient {
         var enabled = false
         private var config: GlassConfig? = null
         private var actions: WeChatMomentsActions? = null
+        private var controls: WeChatMomentsControls? = null
         private var refresh: RefreshAlignment? = null
         private var nextActionProbe = 0L
         private var nextRefreshProbe = 0L
@@ -82,6 +83,12 @@ internal object WeChatMomentsTopGradient {
                     this.title.get()?.let { animateTo(it.alpha) }
                     updateActions()
                     updateRefresh()
+                    val feed = messages.get()
+                    val parent = feed?.parent as? RelativeLayout
+                    if (feed != null && parent != null) {
+                        val current = controls ?: WeChatMomentsControls(feed, parent).also { controls = it }
+                        config?.let { current.update(it) }
+                    }
                 }
             }
             true
@@ -156,6 +163,8 @@ internal object WeChatMomentsTopGradient {
         fun detach() {
             blur.clear()
             animator.cancel()
+            controls?.dispose()
+            controls = null
             dropActions()
             dropRefresh()
             if (observer?.isAlive == true) observer?.removeOnPreDrawListener(preDraw)
@@ -177,6 +186,8 @@ internal object WeChatMomentsTopGradient {
                     blur.clear()
                     animator.cancel()
                     opacity = 0f
+                    controls?.dispose()
+                    controls = null
                     dropActions()
                     dropRefresh()
                 } else animateTo(target)
@@ -356,14 +367,9 @@ internal object WeChatMomentsTopGradient {
                 states[entry.first]?.draw(param.args[0] as Canvas)
             }
         })
-        WeChatUiHooks.hookAllMethods(View::class.java, "setBackgroundDrawable", object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                if (writing) return
-                val view = param.thisObject as? View ?: return
-                val state = backgrounds[view] ?: return
-                state.originals[view] = param.args[0] as? Drawable
-                if (state.enabled) param.args[0] = null
-            }
-        })
+        WeChatViewHooks.background({ if (writing) null else backgrounds[it] }) { view, state, args ->
+            state.originals[view] = args[0] as? Drawable
+            if (state.enabled) args[0] = null
+        }
     }
 }

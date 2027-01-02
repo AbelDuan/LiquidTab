@@ -42,7 +42,7 @@ internal object TargetAppLanguageSync {
     fun apply(context: Context, packageName: String, config: GlassConfig, supportsEnglish: Boolean) {
         if (context.packageName != packageName) return
         if (packageName in setOf("com.android.systemui", "com.miui.home", "com.miui.securitycenter",
-                "com.miui.personalassistant")) return
+                "com.miui.personalassistant", "com.miui.gallery")) return
         val tag = when {
             !config.enabled -> null
             config.managerEnglishNavigationLabels && supportsEnglish -> ENGLISH_TAGS

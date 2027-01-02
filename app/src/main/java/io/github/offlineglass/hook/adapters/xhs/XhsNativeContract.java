@@ -24,7 +24,7 @@ public final class XhsNativeContract {
         Body(Ref ref,int flags){this.ref=ref;this.flags=flags;}
     }
     public static Properties resolve(String[] paths,String cachePath) throws IOException {
-        StringBuilder identity=new StringBuilder("xhs-contract-6");
+        StringBuilder identity=new StringBuilder("xhs-contract-7");
         for(String path:paths){File f=new File(path);identity.append('|').append(path).append(':').append(f.length()).append(':').append(f.lastModified());}
         Properties p=new Properties(); File cache=new File(cachePath);
         if(cache.isFile())try(InputStream in=new FileInputStream(cache)){
@@ -53,6 +53,7 @@ public final class XhsNativeContract {
         if(unique.size()==1)p.setProperty(name,unique.iterator().next());
     }
     static void bind(List<Body> all,Properties p){
+        bindHomePages(all,p);
         var errors=all.stream().filter(b->b.ref.args.isEmpty() && b.ref.result.equals("V") &&
             b.strings.stream().anyMatch(s->s.startsWith("splashLoadError -> use CountdownLatch")) &&
             b.calls.stream().anyMatch(c->c.owner.equals("Ljava/util/concurrent/CountDownLatch;")&&c.name.equals("countDown"))).toList();
@@ -105,6 +106,26 @@ public final class XhsNativeContract {
             .flatMap(b->b.titled.stream()).map(Field::key).toList());
         XhsImageSaveContract.bind(all,p);
     }
+    static boolean expandsPages(Body b) {
+        return (b.flags&8)==0 && b.ref.result.equals("V") && b.ref.args.isEmpty() &&
+            b.strings.stream().anyMatch(s->s.startsWith("expandTabCountIfNeeded count:"));
+    }
+    static void bindHomePages(List<Body> all, Properties p) {
+        var expansions=all.stream().filter(XhsNativeContract::expandsPages).filter(b->{
+            if(b.writes.size()!=1 || !b.writes.get(0).type.equals("I"))return false;
+            String adapter=b.writes.get(0).owner;
+            Ref count=new Ref(adapter,"getCount","I",List.of());
+            Ref notify=new Ref(adapter,"notifyDataSetChanged","V",List.of());
+            return b.calls.indexOf(count)>=0 && b.calls.indexOf(count)<b.calls.indexOf(notify) &&
+                b.calls.lastIndexOf(count)>b.calls.indexOf(notify) &&
+                b.calls.stream().anyMatch(c->c.owner.equals(b.ref.owner)&&c.args.isEmpty()&&c.result.equals(adapter));
+        }).toList();
+        role(p,"expandHomePages",expansions.stream().map(b->b.ref.key()).toList());
+        if(expansions.size()!=1)return;
+        Body body=expansions.get(0);
+        role(p,"homePageAdapter",body.calls.stream().filter(c->c.owner.equals(body.ref.owner)&&
+            c.args.isEmpty()&&c.result.equals(body.writes.get(0).owner)).map(Ref::key).toList());
+    }
     static final class Dex {
         final byte[] b; final Map<Integer,String> text=new HashMap<>();
         Dex(byte[] b)throws IOException{this.b=b;if(b.length<112||b[0]!='d'||b[1]!='e'||b[2]!='x'||u4(32)!=b.length)throw new IOException("DEX header");}
@@ -133,7 +154,7 @@ public final class XhsNativeContract {
                     boolean imageSave=XhsImageSaveContract.inspect(r);
                     if(!known&&!cold&&!imageSave)continue;
                     Body body=inspect(r,flags,code);
-                    if(known||XhsImageSaveContract.retain(body)||r.args.contains(AD)||body.strings.contains("no splash ad")||body.strings.stream().anyMatch(t->t.startsWith("splashLoadError -> use CountdownLatch"))||
+                    if(known||expandsPages(body)||XhsImageSaveContract.retain(body)||r.args.contains(AD)||body.strings.contains("no splash ad")||body.strings.stream().anyMatch(t->t.startsWith("splashLoadError -> use CountdownLatch"))||
                         (r.args.isEmpty()&&body.calls.stream().anyMatch(c->c.owner.equals("Lkotlin/Lazy;")&&c.name.equals("getValue"))))output.add(body);
                 }}
             }

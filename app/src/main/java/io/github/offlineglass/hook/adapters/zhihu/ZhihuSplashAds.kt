@@ -11,15 +11,23 @@ internal object ZhihuSplashAds {
     private val installed = AtomicBoolean()
     fun install(context: Context, loader: ClassLoader) {
             if (!installed.compareAndSet(false, true)) return
+            val binding = runCatching { requestBinding(loader) }
             val info = context.applicationInfo
             val paths = listOf(info.sourceDir) + info.splitSourceDirs.orEmpty().toList()
+            val index = runCatching {
+                val cache = runCatching { context.codeCacheDir.resolve("liquidtab-zhihu-dex-v1") }.getOrNull()
+                ZhihuApkContract.scan(paths, binding.getOrNull()?.owner, cache)
+            }.getOrElse {
+                android.util.Log.w("LiquidTabZhihu", "Launch metadata unavailable", it)
+                return
+            }
             runCatching {
                 val api = loader.loadClass("com.zhihu.android.ad.LaunchAdInterface")
                 check(api.isInterface)
                 check(api.getMethod("isShowLaunchAd").returnType == Boolean::class.javaPrimitiveType)
                 check(api.getMethod("showLaunchAd", String::class.java).returnType == Void.TYPE)
                 check(api.getMethod("setNoLaunchAd").returnType == Void.TYPE)
-                val names = ZhihuApkContract.implementors(paths, "Lcom/zhihu/android/ad/LaunchAdInterface;")
+                val names = index.launch
                 val types = names.map { loader.loadClass(it) }.filter { api.isAssignableFrom(it) &&
                     !java.lang.reflect.Modifier.isAbstract(it.modifiers) }
                 check(types.size == 1) { "LaunchAdInterface implementor ambiguity: ${types.size}" }
@@ -40,12 +48,14 @@ internal object ZhihuSplashAds {
             }.onFailure {
                 android.util.Log.e("LiquidTabZhihu", "Splash contract unavailable; native startup preserved", it)
             }
-            runCatching { installRequestGuard(paths, loader) }.onFailure {
+            runCatching { installRequestGuard(index, loader, binding.getOrThrow()) }.onFailure {
                 android.util.Log.w("LiquidTabZhihu", "Native splash completion contract unavailable", it)
             }
     }
 
-    private fun installRequestGuard(paths: List<String>, loader: ClassLoader) {
+    private data class RequestBinding(val api: Class<*>, val request: java.lang.reflect.Method, val owner: Class<*>)
+
+    private fun requestBinding(loader: ClassLoader): RequestBinding {
         val api = loader.loadClass("com.zhihu.android.launch.api.call.LaunchApi")
         val request = api.methods.single { it.name == "requestAd" && it.returnType == Void.TYPE &&
             it.parameterTypes.size == 3 && it.parameterTypes[0] == String::class.java &&
@@ -53,10 +63,16 @@ internal object ZhihuSplashAds {
         val callback = request.parameterTypes[1]
         val fragment = loader.loadClass("com.zhihu.android.app.ui.fragment.ad.LaunchFragment")
         val owner = fragment.declaredClasses.single { callback.isAssignableFrom(it) }
-        val completion = owner.getDeclaredMethod(checkNotNull(ZhihuApkContract.completion(paths, owner)))
+        return RequestBinding(api, request, owner)
+    }
+
+    private fun installRequestGuard(index: ZhihuApkContract.Index, loader: ClassLoader, binding: RequestBinding) {
+        val (api, request, owner) = binding
+        val callback = request.parameterTypes[1]
+        val completion = owner.getDeclaredMethod(checkNotNull(index.completion))
         check(callback.getMethod(completion.name).returnType == Void.TYPE && completion.returnType == Void.TYPE)
         completion.isAccessible = true
-        val implementations = ZhihuApkContract.implementors(paths, "Lcom/zhihu/android/launch/api/call/LaunchApi;")
+        val implementations = index.requests
             .map { loader.loadClass(it) }.filter { api.isAssignableFrom(it) &&
                 !java.lang.reflect.Modifier.isAbstract(it.modifiers) }
         val method = implementations.single().getMethod(request.name, *request.parameterTypes)

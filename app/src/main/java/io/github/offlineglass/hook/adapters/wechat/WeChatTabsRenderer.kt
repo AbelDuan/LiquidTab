@@ -4,6 +4,7 @@ import android.graphics.Canvas
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
+import android.widget.RelativeLayout
 import android.widget.TextView
 import io.github.offlineglass.hook.adapters.NavigationLabelLocalization
 
@@ -32,6 +33,49 @@ internal class WeChatTabsRenderer {
 
     private var weChatCachedTabs: List<WeChatTabViews>? = null
     private var weChatTabsCacheSource: View? = null
+    private var lastDiscoveryDot = false
+
+    // Both native tab layouts anchor the dot to the top/right of TabIconView.
+    // Ignore unrelated artwork and refuse ambiguous anchors.
+    private fun findDot(icon: View): ImageView? {
+        val group = icon.parent as? RelativeLayout ?: return null
+        if (icon.id == View.NO_ID || group.childCount > 16) return null
+        var result: ImageView? = null
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i) as? ImageView ?: continue
+            if (child === icon) continue
+            val params = child.layoutParams as? RelativeLayout.LayoutParams ?: continue
+            if (params.getRule(RelativeLayout.ALIGN_TOP) != icon.id ||
+                (params.getRule(RelativeLayout.ALIGN_RIGHT) != icon.id &&
+                    params.getRule(RelativeLayout.ALIGN_END) != icon.id)) continue
+            if (result != null) return null
+            result = child
+        }
+        return result
+    }
+
+    private fun WeChatTabViews.showDot(): Boolean {
+        val dot = badgeDot ?: return false
+        return dot.visibility == View.VISIBLE && dot.width > 0 && dot.height > 0 &&
+            dot.parent === icon?.parent && dot.isAttachedToWindow &&
+            !(badgeCount?.visibility == View.VISIBLE && !badgeCount.text.isNullOrEmpty())
+    }
+
+    // The native source has zero alpha. Its own invalidation need not redraw
+    // our separate cached artwork when WeChat shows or clears a point.
+    fun discoveryDotChanged(source: ViewGroup?): Boolean {
+        if (source == null || weChatTabsCacheSource !== source) return false
+        val visible = weChatCachedTabs?.getOrNull(DISCOVERY)?.showDot() == true
+        if (lastDiscoveryDot == visible) return false
+        lastDiscoveryDot = visible
+        return true
+    }
+
+    private companion object {
+        // LauncherUIBottomTabView's four-item order, also used by the native pager.
+        const val DISCOVERY = 2
+    }
+
     private var foregroundResources: android.content.res.Resources? = null
     private var foregroundColorId = 0
     private val textBounds = android.graphics.Rect()
@@ -93,8 +137,6 @@ internal class WeChatTabsRenderer {
 
                     var labelView: TextView? = null
 
-                    var badgeDot: ImageView? = null
-
                     var badgeCount: TextView? = null
 
                     val stack = ArrayDeque<View>()
@@ -110,8 +152,6 @@ internal class WeChatTabsRenderer {
                         when {
 
                             name == "TabIconView" -> iconView = v
-
-                            name == "ImageView" -> if (badgeDot == null) badgeDot = v as? ImageView
 
                             v is TextView -> {
 
@@ -132,7 +172,8 @@ internal class WeChatTabsRenderer {
                     }
 
                     if (stack.isNotEmpty() || iconView == null || labelView == null) return
-                    add(WeChatTabViews(iconView, labelView, badgeDot, badgeCount, tab))
+                    val dot = if (size == DISCOVERY) findDot(iconView) else null
+                    add(WeChatTabViews(iconView, labelView, dot, badgeCount, tab))
 
                 }
 
@@ -142,6 +183,7 @@ internal class WeChatTabsRenderer {
             weChatCachedTabs = it
 
             weChatTabsCacheSource = source
+            lastDiscoveryDot = it[DISCOVERY].showDot()
 
         }
 
@@ -163,7 +205,9 @@ internal class WeChatTabsRenderer {
         val iconScale = iconPixels?.div(originalSize) ?: (1.15f * 1.1f * configIconScale)
         val iconSize = originalSize * iconScale
 
-        val labelH = tabs.firstOrNull { it.label != null }?.label?.let {
+        // A complete icon-only row has neither a text baseline nor a label
+        // fallback. Native badges are positioned relative to the icon.
+        val labelH = if (iconOnly && tabs.all { it.icon != null }) 0f else tabs.firstOrNull { it.label != null }?.label?.let {
 
             val bounds = textBounds
             val text = it.text.toString()
@@ -306,6 +350,20 @@ internal class WeChatTabsRenderer {
 
                 // Badges are painted by the owner's top overlay so the
                 // selection foreground clip cannot cut or tint them.
+                // Replay WeChat's original drawable at its native size. Scale only
+                // its anchor with the icon, including in icon-only and Glasmio modes.
+                val dot = tc.badgeDot
+                if (dot != null && tc.showDot()) {
+                    val dx = dot.x - icon.x + (dot.width - iW) * .5f
+                    val dy = dot.y - icon.y + (dot.height - iH) * .5f
+                    val save = canvas.save()
+                    canvas.translate(centerX + dx * glyphScale - dot.width * .5f,
+                        (iconCenterY + dy * glyphScale - dot.height * .5f).coerceAtLeast(0f))
+                    dot.draw(canvas)
+                    canvas.restoreToCount(save)
+                }
+
+                // Draw notification badge if unread messages exist
 
                 val cnt = tc.badgeCount
 

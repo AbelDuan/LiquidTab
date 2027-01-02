@@ -77,15 +77,9 @@ internal object WeChatFriendProfile {
         check(ListView::class.java.isAssignableFrom(getList.returnType) && getColor.returnType == Int::class.javaPrimitiveType)
         installStatusCover(loader)
         installIdentityRebind(profile)
-        WeChatUiHooks.hookMethod(
-            View::class.java.getMethod("setPadding", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType),
-            object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    paddingOwners[param.thisObject]?.keepLayout(param.args)
-                }
-            },
-        )
+        WeChatViewHooks.padding({ view -> paddingOwners[view] }) { _, owner, args ->
+            owner.keepLayout(args)
+        }
         observeDetails(screen, getList, profile, getColor, readName)
     }
 

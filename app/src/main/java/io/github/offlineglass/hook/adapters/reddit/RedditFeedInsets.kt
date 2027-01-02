@@ -146,35 +146,7 @@ internal class RedditFeedInsets {
         val layoutType = feed.javaClass
         val parent = RedditReflection.method(layoutType) { it.parameterCount == 0 && it.returnType == layoutType }
             ?: error("layout parent ambiguous")
-        // LayoutNode -> NodeChain -> Modifier.Node head. Walk only the feed's ancestors.
-        val chains = fields(layoutType).filter {
-            it.type != layoutType && Modifier.isFinal(it.modifiers)
-        }.flatMap { chain ->
-            val members = fields(chain.type)
-            if (members.none { it.type == layoutType && Modifier.isFinal(it.modifiers) }) return@flatMap emptyList()
-            members.filter { head ->
-                !Modifier.isFinal(head.modifiers) &&
-                    fields(head.type).count { link -> link.type == head.type } >= 3 &&
-                    members.any { tail ->
-                        Modifier.isFinal(tail.modifiers) && head.type != tail.type &&
-                            head.type.isAssignableFrom(tail.type)
-                    }
-            }.map { head -> chain to head }
-        }
-        val (chain, head) = chains.singleOrNull() ?: error("modifier-chain ownership ambiguous: ${chains.size}")
-        val links = fields(head.type).filter { it.type == head.type }
-        fun modifierNodes(layout: Any): List<Any> {
-            val queue = ArrayDeque<Any>()
-            head.get(chain.get(layout))?.let(queue::add)
-            val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
-            while (queue.isNotEmpty()) {
-                val node = queue.removeFirst()
-                if (!visited.add(node)) continue
-                check(visited.size <= 48) { "modifier chain exceeds budget" }
-                links.forEach { it.get(node)?.let(queue::add) }
-            }
-            return visited.toList()
-        }
+        val modifiers = RedditModifiers(layoutType)
         fun topPadding(nodes: List<Any>): List<Pair<Any, Field>> = nodes.mapNotNull { node ->
             if (node.javaClass.interfaces.none { contract ->
                 contract.methods.any {
@@ -193,25 +165,15 @@ internal class RedditFeedInsets {
         repeat(18) {
             val current = layout ?: return@repeat
             val outer = parent.invoke(current)
-            val candidates = topPadding(modifierNodes(current))
+            val candidates = topPadding(modifiers.nodes(current))
             if (candidates.isNotEmpty() && outer != null) {
                 val siblings = RedditLayoutBranch.children(outer).filter { it !== current }
                 // The header and its foreground controls share the feed's top inset.
                 // Only the header sibling has a packed-color background draw node.
                 val toolbar = siblings.mapNotNull { sibling ->
-                    val nodes = modifierNodes(sibling)
+                    val nodes = modifiers.nodes(sibling)
                     if (topPadding(nodes).size != 1) return@mapNotNull null
-                    val decoration = nodes.singleOrNull { node ->
-                        val type = node.javaClass
-                        val members = fields(type)
-                        members.count { it.type == Long::class.javaPrimitiveType } == 2 &&
-                            members.count { it.type == Float::class.javaPrimitiveType } == 1 &&
-                            members.any { it.type.name == "androidx.compose.ui.unit.LayoutDirection" } &&
-                            type.interfaces.any { api -> api.methods.any { method ->
-                                method.parameterCount == 1 && method.returnType == Void.TYPE &&
-                                    method.parameterTypes[0].name.startsWith("androidx.compose.ui.node.")
-                            } }
-                    }
+                    val decoration = modifiers.background(nodes)
                     decoration?.let { sibling to it }
                 }.singleOrNull()
                 if (toolbar != null) candidates.forEach { (node, source) ->
@@ -235,5 +197,54 @@ internal class RedditFeedInsets {
             val description = value.toString()
             return description.startsWith("(systemBars(") && description.endsWith(" only WindowInsetsSides(Top))")
         }
+    }
+}
+
+internal class RedditModifiers(layoutType: Class<*>) {
+    private fun fields(type: Class<*>) = type.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
+        .onEach { it.isAccessible = true }
+    val nodes = resolve(layoutType)
+    private fun resolve(layoutType: Class<*>): (Any) -> List<Any> {
+        // LayoutNode -> NodeChain -> Modifier.Node head. Walk only the feed's ancestors.
+        val chains = fields(layoutType).filter {
+            it.type != layoutType && Modifier.isFinal(it.modifiers)
+        }.flatMap { chain ->
+            val members = fields(chain.type)
+            if (members.none { it.type == layoutType && Modifier.isFinal(it.modifiers) }) return@flatMap emptyList()
+            members.filter { head ->
+                !Modifier.isFinal(head.modifiers) &&
+                    fields(head.type).count { link -> link.type == head.type } >= 3 &&
+                    members.any { tail ->
+                        Modifier.isFinal(tail.modifiers) && head.type != tail.type &&
+                            head.type.isAssignableFrom(tail.type)
+                    }
+            }.map { head -> chain to head }
+        }
+        val (chain, head) = chains.singleOrNull() ?: error("modifier-chain ownership ambiguous: ${chains.size}")
+        val links = fields(head.type).filter { it.type == head.type }
+        return { layout ->
+            val queue = ArrayDeque<Any>()
+            head.get(chain.get(layout))?.let(queue::add)
+            val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+            while (queue.isNotEmpty()) {
+                val node = queue.removeFirst()
+                if (!visited.add(node)) continue
+                check(visited.size <= 48) { "modifier chain exceeds budget" }
+                links.forEach { it.get(node)?.let(queue::add) }
+            }
+            visited.toList()
+        }
+    }
+
+    fun background(nodes: List<Any>) = nodes.singleOrNull { node ->
+        val type = node.javaClass
+        val members = fields(type)
+        members.count { it.type == Long::class.javaPrimitiveType } == 2 &&
+            members.count { it.type == Float::class.javaPrimitiveType } == 1 &&
+            members.any { it.type.name == "androidx.compose.ui.unit.LayoutDirection" } &&
+            type.interfaces.any { api -> api.methods.any { method ->
+                method.parameterCount == 1 && method.returnType == Void.TYPE &&
+                    method.parameterTypes[0].name.startsWith("androidx.compose.ui.node.")
+            } }
     }
 }

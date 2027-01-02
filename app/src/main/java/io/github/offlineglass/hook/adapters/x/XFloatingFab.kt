@@ -280,7 +280,18 @@ internal class XFloatingFab(
         drawAction(canvas, cx, cy)
     }
 
+    private var faceRadius = 0f
+    private var blueFace: RadialGradient? = null
+    private var topLight: RadialGradient? = null
+    private var topLightPressed = false
+
     private fun drawLegacyFace(canvas: Canvas, cx: Float, cy: Float, r: Float, edgeConfig: GlassConfig?) {
+        // The circle's center is always (r,r). The live backdrop remains independent.
+        if (faceRadius != r) {
+            faceRadius = r
+            blueFace = null
+            topLight = null
+        }
         val solid = edgeConfig?.solidBarEnabled == true
         val liquid = edgeConfig?.liquidGlassEnabled == true && !solid
 
@@ -288,23 +299,27 @@ internal class XFloatingFab(
         val base = (BLUE_ALPHA shl 24) or (XAdapter.ACCENT_COLOR and 0xFFFFFF)
         val lifted = ((BLUE_ALPHA + 0x18).coerceAtMost(0xFF) shl 24) or (XAdapter.ACCENT_COLOR and 0xFFFFFF)
         tintPaint.color = XAdapter.ACCENT_COLOR or 0xff000000.toInt()
-        tintPaint.shader = if (solid) null else RadialGradient(
+        tintPaint.shader = if (solid) null else blueFace ?: RadialGradient(
             cx, cy - r * 0.45f, r * 1.9f,
             intArrayOf(lifted, base),
             floatArrayOf(0f, 1f),
             Shader.TileMode.CLAMP,
-        )
+        ).also { blueFace = it }
         canvas.drawCircle(cx, cy, r, tintPaint)
 
         // 3) 顶部内侧高光（液态玻璃光带）。
         if (liquid) {
             val highlightAlpha = if (pressed) 0x42 else 0x2C
-            tintPaint.shader = RadialGradient(
-            cx, cy - r * 0.55f, r * 1.15f,
-            intArrayOf((highlightAlpha shl 24) or 0xFFFFFF, 0x00FFFFFF),
-            floatArrayOf(0f, 1f),
-            Shader.TileMode.CLAMP,
-        )
+            if (topLight == null || topLightPressed != pressed) {
+                topLightPressed = pressed
+                topLight = RadialGradient(
+                    cx, cy - r * 0.55f, r * 1.15f,
+                    intArrayOf((highlightAlpha shl 24) or 0xFFFFFF, 0x00FFFFFF),
+                    floatArrayOf(0f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            tintPaint.shader = topLight
             canvas.drawCircle(cx, cy, r, tintPaint)
         }
         tintPaint.shader = null

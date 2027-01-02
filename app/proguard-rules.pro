@@ -5,3 +5,6 @@
 -keep class io.github.offlineglass.hook.ModernHookEntry { public <init>(); *; }
 
 -keep class io.github.offlineglass.hook.adapters.mi_home.HomeRootHost { public static void main(java.lang.String[]); }
+# Entry called by app_process and JNI. Their names must survive R8.
+-keep class io.github.offlineglass.hook.adapters.mi_gallery.GalleryRootHost { public static void main(java.lang.String[]); }
+-keep class io.github.offlineglass.hook.adapters.mi_gallery.GalleryFramePulse { *; }

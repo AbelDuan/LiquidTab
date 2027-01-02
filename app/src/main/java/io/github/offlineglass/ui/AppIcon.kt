@@ -44,7 +44,8 @@ internal fun WarmAppIcons(installedPackages: Set<String>) {
     LaunchedEffect(installedPackages) {
         io.github.offlineglass.targets.AppCatalog.uiTargets.forEach { target ->
             kotlin.coroutines.coroutineContext.ensureActive()
-            if (target.packageName in installedPackages) AppIconCache.load(context, target.packageName)
+            if (target.packageName in installedPackages && AppIconCache.get(target.packageName) == null)
+                AppIconCache.load(context, target.packageName)
         }
     }
 }
@@ -63,7 +64,7 @@ fun AppIcon(packageName: String, displayName: String, modifier: Modifier = Modif
             dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
             blendMode = BlendMode.DstIn)
     }
-    if (packageName == HyperOsApps.route) {
+    if (packageName == HyperOsApps.route || packageName == HyperOsApps.dialogRoute) {
         Image(
             painter = painterResource(R.drawable.ic_xiaomi_hyperos),
             contentDescription = displayName,

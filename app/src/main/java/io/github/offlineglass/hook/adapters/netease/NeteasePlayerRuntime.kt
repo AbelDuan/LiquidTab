@@ -8,10 +8,10 @@ import android.graphics.drawable.*
 import android.os.*
 import android.view.*
 import android.widget.*
-import androidx.core.graphics.drawable.toBitmap
 import io.github.offlineglass.hook.compat.*
 import io.github.offlineglass.hook.*
 import io.github.offlineglass.hook.adapters.setGlasmioContour
+import io.github.offlineglass.hook.adapters.AdapterNavigationSearch
 import io.github.offlineglass.hook.GlassHostLayout.Companion.ROUNDED_RECT_REFRACTION_SHADER
 import io.github.offlineglass.hook.GlassHostLayout.Companion.BLOOM_STROKE_DUAL_SHADER
 import io.github.offlineglass.hook.GlassHostLayout.Companion.PANEL_SHADOW_BLUR_DP
@@ -21,6 +21,10 @@ import kotlin.math.*
 
 internal val GlassHostLayout.neteaseRuntime: NeteasePlayerState
     get() = (appNavigationState as NeteaseNavigationState).playerState
+
+private val playerTiming by lazy {
+    android.util.Log.isLoggable("GlassPerfNetEasePlayer", android.util.Log.DEBUG)
+}
 
 internal fun GlassHostLayout.updateNeteaseHeartbeatState() {
 
@@ -34,7 +38,7 @@ internal fun GlassHostLayout.updateNeteaseHeartbeatState() {
 
             heartbeatTabTextSelected()
 
-        if (active != neteaseRuntime.heartbeatActive || now - neteaseRuntime.lastHeartbeatLogMs > 2500L) {
+        if (playerTiming && (active != neteaseRuntime.heartbeatActive || now - neteaseRuntime.lastHeartbeatLogMs > 2500L)) {
 
             neteaseRuntime.lastHeartbeatLogMs = now
 
@@ -42,7 +46,7 @@ internal fun GlassHostLayout.updateNeteaseHeartbeatState() {
 
                 "GlassPerfNetEasePlayer",
 
-                "heartbeat=$active sel=$selectedIndex bar=$neteaseRuntime.hasNavigationBar",
+                "heartbeat=$active sel=$selectedIndex bar=${neteaseRuntime.hasNavigationBar}",
 
             )
 
@@ -113,13 +117,12 @@ internal fun GlassHostLayout.ancestorSelected(view: View): Boolean {
 
 
 
-internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
+internal fun GlassHostLayout.adjustNeteaseMiniPlayer(source: ViewGroup?) {
 
         if (context.packageName != NETEASE_PACKAGE || width <= 0 || height <= 0) return
 
-        val adjStart = System.nanoTime()
-
-        neteaseRuntime.adjustCount++
+        val measure = playerTiming
+        val adjStart = if (measure) System.nanoTime() else 0L
 
         val now = SystemClock.uptimeMillis()
 
@@ -129,24 +132,24 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
 
 
-        // Pages like MyRecentPlayActivity have no navigation tab bar; the
-
-        // glass surface then hosts only the mini-player capsule. The class scan
-
-        // is a UI-thread tree walk; refresh only on maintenance cadence, never
-
-        // on every PreDraw frame under a scrolling feed.
-
-        if (maintenanceDue) {
-
-            neteaseRuntime.hasNavigationBar = findViewByClassName(
-
-                rootView,
-
-                "com.netease.cloudmusic.theme.ui.NavigationTabLayout",
-
-            ) != null
-
+        // Content extraction stops while the player is absent or covered by
+        // Heartbeat. Its timestamp must not drive navigation discovery then.
+        val state = neteaseRuntime
+        val boundRow = source?.takeIf {
+            it.javaClass.name == NETEASE_NAVIGATION_TAB_LAYOUT_CLASS &&
+                it.isAttachedToWindow && it.rootView === rootView
+        }
+        val windowDue = state.lastMiniPlayerMaintenance == 0L ||
+            now - state.lastMiniPlayerMaintenance >= NETEASE_MINI_PLAYER_MAINTENANCE_INTERVAL_MS ||
+            state.navigationTabView?.isAttachedToWindow == false ||
+            boundRow != null && boundRow !== state.navigationTabView
+        if (windowDue) {
+            state.lastMiniPlayerMaintenance = now
+            state.navigationTabView = boundRow ?: AdapterNavigationSearch.findFirst(rootView) {
+                it.javaClass.name == NETEASE_NAVIGATION_TAB_LAYOUT_CLASS
+            }
+            if (state.hasNavigationBar != (state.navigationTabView != null)) state.lastHeartbeatProbeMs = 0L
+            state.hasNavigationBar = state.navigationTabView != null
         }
 
         // The heartbeat probe must consume the current navigation presence,
@@ -158,14 +161,16 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
         val hidePlayerForHeartbeat = neteaseRuntime.hasNavigationBar &&
             selectedIndex == 0 && neteaseRuntime.heartbeatActive
         if (neteaseRuntime.hasNavigationBar) {
-            if (maintenanceDue || neteaseRuntime.nativeBar?.isAttachedToWindow != true) {
+            if (windowDue || neteaseRuntime.nativeBar?.isAttachedToWindow != true) {
                 fun find(name: String): View? {
-                    val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+                    val id = state.id(resources, name)
                     return if (id != 0) rootView.findViewById(id) else null
                 }
                 neteaseRuntime.nativeBar = find("minPlayerBar")
-                neteaseRuntime.nativeBarContainer = find("minPlayerBarContainer")
-                neteaseRuntime.nativeBarTitle = find("tv_music")
+                if (state.nativeBar != null || windowDue) {
+                    state.nativeBarContainer = find("minPlayerBarContainer")
+                    state.nativeBarTitle = find("tv_music")
+                }
             }
             val nativeBar = neteaseRuntime.nativeBar
             val container = neteaseRuntime.nativeBarContainer
@@ -249,7 +254,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
             for (entryName in NETEASE_MINI_PLAYER_VIEW_NAMES) {
 
-                val id = resources.getIdentifier(entryName, "id", NETEASE_PACKAGE)
+                val id = state.id(resources, entryName)
 
                 if (id == 0) continue
 
@@ -289,7 +294,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
             var disc: View? = null
             var area: View? = null
             for ((key, name) in NETEASE_MINI_PLAYER_CHILD_IDS) {
-                val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+                val id = state.id(resources, name)
                 if (id == 0) continue
                 val child = target.findViewById<View>(id) ?: continue
                 neteaseRuntime.visiblePlayerChildren.add(child)
@@ -391,7 +396,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
             for (name in NETEASE_MINI_PLAYER_NATIVE_BG_IDS) {
 
-                val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+                val id = state.id(resources, name)
 
                 if (id == 0) continue
 
@@ -411,7 +416,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
             for (name in NETEASE_MINI_PLAYER_DECORATION_IDS) {
 
-                val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+                val id = state.id(resources, name)
 
                 if (id == 0) continue
 
@@ -501,7 +506,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
         val probeScene = playerPager == null &&
             (maintenanceDue || neteaseRuntime.playerSceneProbeTarget !== target)
         if (probeScene) {
-            val pagerId = resources.getIdentifier("mainActivityViewPager", "id", NETEASE_PACKAGE)
+            val pagerId = state.id(resources, "mainActivityViewPager")
             playerPager = if (pagerId != 0) rootView.findViewById<View>(pagerId) else null
         }
 
@@ -513,7 +518,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
             for (name in arrayOf("commonViewPager", "pagerListview")) {
 
-                val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+                val id = state.id(resources, name)
 
                 if (id == 0) continue
 
@@ -594,9 +599,8 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
 
 
-        val hostLocation = IntArray(2)
-
-        val playerLocation = IntArray(2)
+        val hostLocation = state.hostLocation
+        val playerLocation = state.playerLocation
 
         getLocationInWindow(hostLocation)
 
@@ -663,7 +667,8 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
         target.getLocationInWindow(playerLocation)
 
-        neteaseRuntime.playerHitRect = RectF(
+        val playerHit = state.playerHitRect ?: RectF().also { state.playerHitRect = it }
+        playerHit.set(
 
             (playerLocation[0] - hostLocation[0]).toFloat(),
 
@@ -711,13 +716,13 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
             (now - neteaseRuntime.lastContentExtractMs >= NETEASE_MINI_PLAYER_MAINTENANCE_INTERVAL_MS)
 
-        val extractStart = System.nanoTime()
+        val extractStart = if (measure) System.nanoTime() else 0L
 
         if (needExtract && root != null) {
 
             extractNeteaseMiniPlayerContent(root)
 
-            updateNeteasePlayerBarGeometry(hostLocation, playerLocation)
+            updateNeteasePlayerBarGeometry(hostLocation)
 
             neteaseRuntime.contentExtractTarget = target
 
@@ -727,11 +732,13 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
         }
 
-        neteaseRuntime.extractNs += System.nanoTime() - extractStart
-
-        neteaseRuntime.adjustNs += System.nanoTime() - adjStart
-
-        logNetAdjIfDue()
+        if (measure) {
+            val end = System.nanoTime()
+            state.adjustCount++
+            state.extractNs += end - extractStart
+            state.adjustNs += end - adjStart
+            logNetAdjIfDue()
+        }
 
     }
 
@@ -757,7 +764,7 @@ internal fun GlassHostLayout.logNetAdjIfDue() {
 
             "adjustFrames=$count avgAdjUs=$avgAdjUs avgExtractUs=$avgExtractUs " +
 
-                "navBar=$neteaseRuntime.hasNavigationBar barVis=$barVisibilityTarget anim=$barVisibilityAnimating",
+                "navBar=${neteaseRuntime.hasNavigationBar} barVis=$barVisibilityTarget anim=$barVisibilityAnimating",
 
         )
 
@@ -1065,11 +1072,11 @@ internal fun GlassHostLayout.installNeteaseDrawerButtonTrigger() {
 
         val root = rootView as? ViewGroup ?: return
 
-        val buttonId = resources.getIdentifier("menu_icon_container", "id", NETEASE_PACKAGE)
+        val buttonId = neteaseRuntime.id(resources, "menu_icon_container")
 
             .takeIf { it != 0 }
 
-            ?: resources.getIdentifier("menu_icon", "id", NETEASE_PACKAGE)
+            ?: neteaseRuntime.id(resources, "menu_icon")
 
         if (buttonId == 0) return
 
@@ -1143,7 +1150,7 @@ internal fun GlassHostLayout.isNeteaseSideDrawerOpen(): Boolean {
 
             // lets isDrawerOpen(child) report the state without tree scans.
 
-            val drawerId = resources.getIdentifier("mainActivityContainer", "id", NETEASE_PACKAGE)
+            val drawerId = neteaseRuntime.id(resources, "mainActivityContainer")
 
             drawer = if (drawerId != 0) root.findViewById<ViewGroup>(drawerId) else null
 
@@ -1159,13 +1166,7 @@ internal fun GlassHostLayout.isNeteaseSideDrawerOpen(): Boolean {
 
         val group = drawer ?: return SystemClock.uptimeMillis() < neteaseRuntime.drawerOpeningUntil
 
-        val method = group.javaClass.methods.firstOrNull {
-
-            it.name == "isDrawerOpen" && it.parameterTypes.size == 1 &&
-
-                View::class.java.isAssignableFrom(it.parameterTypes[0])
-
-        }
+        val method = neteaseRuntime.drawerQuery(group)
 
         var hasDrawerChild = false
 
@@ -1173,11 +1174,7 @@ internal fun GlassHostLayout.isNeteaseSideDrawerOpen(): Boolean {
 
             val child = group.getChildAt(index)
 
-            val gravity = runCatching {
-
-                child.layoutParams.javaClass.getField("gravity").getInt(child.layoutParams)
-
-            }.getOrDefault(0)
+            val gravity = neteaseRuntime.gravity(child.layoutParams)
 
             if (gravity == 0) continue
 
@@ -1293,7 +1290,7 @@ internal fun GlassHostLayout.suppressNeteaseVipBanner(root: ViewGroup, miniPlaye
 
         fun find(name: String): View? {
 
-            val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+            val id = neteaseRuntime.id(resources, name)
 
             return if (id == 0) null else root.findViewById(id)
 
@@ -1409,7 +1406,7 @@ internal fun GlassHostLayout.extractNeteaseMiniPlayerContent(root: ViewGroup) {
 
         fun find(name: String): View? {
 
-            val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+            val id = neteaseRuntime.id(resources, name)
 
             if (id == 0) return null
 
@@ -1521,8 +1518,6 @@ internal fun GlassHostLayout.updateNeteasePlayerBarGeometry(
 
         hostLocation: IntArray,
 
-        playerLocation: IntArray,
-
     ) {
 
         // Only the per-control hit rects are needed for precise button dispatch.
@@ -1533,37 +1528,25 @@ internal fun GlassHostLayout.updateNeteasePlayerBarGeometry(
 
         // top of the mini player's own background drawable.
 
-        val rects = HashMap<String, RectF>()
+        val rects = neteaseRuntime.playerContentRects
+        val loc = neteaseRuntime.controlLocation
 
         for ((key, name) in NETEASE_MINI_PLAYER_CHILD_IDS) {
 
-            val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
-
-            if (id == 0) continue
-
-            rootView?.findViewById<View>(id)?.let { v ->
-
-                if (v.visibility == View.GONE) return@let
-
-                val loc = IntArray(2).also(v::getLocationInWindow)
-
-                rects[key] = RectF(
-
-                    (loc[0] - hostLocation[0]).toFloat(),
-
-                    (loc[1] - hostLocation[1]).toFloat(),
-
-                    (loc[0] - hostLocation[0] + v.width).toFloat(),
-
-                    (loc[1] - hostLocation[1] + v.height).toFloat(),
-
-                )
-
+            val id = neteaseRuntime.id(resources, name)
+            val view = if (id != 0) rootView.findViewById<View>(id) else null
+            if (view == null || view.visibility == View.GONE) {
+                rects.remove(key)
+                continue
             }
-
+            view.getLocationInWindow(loc)
+            val left = (loc[0] - hostLocation[0]).toFloat()
+            val top = (loc[1] - hostLocation[1]).toFloat()
+            // A gesture retains its down-time coordinate space until UP/CANCEL.
+            val rect = rects[key]?.takeUnless { it === neteaseRuntime.playerTouchRect }
+                ?: RectF().also { rects[key] = it }
+            rect.set(left, top, left + view.width, top + view.height)
         }
-
-        if (rects != neteaseRuntime.playerContentRects) neteaseRuntime.playerContentRects = rects
 
     }
 
@@ -1591,17 +1574,7 @@ internal fun GlassHostLayout.updateNeteaseClipPaths() {
 
         val navHeight = (height - barTop).coerceAtLeast(1f)
 
-        val player = neteaseRuntime.playerBarRect
-
-        val geometrySignature = "$width/$height/$barTop/$neteaseRuntime.hasNavigationBar/" +
-
-            "${player?.left}/${player?.top}/${player?.right}/${player?.bottom}/" +
-
-            "${config.cornerRadiusPercent}"
-
-        if (geometrySignature == neteaseRuntime.clipGeometrySignature) return
-
-        neteaseRuntime.clipGeometrySignature = geometrySignature
+        if (!neteaseRuntime.clipChanged(width, height, barTop, config.cornerRadiusPercent)) return
 
         if (neteaseRuntime.hasNavigationBar) {
 
@@ -2221,7 +2194,7 @@ internal fun GlassHostLayout.suppressNativeNeteaseBottomChrome(source: ViewGroup
 
         for (name in NETEASE_BOTTOM_DECORATION_IDS) {
 
-            val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
+            val id = neteaseRuntime.id(resources, name)
 
             if (id == 0) continue
 

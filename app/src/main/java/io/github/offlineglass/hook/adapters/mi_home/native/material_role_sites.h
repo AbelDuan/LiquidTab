@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "payload/widget_floating_sites.h"
+#include "payload/widget_animation_radius.h"
 inline constexpr unsigned home_material_primitive_fields[]={7,15,23,43,51,59,67,79,87,95,103,115,123,131,139,147,155,167,175,187,195,203,211,219,227,235,243};
 
 struct HomeMaterialRoleSites {
@@ -15,7 +16,7 @@ struct HomeMaterialRoleSites {
  struct WidgetOwners {
   unsigned maml_widget=0,maml_state=0,containers[3]{},model_fields[2]{};
   explicit operator bool() const {
-   return maml_widget&&maml_state&&containers[0]&&containers[1]&&containers[2];
+   return (maml_widget&&maml_state)||containers[0]||containers[1]||containers[2];
   }
  } widget_owners;
  struct WidgetGrid { unsigned span_x=0,span_y=0,miui_model=0,gadget_model=0; } widget_grid;
@@ -35,6 +36,7 @@ struct HomeMaterialRoleSites {
   uintptr_t live_callers[4]{};
  } widget_stack_background;
  HomeWidgetFloatingSites widget_floating;
+ HomeWidgetAnimationRadius widget_animation_radius;
  struct WidgetDecoration {
   uintptr_t route=0;
   uintptr_t inflate_begin=0,inflate_end=0,image_begin=0,image_end=0;
@@ -48,6 +50,11 @@ struct HomeMaterialRoleSites {
  uintptr_t step_background_setter=0;
  struct CalendarTint {
   uintptr_t route=0;
+  // Nonzero only when the luminance calculation is outlined. The list
+  // and index belong to the verified caller, the color to the callee.
+  uintptr_t caller_return=0;
+  unsigned caller_distance=0;
+  int argument_spill=0;
   unsigned transparent_pool=0;
   int list_spill=0,index_spill=0,color_spill=0;
   unsigned group_first=0,group_count=0,children=0,list_length=0,list_data=0,array_start=0;
@@ -55,6 +62,13 @@ struct HomeMaterialRoleSites {
   struct ChildWrapper { unsigned cid,field; } wrappers[12]{};
   unsigned wrapper_count=0;
   unsigned color_channels[4]{};
+  template<class Read> uintptr_t list_frame(uintptr_t frame,uintptr_t image,Read read) const {
+   if(!caller_return)return frame;
+   if(!frame||read(frame,8)!=image+caller_return)return 0;
+   const auto parent=read(frame,0);
+   if(parent<=frame||parent-frame!=caller_distance||read(parent,index_spill)!=read(frame,argument_spill))return 0;
+   return parent;
+  }
  } calendar_tint;
  struct ClockWidget {
   unsigned gadget_widget=0,gadget_state=0;

@@ -72,7 +72,7 @@ internal class TaobaoPagePreview(private val host: GlassHostLayout) {
     }
 
     fun finish() {
-        if (target >= 0 && dispatched > 0L) runCatching {
+        if (target >= 0 && dispatched > 0L && android.util.Log.isLoggable("LiquidTabTab", android.util.Log.DEBUG)) runCatching {
             val folder = host.context.getExternalFilesDir(null) ?: return@runCatching
             java.io.File(folder, "liquidtab-tab-transition.json").writeText(org.json.JSONObject()
                 .put("pid", android.os.Process.myPid()).put("target", target)

@@ -28,6 +28,8 @@ internal class FacebookNavigationState(private val host: GlassHostLayout) : AppN
     private var reportedInput = false
     private var reportedOutput = false
     private var nextProbe = 0L
+    private var missedRow = java.lang.ref.WeakReference<ViewGroup>(null)
+    private var missedInsets: WindowInsets? = null
     private var lastSelected = -1
     private val pages = List(6) { FeedCollapsePage(it) }
     private var lastInsets: WindowInsets? = null
@@ -62,11 +64,21 @@ internal class FacebookNavigationState(private val host: GlassHostLayout) : AppN
             if (it.current(source)) return it
             release()
         }
-        if (source == null || !source.isAttachedToWindow || !host.config.enabled) return null
+        if (source == null || !source.isAttachedToWindow || !host.config.enabled ||
+            !source.isShown || source.childCount != 6 || source.height <= 0 || source.width <= 0 ||
+            source.getChildAt(0).height <= 0) {
+            nextProbe = 0L
+            return null
+        }
         val now = SystemClock.uptimeMillis()
-        if (now < nextProbe) return null
-        nextProbe = now + 200L
-        val verified = FacebookTabs.resolve(source) ?: return null
+        if (now < nextProbe && missedRow.get() === source && missedInsets == source.rootWindowInsets) return null
+        val verified = FacebookTabs.resolve(source) ?: run {
+            if (missedRow.get() !== source) missedRow = java.lang.ref.WeakReference(source)
+            missedInsets = source.rootWindowInsets
+            nextProbe = now + 200L
+            return null
+        }
+        missedInsets = null
         tabs = verified
         artwork = FacebookArtwork.resolve(verified.cells)
         nextProbe = 0L
@@ -105,7 +117,7 @@ internal class FacebookNavigationState(private val host: GlassHostLayout) : AppN
 
     override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?): Boolean {
         val current = bind(host.navigationSource) ?: return false
-        return current.mainPageVisible() && (host.config.feedScrollCollapse || current.nativeBarVisible())
+        return current.mainPageVisible(requireNativeBar = !host.config.feedScrollCollapse)
     }
 
     override fun feedCollapsePage(host: GlassHostLayout): FeedCollapsePage? {
@@ -116,7 +128,8 @@ internal class FacebookNavigationState(private val host: GlassHostLayout) : AppN
 
     override fun feedCollapseGestureScene(): View? = tabs?.pager
 
-    override fun requestVideoBackdrop(host: View, pageAllowed: Boolean) {
+    override fun requestVideoBackdrop(host: GlassHostLayout) {
+        val pageAllowed = host.currentPageAllowsNavigation()
         val current = tabs
         if (!reportedInput && io.github.offlineglass.BuildConfig.DEBUG) {
             android.util.Log.d("LiquidTabFacebook", "Glass input page=$pageAllowed bound=${current != null} focus=${host.hasWindowFocus()}")
@@ -198,6 +211,8 @@ internal class FacebookNavigationState(private val host: GlassHostLayout) : AppN
     }
 
     private fun release() {
+        missedInsets = null
+        missedRow.clear()
         lastInsets = null
         video?.close()
         video = null

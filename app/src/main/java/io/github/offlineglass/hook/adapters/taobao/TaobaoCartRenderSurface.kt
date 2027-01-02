@@ -8,12 +8,32 @@ import java.lang.ref.WeakReference
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 
-/** Bind only the engine below the already-owned cart root. The native conversion
- * owns renderer attachment, first-frame handoff and surface cleanup. */
-internal object TaobaoCartRenderSurface {
+internal val TaobaoCartRenderSurface = TaobaoEngineSurface()
+
+/** One binding per scene. The engine owns renderer attachment and first-frame handoff. */
+internal class TaobaoEngineSurface {
     private data class FrameTarget(val root: WeakReference<View>, val callback: () -> Unit)
-    private val targets = java.util.WeakHashMap<Any, FrameTarget>()
-    private val hooked = java.util.WeakHashMap<Class<*>, Boolean>()
+    private companion object {
+        val targets = java.util.WeakHashMap<Any, FrameTarget>()
+        val hooked = java.util.WeakHashMap<Class<*>, Boolean>()
+    }
+    private var listenerKey = WeakReference<Any>(null)
+    private var registered: FrameTarget? = null
+
+    fun release() {
+        listenerKey.get()?.let { if (targets[it] === registered) targets.remove(it) }
+        registered = null
+        listenerKey.clear()
+        observed.clear()
+        pendingRoot.clear()
+        retryAt = 0L
+    }
+
+    fun texture(root: View): TextureView? {
+        val view = observed.get() ?: return null
+        return view.takeIf { it.isAvailable && it.isShown && it.isAttachedToWindow &&
+            it.parent === root && it.surfaceTextureListener?.let { key -> targets[key]?.root?.get() } === root }
+    }
 
     private var pendingRoot = WeakReference<View>(null)
     private var observed = WeakReference<TextureView>(null)
@@ -40,17 +60,19 @@ internal object TaobaoCartRenderSurface {
             })
             hooked[type] = true
         }
-        targets[listener] = FrameTarget(WeakReference(root), onFrame)
+        listenerKey = WeakReference(listener)
+        registered = FrameTarget(WeakReference(root), onFrame).also { targets[listener] = it }
         observed = WeakReference(texture)
         retryAt = 0L
     }
 
     fun attach(root: View, onFrame: () -> Unit) {
+        release()
         val reference = WeakReference(root)
         pendingRoot = reference
         retryAt = android.os.SystemClock.uptimeMillis() + 300L
         root.post {
-            if (pendingRoot !== reference) return@post
+            if (pendingRoot !== reference || !root.isShown) return@post
             val current = reference.get()?.takeIf { it.isAttachedToWindow } ?: return@post
             runCatching {
                 val candidates = ArrayList<ViewGroup>()
@@ -83,7 +105,7 @@ internal object TaobaoCartRenderSurface {
                     .filterIsInstance<TextureView>().single()
                 observe(texture, current, onFrame)
             }.onFailure {
-                android.util.Log.e("LiquidTabCart", "Cart texture contract failed", it)
+                retryAt = android.os.SystemClock.uptimeMillis() + 5_000L
             }
         }
     }

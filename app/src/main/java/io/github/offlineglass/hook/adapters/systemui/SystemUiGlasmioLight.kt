@@ -55,6 +55,7 @@ internal class SystemUiGlasmioLight(private val coverage: SystemUiEdgeCoverage =
     private var generation = -1
     private var lastGain = -1f
     private var lastHairline = 0f
+    private var lastShade = false
     private var lastDensity = 0f
     private var lastDark = false
     private var lastKind = -1
@@ -65,7 +66,7 @@ internal class SystemUiGlasmioLight(private val coverage: SystemUiEdgeCoverage =
 
     fun draw(canvas: Canvas, path: Path, width: Int, height: Int, radius: Float, bottom: Float,
         smoothing: Float, circle: Boolean, density: Float, dark: Boolean, gain: Float,
-        hairline: Float = 0f) {
+        hairline: Float = 0f, shade: Boolean = false) {
         val shader = program ?: return
         if ((gain <= 0f && hairline <= 0f) || density <= 0f || path.isEmpty) return
         val kind = when {
@@ -85,6 +86,10 @@ internal class SystemUiGlasmioLight(private val coverage: SystemUiEdgeCoverage =
             lastBottom = bottom
             lastKind = kind
             generation = path.generationId
+        }
+        if (lastDensity == 0f || lastShade != shade) {
+            shader.setFloatUniform("shade", if (shade) 1f else 0f)
+            lastShade = shade
         }
         if (lastDensity != density || lastDark != dark || lastGain != gain || lastHairline != hairline) {
             shader.setFloatUniform("light", density, if (dark) 1f else 0f, gain, hairline)
@@ -107,6 +112,7 @@ internal class SystemUiGlasmioLight(private val coverage: SystemUiEdgeCoverage =
             uniform float2 extent;
             uniform float3 geometry;
             uniform float4 light;
+            uniform float shade;
             uniform float4 planes[${SystemUiEdgeCoverage.COUNT}];
 
             float3 lightField(float2 p) {
@@ -125,8 +131,31 @@ internal class SystemUiGlasmioLight(private val coverage: SystemUiEdgeCoverage =
                 }
                 return float3(best.x, best.yz * float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0));
             }
+            // Map Glasmio's exterior stroke inside the final shade clip.
+            // Keep the narrow directional band, with ~24/255 at the side
+            // of a mid-gray face, without reading back the live backdrop.
+            float4 shadeRim(float3 field, float dp, float night, float gain, float progress) {
+                if (field.x <= -8.0 * dp) return float4(0.0);
+                float3 inset = float3(field.x + 0.5333333333 * dp, field.yz);
+                float threshold = mix(-0.27563736, 0.25881905, night);
+                float side = nativeGlassStrokeKeyFill(inset, dp, 1.0, threshold);
+                float ink = min(1.0, 0.81 * side);
+                // Share the desktop crest with the stroke. Retain the wider
+                // CASDF falloff without adding both highlights at the crest.
+                float strip = 1.0 - nativeGlassShapeCoverage(inset, 1.0);
+                float crest = (1.0 - field.y * field.y) * strip;
+                float lobe = nativeCasdfHighlightCoverage(field.x, field.yz, dp, 0.0, 0.75);
+                // Lift the shoulders as well as the peak. Roll off the last
+                // 12% smoothly so a strong highlight retains its gradient.
+                // gain already includes progress; keep the fade linear.
+                float energy = 1.05 * max(crest, lobe) * gain;
+                float excess = max(energy - 0.88 * progress, 0.0);
+                float spec = energy - excess * excess / max(0.12 * progress + excess, 0.000001);
+                return float4(float3(spec), spec + (progress - spec) * ink);
+            }
             half4 main(float2 xy) {
                 float3 field = lightField(xy - extent);
+                if (shade > 0.5) return half4(shadeRim(field, light.x, light.y, light.z, light.w));
                 if (light.w > 0.0) return half4(systemUiGlassRim(field, light.x, light.y, light.z, light.w));
                 return half4(systemUiGlasmioHighlight(field, light.x, light.y, light.z));
             }

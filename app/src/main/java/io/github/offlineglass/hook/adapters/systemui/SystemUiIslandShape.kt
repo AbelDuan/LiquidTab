@@ -15,8 +15,6 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
-import io.github.offlineglass.hook.setBottomBarSquircle
-import java.util.IdentityHashMap
 import java.util.WeakHashMap
 
 /** Paints the settled collapsed island without taking ownership of a native outline provider. */
@@ -24,10 +22,8 @@ internal object SystemUiIslandShape {
     private val main = Handler(Looper.getMainLooper())
     private val plugins = mutableMapOf<ClassLoader, PluginBinding?>()
     private val backgrounds = WeakHashMap<View, Background>()
-    private val clippedDraws = IdentityHashMap<XC_MethodHook.MethodHookParam, Int>()
-    private var childClipMethod: java.lang.reflect.Method? = null
-    private var childClipHook: XC_MethodHook.Unhook? = null
     private var continuous = false
+    val clipsChildren get() = continuous
     private var alwaysStroke = false
 
     fun configure(continuous: Boolean, alwaysStroke: Boolean) {
@@ -38,7 +34,6 @@ internal object SystemUiIslandShape {
         if (this.continuous == continuous && this.alwaysStroke == alwaysStroke) return
         this.continuous = continuous
         this.alwaysStroke = alwaysStroke
-        updateChildClipHook()
         backgrounds.keys.toList().forEach { it.invalidate() }
     }
 
@@ -48,8 +43,6 @@ internal object SystemUiIslandShape {
         val lifecycle = Class.forName("com.android.systemui.plugins.PluginLifecycleManager", false, loader)
         val load = SystemUiMemberContract.unique(owner, "onPluginLoaded", Void.TYPE, plugin, Context::class.java, lifecycle)
         val unload = SystemUiMemberContract.unique(owner, "onPluginUnloaded", Void.TYPE, plugin, lifecycle)
-        val drawChild = ViewGroup::class.java.getDeclaredMethod("drawChild", Canvas::class.java,
-            View::class.java, Long::class.javaPrimitiveType)
         val handles = mutableListOf<XC_MethodHook.Unhook>()
         try {
             handles += XposedBridge.hookMethod(load, object : XC_MethodHook() {
@@ -68,55 +61,35 @@ internal object SystemUiIslandShape {
                     else main.post { unloadPlugin(actual) }
                 }
             })
-            childClipMethod = drawChild
-            updateChildClipHook()
         } catch (error: Throwable) {
             handles.forEach { it.unhook() }
             throw error
         }
     }
 
-    private fun updateChildClipHook() {
-        if (!continuous || plugins.values.none { it != null }) {
-            childClipHook?.unhook()
-            childClipHook = null
-            return
+    // The shared child draw hook owns the save count on its stack. Nested
+    // draws and failing native draws cannot leak a clip to the next sibling.
+    fun beginChildClip(layer: ViewGroup, child: View, canvas: Canvas): Int {
+        if (!continuous || Looper.myLooper() !== Looper.getMainLooper()) return 0
+        val surface = backgrounds[layer] ?: return 0
+        val binding = plugins[layer.javaClass.classLoader] ?: return 0
+        try {
+            if (!binding.isSettledCollapsed(child) || !binding.readBounds(layer, surface)) return 0
+            val radius = binding.radius(layer)
+            if (radius <= 0f) return 0
+            val path = surface.contentPath(radius)
+            val save = canvas.save()
+            try {
+                canvas.clipPath(path)
+                return save
+            } catch (error: Throwable) {
+                canvas.restoreToCount(save)
+                throw error
+            }
+        } catch (error: Throwable) {
+            SystemUiGlass.diagnostic("island collapsed clip: ${error.javaClass.simpleName}")
+            return 0
         }
-        if (childClipHook != null) return
-        val method = childClipMethod ?: return
-        childClipHook = runCatching {
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                override fun beforeHookedMethod(p: MethodHookParam) {
-                    if (!continuous || Looper.myLooper() != Looper.getMainLooper()) return
-                    val layer = p.thisObject as? View ?: return
-                    val surface = backgrounds[layer] ?: return
-                    val child = p.args[1] as? View ?: return
-                    val binding = plugins[layer.javaClass.classLoader] ?: return
-                    val canvas = p.args[0] as? Canvas ?: return
-                    runCatching {
-                        if (!binding.isSettledCollapsed(child) || !binding.readBounds(layer, surface)) return
-                        val radius = binding.radius(layer)
-                        if (radius <= 0f) return
-                        val path = surface.contentPath(radius)
-                        val save = canvas.save()
-                        try {
-                            canvas.clipPath(path)
-                            clippedDraws[p] = save
-                        } catch (error: Throwable) {
-                            canvas.restoreToCount(save)
-                            throw error
-                        }
-                    }.onFailure { SystemUiGlass.diagnostic("island collapsed clip: ${it.javaClass.simpleName}") }
-                }
-
-                override fun afterHookedMethod(p: MethodHookParam) {
-                    val save = clippedDraws.remove(p) ?: return
-                    (p.args[0] as Canvas).restoreToCount(save)
-                }
-            })
-        }.onFailure {
-            SystemUiGlass.diagnostic("island clip hook: ${it.javaClass.simpleName}")
-        }.getOrNull()
     }
 
     fun contentOwner(view: View): View? {
@@ -141,7 +114,6 @@ internal object SystemUiIslandShape {
             val binding = PluginBinding(loader, context)
             binding.install()
             plugins[loader] = binding
-            updateChildClipHook()
             SystemUiGlass.diagnostic("island shape: native collapsed draw contracts installed")
         }.onFailure {
             SystemUiGlass.diagnostic("island shape unavailable: ${it.javaClass.simpleName}: ${it.message}")
@@ -151,7 +123,6 @@ internal object SystemUiIslandShape {
     private fun unloadPlugin(loader: ClassLoader) {
         SystemUiIslandExpanded.unload(loader)
         plugins.remove(loader)?.unhook()
-        updateChildClipHook()
         backgrounds.keys.filter { it.javaClass.classLoader === loader }.forEach {
             backgrounds.remove(it)
             it.invalidate()
@@ -381,7 +352,8 @@ internal object SystemUiIslandShape {
         fun path(rect: RectF, radius: Float, continuous: Boolean): Path {
             if (rect == previous && radius == this.radius && continuous == this.continuous) return path
             if (continuous) {
-                path.setBottomBarSquircle(rect, radius, -1f, useSharedCache = false)
+                SystemUiGlasmioCurve.setContour(path, rect.width(), rect.height(), radius)
+                path.offset(rect.left, rect.top)
             } else {
                 path.rewind()
                 path.addRoundRect(rect, radius, radius, Path.Direction.CW)

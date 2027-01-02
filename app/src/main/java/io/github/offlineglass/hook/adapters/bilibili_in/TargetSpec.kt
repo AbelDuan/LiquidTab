@@ -20,8 +20,7 @@ internal val targetSpec: TargetSpec = TargetSpec("bilibili_in", "com.bilibili.ap
             entryLabels = listOf("首页", "关注", "消息", "我的"),
             defaultAccentColor = 0xFFFB7299.toInt(),
             processHookInstaller = { context, loader ->
-                if (!io.github.offlineglass.BuildConfig.BETA_BUILD &&
-                    android.app.Application.getProcessName() == BilibiliInAdapter.PACKAGE_NAME) {
+                if (android.app.Application.getProcessName() == BilibiliInAdapter.PACKAGE_NAME) {
                     BilibiliInCommentHooks.prepare(context, loader)
                 }
             })

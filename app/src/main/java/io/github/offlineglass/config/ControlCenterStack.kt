@@ -36,10 +36,14 @@ internal data class ControlCenterStack(val key: String, val members: List<Member
         val unit = (width - gap * 3).coerceAtLeast(4) / 4f
         val pitch = unit + gap
         fun extent(span: Int) = (span * pitch - gap).roundToInt()
-        val cells = secondaryCells()
-        return DetailLayout(extent(cells.maxOfOrNull { it.row + it.height } ?: 1),
-            cells.map { DetailBounds((it.column * pitch).roundToInt(), (it.row * pitch).roundToInt(),
-                extent(it.width), extent(it.height)) })
+        // A half-pixel pitch can round both the origin and size up. Anchor
+        // the right column to the edge and measure the real last row bottom.
+        val bounds = secondaryCells().map { cell ->
+            val w = extent(cell.width)
+            val left = if (cell.column == 0) 0 else (width - w).coerceAtLeast(0)
+            DetailBounds(left, (cell.row * pitch).roundToInt(), w, extent(cell.height))
+        }
+        return DetailLayout(bounds.maxOfOrNull { it.y + it.height } ?: extent(1), bounds)
     }
 
     fun moveMember(key: String, to: Int): ControlCenterStack {

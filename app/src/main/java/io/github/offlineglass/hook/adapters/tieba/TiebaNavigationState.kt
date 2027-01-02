@@ -56,9 +56,17 @@ internal class TiebaNavigationState(private val glassHost: GlassHostLayout) : Ap
     override fun includeNavigationInIndicatorScene(surfaceActive: Boolean): Boolean =
         navigationOpticalMixEnabled()
 
-    override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> =
-        (0 until hostIndex).map(content::getChildAt)
-            .filterNot { it is AdapterOwnedOverlay || it is GlassHostLayout }
+    private val sceneChildren = ArrayList<View>()
+    override fun onHostDetached() = sceneChildren.clear()
+
+    override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> {
+        sceneChildren.clear()
+        for (i in 0 until hostIndex) {
+            val child = content.getChildAt(i)
+            if (child !is AdapterOwnedOverlay && child !is GlassHostLayout) sceneChildren += child
+        }
+        return sceneChildren
+    }
 
     override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
         if (frame.glasmio) {
@@ -137,12 +145,7 @@ internal class TiebaNavigationState(private val glassHost: GlassHostLayout) : Ap
         if (now - lastProbeAt >= 240L) {
             lastProbeAt = now
             updatePublishArtwork(source)
-            recommendControl = replaceControl(recommendControl,
-                findLabel(root) { text -> RECOMMEND_LABELS.any(text::contains) }
-                    ?.let { findBottomControl(it, root, glassHost.resources.displayMetrics.density) })
-            liveSearchControl = replaceControl(liveSearchControl,
-                findLabel(root) { text -> LIVE_SEARCH_LABELS.any(text::contains) }
-                    ?.let { findBottomControl(it, root, glassHost.resources.displayMetrics.density) })
+            probeBottomControls(root, glassHost.resources.displayMetrics.density)
         }
         liftControl(glassHost, recommendControl); liftControl(glassHost, liveSearchControl)
         clearBottomBlock(glassHost, root, now)
@@ -150,6 +153,7 @@ internal class TiebaNavigationState(private val glassHost: GlassHostLayout) : Ap
 
     override fun dispose() {
         wasFeedCollapsed = false
+        sceneChildren.clear()
         snapshotRow = IntArray(0)
         bottomGradient.clear()
         feedBottomInsets.restore()
@@ -250,31 +254,54 @@ internal class TiebaNavigationState(private val glassHost: GlassHostLayout) : Ap
         canvas.drawLine(x, y - arm, x, y + arm, publishPaint)
     }
 
-    private fun findLabel(root: ViewGroup, matches: (String) -> Boolean): View? {
-        val queue = ArrayDeque<Pair<View, Int>>(); queue += root to 0
-        var visited = 0
-        while (queue.isNotEmpty() && visited++ < 4096) {
-            val (view, depth) = queue.removeFirst()
-            if (view.visibility != View.VISIBLE || view.alpha <= .01f) continue
-            val text = (view as? android.widget.TextView)?.text?.toString().orEmpty()
-            val description = view.contentDescription?.toString().orEmpty()
-            if ((text.isNotEmpty() && matches(text)) || (description.isNotEmpty() && matches(description))) return view
-            if (view is ViewGroup && depth < 32) for (index in 0 until view.childCount) queue += view.getChildAt(index) to depth + 1
+    // Both labels use the same breadth-first scan. Keep the original first
+    // match per label, visit order, depth and total node budget.
+    private fun probeBottomControls(root: ViewGroup, density: Float) {
+        val queue = ArrayDeque<View>()
+        queue += root
+        var recommendation: View? = null
+        var liveSearch: View? = null
+        var remaining = 4096
+        scan@ for (depth in 0..32) {
+            if (queue.isEmpty()) break
+            val count = queue.size
+            for (index in 0 until count) {
+                if (remaining-- <= 0) break@scan
+                val view = queue.removeFirst()
+                if (view.visibility != View.VISIBLE || view.alpha <= .01f) continue
+                val text = (view as? android.widget.TextView)?.text?.toString().orEmpty()
+                val description = view.contentDescription?.toString().orEmpty()
+                if (text.isNotEmpty() || description.isNotEmpty()) {
+                    if (recommendation == null && RECOMMEND_LABELS.any { text.contains(it) || description.contains(it) })
+                        recommendation = view
+                    if (liveSearch == null && LIVE_SEARCH_LABELS.any { text.contains(it) || description.contains(it) })
+                        liveSearch = view
+                    if (recommendation != null && liveSearch != null) break@scan
+                }
+                if (view is ViewGroup && depth < 32) {
+                    val limit = minOf(view.childCount, remaining - queue.size)
+                    for (child in 0 until limit) queue += view.getChildAt(child)
+                }
+            }
         }
-        return null
+        recommendControl = replaceControl(recommendControl, recommendation?.let { findBottomControl(it, root, density) })
+        liveSearchControl = replaceControl(liveSearchControl, liveSearch?.let { findBottomControl(it, root, density) })
     }
 
+    private val controlLocation = IntArray(2)
+    private val controlBounds = Rect()
+
     private fun findBottomControl(label: View, root: ViewGroup, density: Float): View? {
-        val rootLocation = IntArray(2).also(root::getLocationInWindow)
-        val minimumBottom = rootLocation[1] + root.height - 360f * density
+        root.getLocationInWindow(controlLocation)
+        val minimumBottom = controlLocation[1] + root.height - 360f * density
         val maximumHeight = (120f * density).toInt()
         var current: View? = label; var best: View? = null
         repeat(8) {
             val candidate = current ?: return@repeat
             if (candidate === root) return@repeat
-            val location = IntArray(2).also(candidate::getLocationInWindow)
+            candidate.getLocationInWindow(controlLocation)
             if (candidate.visibility == View.VISIBLE && candidate.alpha > .01f &&
-                location[1] + candidate.height >= minimumBottom &&
+                controlLocation[1] + candidate.height >= minimumBottom &&
                 candidate.width in 1..(root.width * .96f).toInt() && candidate.height in 1..maximumHeight) {
                 if (candidate.isClickable || candidate.hasOnClickListeners()) return candidate
                 if (candidate === label || candidate.background != null) best = candidate
@@ -291,10 +318,10 @@ internal class TiebaNavigationState(private val glassHost: GlassHostLayout) : Ap
 
     private fun liftControl(host: GlassHostLayout, target: View?) {
         if (target == null || !target.isAttachedToWindow || target.visibility != View.VISIBLE) return
-        val hostRect = Rect(); if (!host.getGlobalVisibleRect(hostRect)) return
+        val hostRect = controlBounds; if (!host.getGlobalVisibleRect(hostRect)) return
         val base = baseTranslations.getOrPut(target) { target.translationY }
-        val location = IntArray(2).also(target::getLocationInWindow)
-        val naturalBottom = location[1] + target.height - (target.translationY - base)
+        target.getLocationInWindow(controlLocation)
+        val naturalBottom = controlLocation[1] + target.height - (target.translationY - base)
         val desired = base + minOf(0f, hostRect.top - globalGlassBottomGapPx(host) - naturalBottom)
         if (abs(target.translationY - desired) > .5f) target.translationY = desired
     }
@@ -304,12 +331,12 @@ internal class TiebaNavigationState(private val glassHost: GlassHostLayout) : Ap
         lastBlockScanAt = now
         val hostRect = Rect(); if (!host.getGlobalVisibleRect(hostRect)) return
         val density = host.resources.displayMetrics.density
+        val rect = Rect()
         val stack = ArrayDeque<View>(); stack += root; var visited = 0
         while (stack.isNotEmpty() && visited++ < 3072) {
             val view = stack.removeLast()
             if (view === host || view.visibility != View.VISIBLE) continue
             if (view is ViewGroup) {
-                val rect = Rect()
                 if (view.getGlobalVisibleRect(rect) && rect.width() >= root.width - (144f * density).toInt() &&
                     rect.top >= hostRect.bottom - (48f * density).toInt() &&
                     rect.top < hostRect.bottom + (640f * density).toInt() &&

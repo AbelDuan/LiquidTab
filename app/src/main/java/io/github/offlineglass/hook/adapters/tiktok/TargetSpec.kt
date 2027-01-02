@@ -14,5 +14,4 @@ internal val targetSpec = TargetSpec("tiktok", "com.zhiliaoapp.musically", "TikT
     glassAccentColor = 0xFFFE2C55.toInt(),
     sceneVisibilityAnimation = true,
     installUiHooks = true,
-    hooksAllProcesses = true,
 )

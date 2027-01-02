@@ -8,7 +8,6 @@ import androidx.compose.ui.graphics.asAndroidPath
 import android.view.View
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.BloomTiltTracker
-import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.setBottomBarSquircle
 import io.github.offlineglass.rendering.ContinuousControlOptics
 import io.github.offlineglass.rendering.NativeBackdropBlur
@@ -26,9 +25,13 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
     }
     private val halo=XReplyHalo(anchor,bridge)
     private val glasmio = io.github.offlineglass.hook.glasmio.GlasmioControls()
+    private val hairline by lazy(LazyThreadSafetyMode.NONE) { XReplyHairline() }
     private var exteriorVisible=false
     private var sample=RenderNode("LiquidTab-X-reply-glass-front")
     private var staging=RenderNode("LiquidTab-X-reply-glass-staging")
+    private val output=RenderNode("LiquidTab-X-reply-material")
+    private var outputDark=false
+    private var refreshes=0L
     private var sampleWidth=0f
     private var sampleHeight=0f
     private var samplePadding=0f
@@ -51,13 +54,33 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
     }
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
     val contour=Path()
-    private var geometry=""
+    private var contourSize=Long.MIN_VALUE
+    private var contourRadius=0f
+    private var contourDensity=0f
+    private var contourKey=""
     private var usingGlass = false
     private var glassShape: androidx.compose.ui.graphics.Shape? = null
-    fun prepareEmbeddedFrame() = glasmio.prepareEmbeddedFrame(anchor)
+    // Haze and the native editor retain this display list. A texture-only
+    // update must not request another Haze draw on the same host in pre-draw.
+    fun needsNativeDraw(): Boolean {
+        if(!usingGlass || !glasmio.prepareEmbeddedFrame(anchor)) return false
+        if(!output.hasDisplayList() || !sample.hasDisplayList() || sceneStatus!="live" ||
+            outputDark!=(anchor.resources.configuration.uiMode and 0x30==0x20) ||
+            contourDensity!=anchor.resources.displayMetrics.density ||
+            sampleInputs?.any { !it.node.hasDisplayList() }!=false) return true
+        return try {
+            glasmio.refreshEmbeddedOutput(anchor,output,sample,-samplePadding,-samplePadding,sceneRecords)
+            refreshes++
+            false
+        } catch (_: RuntimeException) {
+            output.discardDisplayList()
+            true
+        }
+    }
     private var effectKey=""
-    var diagnostic="native fallback"
-        private set
+    private var sceneStatus="awaiting scene"
+    private var materialMode="native fallback"
+    val diagnostic: String get()="$materialMode $contourKey; material=$sceneStatus; frames=$liveFrames/$retainedFrames/$waitingFrames; records=$sceneRecords; refreshes=$refreshes; exterior=${halo.diagnostic}; ${sceneIssue.ifEmpty { source.diagnostic }}"
     private fun replyRadius(shape: XComposeBridge.Shape, height: Float, density: Float): Float {
         val half = height * .5f
         val native = shape.radius
@@ -67,9 +90,7 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
     fun prepareContour(frame: XComposeBridge.Frame,shape: XComposeBridge.Shape, continuous: Boolean = false): Path {
         val density=anchor.resources.displayMetrics.density
         val radius=if (continuous) min(28f*density, frame.height*.5f) else replyRadius(shape,frame.height,density)
-        val next="${frame.width}/${frame.height}/$radius/$continuous"
-        if(geometry!=next) {
-            geometry=next
+        if(contourSize!=frame.size || contourRadius!=radius || contourDensity!=density || continuous!=(glassShape!=null)) {
             if (continuous) {
                 val metrics = androidx.compose.ui.unit.Density(density)
                 val surface = com.kyant.capsule.ContinuousRoundedRectangle(with(metrics) { radius.toDp() })
@@ -77,10 +98,13 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
                     androidx.compose.ui.unit.LayoutDirection.Ltr, metrics)
                 contour.set(androidx.compose.ui.graphics.Path().apply { addOutline(outline) }.asAndroidPath())
                 glassShape = surface
+                hairline.resize(frame.width,frame.height,radius,density)
             } else {
                 glassShape = null
                 contour.setBottomBarSquircle(RectF(0f,0f,frame.width,frame.height),radius,-1f)
             }
+            contourSize=frame.size;contourRadius=radius;contourDensity=density
+            contourKey="${frame.width}/${frame.height}/$radius"
             effectKey=""
         }
         return contour
@@ -93,7 +117,7 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
     fun hideExterior() = halo.hide()
 
     fun draw(canvas: Canvas,node: Any,coordinate: Any,frame: XComposeBridge.Frame,shape: XComposeBridge.Shape): Boolean {
-        val cfg=HookConfigReader.read(anchor.context,XAdapter.PACKAGE_NAME)
+        val cfg=XReplyComposerGlass.snapshot(anchor.context)
         val useGlasmio = cfg.enabled && cfg.glassmioEnabled && cfg.liquidGlassEnabled && !cfg.solidBarEnabled && cfg.backdropCapture
         if (usingGlass != useGlasmio) {
             usingGlass = useGlasmio
@@ -101,19 +125,23 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
             if (useGlasmio) {
                 halo.hide()
                 PostureGlass.track(anchor,false)
-            } else glasmio.release()
+            } else {
+                output.discardDisplayList()
+                glasmio.release()
+            }
         }
         if (!cfg.enabled) { halo.hide();return false }
         val density=anchor.resources.displayMetrics.density
         val w=frame.width;val h=frame.height
         val radius=replyRadius(shape,h,density)
-        val next="$w/$h/$radius"
         val lens=if(useGlasmio) null else shader
         prepareContour(frame,shape,useGlasmio)
+        val next=contourKey
         val dark=anchor.resources.configuration.uiMode and 0x30==0x20
         val base=if(dark) Color.rgb(32,32,34) else Color.WHITE
         if (cfg.solidBarEnabled) {
             close()
+            materialMode="solid"
             io.github.offlineglass.rendering.FlatGlassSurface.draw(canvas, contour, paint,
                 base, dark, density, cfg.outlineEnabled)
             return true
@@ -131,7 +159,7 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
         // Publish complete recordings atomically. A temporary native source
         // gap must not erase the last valid material or reveal native styling.
         sceneIssue=""
-        val inputs=runCatching { source.resolve(node,coordinate) }.getOrElse {
+        val inputs=runCatching { source.resolve(node,coordinate,sampleInputs) }.getOrElse {
             sceneIssue="${it.javaClass.simpleName}: ${it.message}"
             null
         }
@@ -151,16 +179,25 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
             }
             liveFrames++
         } else if(sample.hasDisplayList()) retainedFrames++ else waitingFrames++
+        sceneStatus=if(valid) "live" else if(sample.hasDisplayList()) "retained" else "awaiting scene"
         if (useGlasmio) {
             if (sampleEffect != null || recorded) {
                 sample.setRenderEffect(null)
                 sampleEffect = null
             }
-            if (glasmio.draw(anchor, canvas, cfg, dark, sample, -samplePadding, -samplePadding,
-                    ceil(w).toInt(), ceil(h).toInt(), signature = sceneRecords.toLong(), contour = glassShape)) {
-                if (diagnostic != geometry) diagnostic=geometry
+            output.setPosition(0,0,width,height)
+            val recording=output.beginRecording()
+            val embedded=try {
+                glasmio.draw(anchor,recording,cfg,dark,sample,-samplePadding,-samplePadding,
+                    width,height,signature=sceneRecords,contour=glassShape)
+            } finally { output.endRecording() }
+            if (embedded) {
+                outputDark=dark
+                canvas.drawRenderNode(output)
+                materialMode=hairline.draw(canvas,contour,dark)
                 return true
             }
+            output.discardDisplayList()
         }
         val key="$next/$blur/$pad/$lensHeight/$lensAmount/${cfg.liquidGlassEnabled}/${cfg.postureEffectsEnabled}:${cfg.refractionStrength}"
         if(effectKey!=key || cfg.postureEffectsEnabled) {
@@ -219,12 +256,12 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
                 }
                 val length=kotlin.math.sqrt(gx*gx+gy*gy)
                 if(length>.1f) { gx/=length;gy/=length } else { gx=0f;gy=-1f }
-                val c=.70710677f
+
                 it.setFloatUniform("halfView",w/2f,h/2f)
                 it.setFloatUniform("highlightAlpha", .50f * cfg.darkBarHighlightStrength)
                 it.setColorUniform("strokeColor",Color.WHITE)
                 it.setFloatUniform("strokeAlphaMul",0f)
-                it.setFloatUniform("lightDir1",c*gx+c*gy,-c*gx+c*gy,-.05f)
+                it.setFloatUniform("lightDir1",gx,gy,-.05f)
                 it.setColorUniform("lightColor1",Color.WHITE)
                 it.setFloatUniform("lightIntensity1",1f)
                 it.setFloatUniform("lightDir2",0f,.19611613f,-.9805807f)
@@ -241,11 +278,13 @@ internal class XReplyMaterial(private val anchor: View,private val source: XRepl
             canvas.restoreToCount(rim)
             paint.shader=null;paint.blendMode=BlendMode.SRC_OVER;paint.style=Paint.Style.FILL
         }
-        diagnostic="continuous-contour ${w.toInt()}x${h.toInt()} r=$radius; material=${if(valid) "live" else if(sample.hasDisplayList()) "retained" else "awaiting scene"}; frames=$liveFrames/$retainedFrames/$waitingFrames; records=$sceneRecords; exterior=${if(dark) "glow" else "shadow"}/${halo.diagnostic}; ${if(cfg.liquidGlassEnabled && lens==null) "shader unavailable: ${shaderFailure.take(160)}" else sceneIssue.ifEmpty { source.diagnostic }}"
+        materialMode=if(dark) "continuous-contour glow" else "continuous-contour shadow"
+        if(cfg.liquidGlassEnabled && lens==null) sceneIssue="shader unavailable: ${shaderFailure.take(160)}"
         return true
     }
     fun close() {
         usingGlass=false
+        output.discardDisplayList()
         glasmio.release()
         halo.close();sample.discardDisplayList();staging.discardDisplayList()
         sampleWidth=0f;sampleHeight=0f;samplePadding=0f;sampleInputs=null;sampleEffect=null;effectKey=""

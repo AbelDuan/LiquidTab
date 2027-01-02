@@ -42,7 +42,10 @@ internal object SpotifyLibraryTopBar {
         private var configAt=0L
         private var scanAt=0L
         private var startupLayoutAttempts=0
+        private val topViews = SpotifyTopViews(content)
+        private val visibilityBounds = Rect()
         private val startupLayout=ViewTreeObserver.OnGlobalLayoutListener {
+            topViews.clear()
             // Coalesce bounded startup layout signals into the existing pre-draw.
             // No scans, scheduled retries or whole-window draw veto here.
             if(!active && startupLayoutAttempts<12) {
@@ -68,6 +71,7 @@ internal object SpotifyLibraryTopBar {
                 if(!stopped) { scanAt=0L;observe();content.postInvalidateOnAnimation() }
             }
             override fun onViewDetachedFromWindow(v: View) {
+                topViews.clear()
                 observer?.takeIf { it.isAlive }?.let { it.removeOnPreDrawListener(this@Session);it.removeOnGlobalLayoutListener(startupLayout) };observer=null
                 if(activity.isFinishing || activity.isDestroyed)stop()
             }
@@ -76,7 +80,7 @@ internal object SpotifyLibraryTopBar {
         private fun find(root: View,name: String): View? {
             val id=nativeIds.getOrPut(name) { activity.resources.getIdentifier(name,"id",activity.packageName) }
             if(id==0)return null
-            return root.findViewById<View>(id)?.takeUnless { it is AdapterOwnedOverlay || it is GlassHostLayout }
+            return topViews.find(root,id,name=="sidedrawer_compose_view")?.takeUnless { it is AdapterOwnedOverlay || it is GlassHostLayout }
         }
 
         fun start() {
@@ -117,12 +121,12 @@ internal object SpotifyLibraryTopBar {
             SpotifyLibraryCompose.maintain(nodes)
             SpotifyTopDrawer.bind(layer,activity)
             val drawer=find(content,"sidedrawer_compose_view")
-            val drawerOpen=drawer?.isShown==true && drawer.alpha>.001f && drawer.getGlobalVisibleRect(Rect())
+            val drawerOpen=drawer?.isShown==true && drawer.alpha>.001f && drawer.getGlobalVisibleRect(visibilityBounds)
             if(!drawerOpen && (SpotifyTopContinuity.eager(activity,"library") || scanAt==0L || now-scanAt>=350L || (active && data?.owner?.isAttachedToWindow!=true))) {
                 scanAt=now
                 val fragment=find(content,"fragment_container_host") ?: run { restore();return }
                 val next=SpotifyLibraryBinding.read(fragment)
-                if(next==null || !next.owner.isShown || !next.owner.getGlobalVisibleRect(Rect())) {
+                if(next==null || !next.owner.isShown || !next.owner.getGlobalVisibleRect(visibilityBounds)) {
                     if(active && data?.owner?.isAttachedToWindow==true && data?.owner?.isShown==true &&
                         SpotifyTopContinuity.accepts(activity,SpotifyTopContinuity.Page.LIBRARY)) {
                         SpotifyLibraryCompose.maintain(nodes);layout();return
@@ -341,6 +345,7 @@ internal object SpotifyLibraryTopBar {
 
         }
         fun stop() {
+            topViews.clear()
             if(stopped)return
             stopped=true;content.removeOnAttachStateChangeListener(attachState)
             observer?.takeIf { it.isAlive }?.let { it.removeOnPreDrawListener(this);it.removeOnGlobalLayoutListener(startupLayout) };observer=null

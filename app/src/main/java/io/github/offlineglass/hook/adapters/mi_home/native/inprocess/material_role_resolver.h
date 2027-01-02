@@ -2,6 +2,7 @@
 #include <string_view>
 #include "launcher_semantics_sites.h"
 #include "material_role_sites.h"
+#include "widget_background_contract.h"
 
 namespace home_material_roles {
 using home_engine::Elf;
@@ -9,6 +10,42 @@ using home_engine::Definition;
 using home_dock_app::word;
 using home_launcher_sites::unique_window;
 struct Call {uintptr_t at,target;};
+
+// Dart AOT uses an immediate ADD for small dispatch slots and materializes
+// larger ones in a temporary. Accept only a unique receiver CID -> table
+// lookup -> indirect call chain inside the verified semantic owner.
+inline unsigned dispatch_slot(const unsigned char* body,size_t size,bool state_build){
+ if(!body||size%4)return 0;
+ unsigned found=0;
+ for(size_t start=0;start+20<=size;start+=4){
+  if(word(body+start)!=0xf85ff020||word(body+start+4)!=0xd34c7c00)continue;
+  size_t at=start+8;
+  if(state_build){
+   if((word(body+at)&0xffe0ffff)!=0xaa0003e2)continue; // build(context)
+   at+=4;
+  }
+  const unsigned op=word(body+at);
+  unsigned slot=0;
+  at+=4;
+  if((op&0xff8003ff)==0x9100001e){
+   slot=((op>>10)&4095)<<((op>>22&1)*12);
+  }else if((op&0xffe00000)==0xd2800000){
+   const unsigned tmp=op&31;
+   if(tmp<9||tmp>17||tmp==15||at+12>size)continue;
+   slot=(op>>5)&65535;
+   if((word(body+at)&0xffe0001f)==(0xf2a00000|tmp)){
+    slot|=((word(body+at)>>5)&65535)<<16;
+    at+=4;
+   }
+   if(word(body+at)!=(0x8b00001e|(tmp<<16)))continue;
+   at+=4;
+  }else continue;
+  if(at+8>size||word(body+at)!=0xf87e7abe||word(body+at+4)!=0xd63f03c0)continue;
+  if(found||!slot||slot>0xfffff)return 0;
+  found=slot;
+ }
+ return found;
+}
 
 template<class Compare>
 bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRoleSites& out){
@@ -227,16 +264,17 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
   }
  }
  next.dock_build=owner(DockBuild).address;
- const auto state_slot=any_unique(StateBuild,[&](auto pc,auto end){return pc+12<=end&&
-  (read(pc)&0xffe0001f)==0xd2800011&&(read(pc+4)&0xffe0001f)==0xf2a00011&&read(pc+8)==0x8b11001e;});
- const auto visit_slot=any_unique(Visit,[&](auto pc,auto end){return pc+16<=end&&read(pc)==0xd34c7c00&&
-  (read(pc+4)&0xffc003ff)==0x9100001e&&read(pc+8)==0xf87e7abe&&read(pc+12)==0xd63f03c0;});
+ auto lookup=[&](Owner which){
+  const auto def=owner(which);
+  return verified(def.address,def.size)?dispatch_slot(elf.code(def.address,def.size),def.size,which==StateBuild):0u;
+ };
+ next.state_slot=lookup(StateBuild);
+ next.visit_slot=lookup(Visit);
  const auto wrapper=any_unique(Wrapper,[&](auto pc,auto end){return pc+8<=end&&
   (read(pc)&0xffe0001f)==0xd2800011&&read(pc+4)==0xb8716820;});
- if(!verified(state_slot,12)||!verified(visit_slot,16)||!verified(wrapper,8)||!next.glass_cid||!next.wrapper_cid||
+ if(!next.state_slot||!next.visit_slot||!verified(wrapper,8)||!next.glass_cid||!next.wrapper_cid||
     !next.generic_build||!next.backdrop_cid||!verified(next.generic_build,16)||!verified(next.dock_build,16))return false;
- next.state_slot=(read(state_slot)>>5&65535)|((read(state_slot+4)>>5&65535)<<16);
- next.visit_slot=read(visit_slot+4)>>10&4095;next.wrapper_field=read(wrapper)>>5&65535;
+ next.wrapper_field=read(wrapper)>>5&65535;
  const auto sliver=flow(SliverWidget);
  if(sliver.empty()||!verified(sliver.back().at,4))return false;
  const auto map=calls(sliver.back().target,0x100);
@@ -301,8 +339,11 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
   });
   for(unsigned index=0;index<7;++index){
    const auto& def=defs[index];
-   if(count[index]!=1||!def.size||def.size>16384||def.size%4||!verified(def.address,def.size))return {};
+   if(count[index]!=1||!def.size||def.size>16384||def.size%4||!verified(def.address,def.size))defs[index]={};
   }
+  // Rebuilding one widget family must not invalidate the other verified
+  // owners. Keep the common thumbnail consumer and scene boundary mandatory.
+  if(!defs[6].address)return {};
   const auto call_sites=[&](unsigned index){return calls(defs[index].address,defs[index].size);};
   HomeMaterialRoleSites::WidgetOwners result{};
   const char* layout_name="MiuiWidgetContainer._buildLayout";
@@ -316,22 +357,25 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
      const auto load=read(pc);
      if((load&0xffe00fff)!=0xb8400022||read(pc+4)!=0x8b1c8042||
         (read(pc+8)&0xffe00fff)!=0xb8400043||read(pc+12)!=0x8b1c8063)continue;
-     if(miui_model)return {};
+      if(miui_model){miui_model=0;break;}
      miui_model=(load>>12)&511u;
     }
    }
   }
-  if(!miui_model)return {};
-  for(const auto& call:call_sites(0))if(const auto id=tag(call.target)){
-   if(result.maml_state)return {};
-   result.maml_state=id;
-  }
-  for(auto pc=defs[1].address;pc+8<=defs[1].address+defs[1].size;pc+=4){
-   if((read(pc)&0xffe0001f)!=0xd2800011||read(pc+4)!=0xeb11009f)continue;
-   if(result.maml_widget)return {};
-   result.maml_widget=(read(pc)>>5)&65535;
+  if(defs[0].address&&defs[1].address){
+   unsigned states=0,widgets=0;
+   for(const auto& call:call_sites(0))if(const auto id=tag(call.target)){
+    result.maml_state=id;++states;
+   }
+   for(auto pc=defs[1].address;pc+8<=defs[1].address+defs[1].size;pc+=4){
+    if((read(pc)&0xffe0001f)!=0xd2800011||read(pc+4)!=0xeb11009f)continue;
+    result.maml_widget=(read(pc)>>5)&65535;++widgets;
+   }
+   if(states!=1||widgets!=1||!result.maml_widget||!result.maml_state)
+    result.maml_widget=result.maml_state=0;
   }
   for(unsigned index=2;index<=3;++index){
+   if(!defs[index].address||(index==2&&!miui_model))continue;
    const auto end=defs[index].address+defs[index].size;
    for(const auto& call:call_sites(index)){
     const auto id=tag(call.target);
@@ -346,28 +390,31 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
     for(auto pc=ctor;pc<ctor+576;pc+=4)if(read(pc)==(0xb80000a0|(model_field<<12))){model_store=pc;++stores;}
     if(!accepts_owner||stores!=1||!verified(model_store,4))continue;
     auto& container=result.containers[index-2];
-    if(container&&container!=id)return {};
+    if(container&&container!=id){container=result.model_fields[index-2]=0;break;}
     container=id;
     result.model_fields[index-2]=(read(model_store)>>12)&511u;
    }
   }
-  uintptr_t key_call=0;
-  const auto stack_calls=call_sites(4);
-  for(const auto& call:stack_calls)if(call.target==defs[5].address){
-   if(key_call)return {};
-   key_call=call.at;
+  if(defs[4].address&&defs[5].address){
+   uintptr_t key_call=0;
+   unsigned keys=0,allocations=0;
+   const auto stack_calls=call_sites(4);
+   for(const auto& call:stack_calls)if(call.target==defs[5].address){
+    key_call=call.at;++keys;
+   }
+   if(keys==1)for(const auto& call:stack_calls)if(call.at>key_call)if(const auto id=tag(call.target)){
+    result.containers[2]=id;++allocations;
+   }
+   if(allocations!=1)result.containers[2]=0;
   }
-  if(!key_call)return {};
-  for(const auto& call:stack_calls)if(call.at>key_call)if(const auto id=tag(call.target)){
-   if(result.containers[2])return {};
-   result.containers[2]=id;
+  for(unsigned i=0;i<3;++i)if(result.containers[i]){
+   if(result.containers[i]==result.maml_widget)return {};
+   for(unsigned j=0;j<i;++j)if(result.containers[i]==result.containers[j])return {};
   }
-  if(!result||result.containers[0]==result.containers[1]||
-     result.containers[0]==result.containers[2]||result.containers[1]==result.containers[2])return {};
   return result;
  }();
  next.widget_grid=[&]()->HomeMaterialRoleSites::WidgetGrid{
-  if(!next.widget_owners)return {};
+  if(!next.widget_owners.containers[0])return {};
   const char* fix="ItemInfoModel.fixInvalidSpan";
   const char* init="MiuiWidgetGetxController.initWidgetSize";
   const char* size="GridController.getMiuiWidgetSizeSpec";
@@ -654,11 +701,24 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
   for(const auto& row:native)if(row.second.kind!=2||row.second.size<32||
      row.second.size>8192||row.second.size%4||!verified(row.second.address,row.second.size))return {};
   const auto view_id=native.at(id).address;
-  const auto controller=read(view_id),view_field=read(view_id+20);
-  if((controller&0xffe00fff)!=0xb8400022||read(view_id+4)!=0x8b1c8042||
-     (view_field&0xffe00fff)!=0xb8400040||read(view_id+24)!=0x8b1c8000||
-     read(view_id+28)!=0xd65f03c0)return {};
-  const unsigned controller_field=(controller>>12)&511u;
+  const auto controller=read(view_id),field_load=read(view_id+20);
+  if((controller&0xfff00fff)!=0xb8400022||read(view_id+4)!=0x8b1c8042||
+     read(view_id+12)!=0x6b10005f)return {};
+  const unsigned controller_field=(controller>>12)&255u;
+  // When the tagged field no longer fits LDUR's signed imm9 the getter
+  // uses MOVZ and register-indexed LDR on the very same controller.
+  unsigned view_field=0;
+  auto tail=view_id+24;
+  if((field_load&0xfff00fff)==0xb8400040){
+   view_field=(field_load>>12)&255u;
+  }else if((field_load&0xffe00000)==0xd2800000){
+   const auto tmp=field_load&31;
+   if(tmp<9||tmp>17||tmp==15||read(tail)!=(0xb8606840|(tmp<<16)))return {};
+   view_field=(field_load>>5)&65535;
+   tail+=4;
+  }
+  if(view_field<7||view_field>=2048||(view_field&3)!=3||tail+8>view_id+native.at(id).size||
+     read(tail)!=0x8b1c8000||read(tail+4)!=0xd65f03c0)return {};
   const auto body=native.at(tag);
   const auto ctx=native.at(context).address;
   uintptr_t site=0;
@@ -667,10 +727,23 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
    site=edge.at;
   }
   const auto package=read(ctx+16);
-  if(!site||read(site-28)!=(0xb8400001|(controller_field<<12))||read(site-24)!=0x8b1c8021||
-     (read(site-16)&0xffe00fff)!=0xb8400082||read(site-12)!=0x8b1c8042||
-     read(ctx+8)!=0xaa0203e0||read(ctx+12)!=0xaa0103e4||(package&0xffe00fff)!=0xb8000080)return {};
-  return {controller_field,(package>>12)&511u,(view_field>>12)&511u};
+  if(!site||read(ctx+8)!=0xaa0203e0||read(ctx+12)!=0xaa0103e4||(package&0xfff00fff)!=0xb8000080)return {};
+  // Trace the three call arguments backwards. Frame growth changes a
+  // single LDUR into MOVN + LDR independently for each spill.
+  auto cursor=site;
+  auto previous=[&](){return cursor>=body.address+4?read(cursor-=4):0u;};
+  auto reload=[&](unsigned dst){
+   const auto load=previous();
+   if((load&0xfff07fff)==(0xf85003a0|dst))return true;
+   const unsigned tmp=(load>>16)&31;
+   if(tmp<9||tmp>17||tmp==15||(load&0xffe0ffff)!=(0xf8606ba0|dst))return false;
+   const auto offset=previous();
+   return (offset&0xffe0001f)==(0x92800000|tmp)&&((offset>>5)&7)==7;
+  };
+  if((previous()&0xfff00fff)!=0xf84000a3||!reload(5)||
+     previous()!=0x8b1c8042||(previous()&0xfff00fff)!=0xb8400082||!reload(4)||
+     previous()!=0x8b1c8021||previous()!=(0xb8400001|(controller_field<<12))||!reload(0))return {};
+  return {controller_field,(package>>12)&255u,view_field};
  }();
  const auto& identity=next.remote_view_identity;
  next.step_background_setter=[&]()->uintptr_t{
@@ -705,7 +778,15 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
    const bool direct=runtime_verified&&read(pc+12)==0xf85f83a1&&read(pc+16)==0xaa1603e2&&
      home_dock_app::call_to(read(pc+20),pc+20,runtime->second.address)&&
      read(pc+24)==0xaa1603e0&&read(pc+36)==0xd65f03c0;
-   clear_paths+=dispatch||direct;
+   // A cached drawable id is reset in the zero-resource path and compared
+   // against the incoming id in the nonzero path. Verify the same field.
+   const bool cached=runtime_verified&&pc+72<=minimum+body.size&&read(pc+8)==0x35000183&&
+     read(pc+12)==0xf85f83a0&&read(pc+16)==0xaa0003e1&&read(pc+20)==0xaa1603e2&&
+     home_dock_app::call_to(read(pc+24),pc+24,runtime->second.address)&&
+     read(pc+28)==0xf85f83a4&&(read(pc+32)&0xffe0001f)==0xd2800011&&read(pc+36)==0xb831689f&&
+     read(pc+40)==0xaa1603e0&&read(pc+52)==0xd65f03c0&&read(pc+56)==read(pc+28)&&
+     read(pc+60)==read(pc+32)&&read(pc+64)==0xb8716881&&read(pc+68)==0x8b1c8021;
+   clear_paths+=dispatch||direct||cached;
   }
   return theme_calls==1&&load_calls==1&&package_reads==1&&clear_paths==1?minimum:0;
  }();
@@ -794,18 +875,8 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
   // The host's blur target lookup uses the same growable-list representation.
   const auto body=native.at(apply);
   const auto origin=body.address,end=origin+body.size;
-  const auto opaque_check=unique_call(apply,opaque);
-  if(!unique_call(apply,from_default)||!opaque_check||
-     read(origin)!=0xa9bf79fd||read(origin+4)!=0xaa0f03fd||
-     (read(origin+12)&0xffe00fff)!=0xf80003a2||
-     read(origin+16)!=0xd2800000||(read(origin+20)&0xffe00fff)!=0xf80003a0||
-     read(origin+24)!=(0xb8400041|(result.list_length<<12))||
-     read(origin+40)!=(0xb8400041|(result.list_data<<12))||
-     read(origin+44)!=0x8b1c8021||read(origin+48)!=0x8b000830||
-     read(origin+52)!=(0xb8400203|(result.array_start<<12))||
-     read(origin+56)!=0x8b1c8063||read(origin+60)!=(0xb8400061|(identity.controller<<12)))return {};
+  if(body.size<64||read(origin)!=0xa9bf79fd||read(origin+4)!=0xaa0f03fd)return {};
   auto spill=[](uint32_t word){return int((word>>12)&511u)-512;};
-  result.list_spill=spill(read(origin+12));result.index_spill=spill(read(origin+20));
   auto pool=[&](uintptr_t pc,unsigned reg){
    const auto add=read(pc),load=read(pc+4);
    if((add&0xffc003ffu)!=(0x91400360u|reg)||
@@ -823,6 +894,72 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
    fallback=pool(call.at+12,0);
   }
   if(!fallback)return {};
+  if(read(origin+12)==0xaa0203e0){
+   // The host can delegate color selection to a helper. Recover both
+   // frames and only accept the call with this list's current index.
+   const char* mask="blurMaskColorFor";
+   const char* base="DrawableDecoration.blurBaseColor";
+   metadata.definitions({mask,base},native);
+   for(auto name:{mask,base}){
+    if(!native.count(name))return {};
+    const auto def=native.at(name);
+    if(def.kind!=2||def.size<40||def.size>4096||def.size%4||!verified(def.address,def.size))return {};
+   }
+   const auto call=unique_call(apply,mask);
+   if(body.size<64||call<origin+84||call+16>end||
+      (read(origin+8)&0xffc003ff)!=0xd10001ef||
+      (read(origin+16)&0xfff07fff)!=0xf81003a2||read(origin+20)!=0xd2800003||
+      (read(origin+24)&0xfff07fff)!=0xf81003a3||
+      read(origin+28)!=(0xb8400001|(result.list_length<<12))||
+      read(origin+44)!=(0xb8400001|(result.list_data<<12))||
+      read(origin+48)!=0x8b1c8021||read(origin+52)!=0x8b030830||
+      read(origin+56)!=(0xb8400202|(result.array_start<<12))||read(origin+60)!=0x8b1c8042||
+      read(origin+64)!=(0xb8400041|(identity.controller<<12))||read(origin+68)!=0x8b1c8021||
+      (read(call-24)&0xffe0001f)!=0xd2800011||read(call-20)!=0xb8716824||
+      read(call-16)!=0x8b1c8084||read(call-12)!=0xaa0403e1||read(call-8)!=0xaa0303e2||
+      (read(call-4)&0xfff07fff)!=0xf81003a4||read(call+4)!=0xaa0003e3||
+      read(call+8)!=(read(origin+16)|0x00400000)||(read(call+12)&0xfff07fff)!=0xf81003a3)return {};
+   result.list_spill=spill(read(origin+16));result.index_spill=spill(read(origin+24));
+   const int frame_size=(read(origin+8)>>10)&4095;
+   if(result.list_spill==result.index_spill||-result.list_spill>frame_size||-result.index_spill>frame_size)return {};
+   result.caller_return=call+4;
+   result.caller_distance=frame_size+16;
+   const auto helper=native.at(mask);
+   const auto entry=helper.address,limit=entry+helper.size;
+   const auto base_call=unique_call(mask,base),opaque_check=unique_call(mask,opaque);
+   if(!opaque_check||base_call<entry+24||base_call+12>limit||
+      read(entry)!=0xa9bf79fd||read(entry+4)!=0xaa0f03fd||
+      (read(entry+8)&0xffc003ff)!=0xd10001ef||
+      (read(entry+20)&0xfff07fff)!=0xf81003a2||
+      read(base_call+4)!=0xaa0003e2||(read(base_call+8)&0xfff07fff)!=0xf81003a2)return {};
+   result.argument_spill=spill(read(entry+20));result.color_spill=spill(read(base_call+8));
+   const int local_size=(read(entry+8)>>10)&4095;
+   if(result.argument_spill==result.color_spill||-result.argument_spill>local_size||-result.color_spill>local_size)return {};
+   for(auto pc=base_call+12;pc+36<=opaque_check&&pc+36<=limit;pc+=4){
+    if(read(pc-4)!=0x1e622801||read(pc)!=0x1e6c1000||read(pc+4)!=0x1e602020||
+       read(pc+8)!=0x910082d0||read(pc+12)!=0x9100c2d1||read(pc+16)!=0x9a91c200||
+       (read(pc+20)&0xfff8001f)!=0x37200000||read(pc+24)!=(read(entry+20)^0x00400002)||
+       (read(pc+28)&0xff00001f)!=0xb5000000||read(pc+32)!=(read(base_call+8)^0x00400002))continue;
+    const auto target=pc+20+4*((read(pc+20)>>5)&16383u);
+    if(target<=opaque_check||target+20>limit||pool(target,0)!=fallback||
+       read(target+8)!=exit[0]||read(target+12)!=exit[1]||read(target+16)!=exit[2])continue;
+    if(result.route)return {};
+    result.route=pc;
+   }
+   if(!result.route)return {};
+   result.transparent_pool=fallback;
+   return result;
+  }
+  const auto opaque_check=unique_call(apply,opaque);
+  if(!unique_call(apply,from_default)||!opaque_check||
+     (read(origin+12)&0xffe00fff)!=0xf80003a2||
+     read(origin+16)!=0xd2800000||(read(origin+20)&0xffe00fff)!=0xf80003a0||
+     read(origin+24)!=(0xb8400041|(result.list_length<<12))||
+     read(origin+40)!=(0xb8400041|(result.list_data<<12))||
+     read(origin+44)!=0x8b1c8021||read(origin+48)!=0x8b000830||
+     read(origin+52)!=(0xb8400203|(result.array_start<<12))||
+     read(origin+56)!=0x8b1c8063||read(origin+60)!=(0xb8400061|(identity.controller<<12)))return {};
+  result.list_spill=spill(read(origin+12));result.index_spill=spill(read(origin+20));
   unsigned routes=0;
   for(auto pc=origin+12;pc+80<=end;pc+=4){
    if(read(pc)!=0x1e6c1001||read(pc+4)!=0x1e612060||read(pc+8)!=0x910082d0||
@@ -910,15 +1047,8 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
   if(!functions.count(wrap))return {};
   const auto wrapper=functions.at(wrap);
   const auto entry=wrapper.address;
-  if(wrapper.kind!=2||wrapper.size<88||wrapper.size>1024||!verified(entry,wrapper.size)||
-     read(entry)!=0xa9bf79fd||read(entry+4)!=0xaa0f03fd||read(entry+12)!=0xaa0303e0||
-     (read(entry+24)&0xffe00fff)!=0xf80003a3||(read(entry+28)&0xffe00fff)!=0xf80003a5)return {};
-  // Match the branch that returns the original foreground before building
-  // the native stack background and its opacity/filter wrappers.
-  if(read(entry+60)!=(read(entry+28)^0x00400007u)||
-     (read(entry+64)&0xfff8001f)!=0x36200002||
-     read(entry+68)!=(read(entry+24)^0x00400003u)||
-     read(entry+72)!=0xaa1d03ef||read(entry+76)!=0xa8c179fd||read(entry+80)!=0xd65f03c0)return {};
+  if(wrapper.kind!=2||!home_widget_background::bypass(read,entry,wrapper.size)||
+     !verified(entry,wrapper.size))return {};
   HomeMaterialRoleSites::WidgetStackBackground result{};
   unsigned count=0;
   for(const auto* factory:{maml,phone,pad}){
@@ -931,11 +1061,19 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
    // AOT places the Obx render closure just after its named factory. Verify
    // the entire route from the native radius/view producers through the
    // backdrop call. Placeholder-only factories never participate here.
-   const auto begin=body.address+body.size;
+   auto begin=body.address+body.size;
+   for(unsigned skip=0;skip<4 && read(begin)==0xd503201f;++skip)begin+=4;
    if(read(begin)!=0xa9bf79fd||read(begin+4)!=0xaa0f03fd||read(begin+12)!=0xf9400ba0)continue;
+   // Bound the search to this closure, not the first N bytes of unrelated
+   // factories. A larger generated body must not drop the verified call.
+   size_t span=16;
+   for(;span<2048;span+=4){
+    const auto op=read(begin+span);
+    if(!op || op==0xd65f03c0 || (op==0xa9bf79fd&&read(begin+span+4)==0xaa0f03fd))break;
+   }
    uintptr_t call_site=0;
    bool uses_radius=false,uses_view=is_maml;
-   for(const auto& call:calls(begin,1024)){
+   for(const auto& call:calls(begin,span)){
     uses_radius|=call.target==radius->second.address;
     if(!is_maml)uses_view|=call.target==view->second.address;
     if(call.target!=entry)continue;
@@ -1004,24 +1142,65 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
   if(setters!=1)return {};
   const char* create[]={"ClipRRect.createRenderObject","ClipRSuperellipse.createRenderObject"};
   const char* paint[]={"RenderClipRRect.paint","RenderClipRSuperellipse.paint"};
-  const char* push[]={"PaintingContext.pushClipRRectImage","PaintingContext.pushClipRSuperellipse"};
+  const char* shape_setter[]={"ClipRRectLayer.clipRRect=","ClipRSuperellipseLayer.clipRSuperellipse="};
+  const char* push_layer="PaintingContext.pushLayer";
   const char* scene[]={"ClipRRectLayer.addToScene","ClipRSuperellipseLayer.addToScene"};
   const char* scene_push[]={"_NativeSceneBuilder.pushClipRRect","_NativeSceneBuilder.pushClipRSuperellipse"};
   for(unsigned i=0;i<2;++i){
-   const auto defs=verified_methods({create[i],paint[i],push[i],scene[i],scene_push[i]});
+   const auto defs=verified_methods({create[i],paint[i],shape_setter[i],push_layer,scene[i],scene_push[i]});
    if(defs.empty())continue;
    const auto a=defs.at(create[i]),b=defs.at(paint[i]),c=defs.at(scene[i]);
    unsigned render_cls=0,layer_cls=0,allocs=0,layer_matches=0,pushes=0,scene_matches=0;
    for(const auto& call:calls(a.address,a.size))if(const unsigned cid=tag(call.target)){
     render_cls=cid;++allocs;
    }
-   for(const auto& call:calls(b.address,b.size))pushes+=call.target==defs.at(push[i]).address;
-   for(auto pc=b.address;pc+52<=b.address+b.size;pc+=4){
-    if(read(pc)!=(0xb8400067|(result.handle_field<<12))||read(pc+4)!=0x8b1c80e7||
-       read(pc+12)!=(0xb84000e8|(result.layer_field<<12))||read(pc+16)!=0x8b1c8108||
-       read(pc+40)!=0xd34c7c84||(read(pc+44)&0xffe0001f)!=0xd2800011||
-       read(pc+48)!=0xeb11009f)continue;
-    layer_cls=(read(pc+44)>>5)&65535u;++layer_matches;
+   // Follow the handle and checked layer type even if the compiler changes
+   // temporaries or spills. Require the same type in the allocation below.
+   const auto end=b.address+b.size;
+   auto compressed=[&](uintptr_t pc,unsigned field,unsigned base){
+    const auto load=read(pc),reg=load&31u;
+    return reg<31&&load==(0xb8400000|(field<<12)|(base<<5)|reg)&&
+           read(pc+4)==(0x8b1c8000|(reg<<5)|reg);
+   };
+   for(auto pc=b.address;pc+32<=end;pc+=4){
+    if(!compressed(pc,result.handle_field,(read(pc)>>5)&31u))continue;
+    const auto handle=read(pc)&31u;
+    for(auto p=pc+8;p<=pc+20&&p+24<=end;p+=4){
+     if(!compressed(p,result.layer_field,handle))continue;
+     const auto object=read(p)&31u;
+     unsigned receiver=object;
+     for(auto q=p+8;q<=p+40&&q+16<=end;q+=4){
+      const auto op=read(q),reg=op&31u;
+      if((op>>26)==0x25)break;
+      if(op==(0xaa0003e0|(object<<16)|reg))receiver=reg;
+      if(op!=(0xf85ff000|(receiver<<5)|reg)||read(q+4)!=(0xd34c7c00|(reg<<5)|reg))continue;
+      const auto move=read(q+8);
+      if((move&0xffe00000)!=0xd2800000||read(q+12)!=(0xeb00001f|((move&31u)<<16)|(reg<<5)))continue;
+      layer_cls=(move>>5)&65535u;++layer_matches;
+     }
+    }
+   }
+   if(layer_matches!=1||!layer_cls)continue;
+   // The intermediate paint helper is private implementation detail. Find
+   // its unique allocation -> typed setter -> pushLayer chain by call edges.
+   const auto paint_calls=calls(b.address,b.size);
+   std::unordered_map<uintptr_t,unsigned> bodies;
+   for(const auto& call:paint_calls)bodies.emplace(call.target,0);
+   metadata.visit_definitions([&](const char*,Definition d){
+    const auto found=bodies.find(d.address);
+    if(found!=bodies.end()&&d.kind==2&&d.size&&d.size<=4096&&!(d.size%4))
+     found->second=found->second?UINT32_MAX:unsigned(d.size);
+   });
+   for(const auto& call:paint_calls){
+    const auto size=bodies.at(call.target);
+    if(!size||size>4096)continue;
+    unsigned alloc=0,shape=0,push=0;
+    for(const auto& edge:calls(call.target,size)){
+     if(tag(edge.target)==layer_cls)++alloc;
+     if(edge.target==defs.at(shape_setter[i]).address&&alloc==1)++shape;
+     if(edge.target==defs.at(push_layer).address&&shape==1)++push;
+    }
+    if(alloc==1&&shape==1&&push==1&&verified(call.target,size))++pushes;
    }
    for(const auto& call:calls(c.address,c.size))
     if(call.target==defs.at(scene_push[i]).address&&call.at+16<=c.address+c.size&&
@@ -1033,6 +1212,8 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
     result.render_types[i]=render_cls;result.layer_types[i]=layer_cls;
    }
   }
+  if(result.render_types[0]&&result.render_types[1]&&
+     (result.render_types[0]==result.render_types[1]||result.layer_types[0]==result.layer_types[1]))return {};
   if(result.render_types[0]||result.render_types[1]){
    if(read(setter.address)!=0xa9bf79fd||read(setter.address+4)!=0xaa0f03fd)return {};
    result.mount=setter.address;
@@ -1098,7 +1279,7 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
  }
  // The backdrop can be an ancestor of GadgetClock. Resolve the container's
  // own model discriminator and confirm its clock arm allocates that child.
- if(clock.gadget_widget&&next.widget_owners){
+ if(clock.gadget_widget&&next.widget_owners.containers[1]){
   const char* container_build="GadgetWidgetContainer.buildWidget";
   const char* resize="GadgetGetxController.getResizeScale";
   const auto defs=verified_methods({container_build,resize});
@@ -1146,7 +1327,7 @@ bool resolve(const Elf& elf,const Elf& metadata,Compare&& compare,HomeMaterialRo
    }
   }
  }
- if(next.widget_owners&&decoration.string_cid){
+ if(next.widget_owners.maml_widget&&decoration.string_cid){
   const char* title="_ScrollAwareMamlWidgetState.mamlTitle";
   const char* attach="_ScrollAwareMamlWidgetState._attachController";
   const char* registration="WidgetControllerLifecycle._registerMamlController";

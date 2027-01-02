@@ -17,6 +17,47 @@ class SettingsProvider : ContentProvider() {
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+        // The cold-start and poll path has no diagnostics or editor dispatch.
+        // Keep those entry points out of this method's class verification path.
+        if (method != ConfigContract.METHOD_GET) return callOther(method, arg, extras)
+        val context = requireNotNull(context)
+        if (android.util.Log.isLoggable("LiquidTabUI", android.util.Log.DEBUG)) {
+            android.util.Log.i(
+                "LiquidTabUI",
+                "providerCall isDE=${context.isDeviceProtectedStorage} " +
+                    "appIsDE=${context.applicationContext?.isDeviceProtectedStorage} " +
+                    "dir=${context.filesDir?.parent}",
+            )
+        }
+        val packageName = arg.orEmpty()
+        val dark = SystemTheme.isDark(context)
+        val known = if (extras != null && extras.containsKey(ConfigContract.KEY_SYSTEM_DARK) &&
+            extras.getBoolean(ConfigContract.KEY_SYSTEM_DARK) == dark)
+            extras.getLong(ConfigContract.KEY_PROVIDER_ENTRY, 0L) else 0L
+        return LocalSettings.providerSnapshot(context, packageName, known).apply {
+            // The provider runs in the module's own process, whose
+            // configuration still tracks the real device state even
+            // when a hooked app's process is pinned to the day
+            // configuration by HyperOS force-dark.
+            putBoolean(ConfigContract.KEY_SYSTEM_DARK, dark)
+        }
+    }
+
+    private fun callOther(method: String, arg: String?, extras: Bundle?): Bundle {
+        if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
+            method == "debug_mi_wallpaper_scope") {
+            return Bundle().apply { putString("scope", ModernSettingsBridge.wallpaperScopeStatus()) }
+        }
+        if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
+            (method == "debug_security_core_scope" || method == "debug_permission_dialog_scope")) {
+            val owner = if (method == "debug_permission_dialog_scope") ConfigContract.PERMISSION_CONTROLLER_PACKAGE
+                else ConfigContract.SECURITY_CORE_PACKAGE
+            return Bundle().apply { putString("scope", ModernSettingsBridge.dialogScopeStatus(owner)) }
+        }
+        if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
+            method == "debug_mi_settings_scope") {
+            return Bundle().apply { putString("scope", ModernSettingsBridge.settingsScopeStatus()) }
+        }
         if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
             method == "debug_verify_collapse_perf") {
             return io.github.offlineglass.rendering.FeedCollapsePerfProbe.run()
@@ -46,6 +87,8 @@ class SettingsProvider : ContentProvider() {
             method == "debug_verify_gesture_hint") {
             return io.github.offlineglass.hook.adapters.systemui.GestureHintProbe.run(context)
         }
+        if (io.github.offlineglass.BuildConfig.INCLUDE_SYSTEM_UI && method == SystemUiEditorStore.METHOD)
+            return SystemUiEditorStore.receive(context, callingPackage, extras)
         if (io.github.offlineglass.BuildConfig.INCLUDE_SYSTEM_UI && method == ControlCenterBlueprint.REPORT)
             return ControlCenterBlueprint.receiveOrder(context, extras)
         if (io.github.offlineglass.BuildConfig.INCLUDE_SYSTEM_UI && method == ControlCenterBlueprint.CARD_LABEL_REPORT)
@@ -64,9 +107,9 @@ class SettingsProvider : ContentProvider() {
                     io.github.offlineglass.hook.adapters.systemui.SystemUiControlStacks.verifyStackInput(context))
                 putBoolean("fusionSlider", io.github.offlineglass.BuildConfig.DEBUG_FUSION_TWO_ROWS)
                 for (count in -1..5) {
-                    val sample = GlassConfig(systemUiFusionPreviewCount = count, gestureHintAutoHide = false)
+                    val sample = GlassConfig(systemUiFusionPreviewCount = count, gestureHintMode = GestureHintMode.SHOWN)
                     val restored = GlassConfig.fromBundle(sample.toBundle("com.android.systemui"))
-                    check(restored.systemUiFusionPreviewCount == count.coerceIn(0, 4) && !restored.gestureHintAutoHide)
+                    check(restored.systemUiFusionPreviewCount == count.coerceIn(0, 4) && restored.gestureHintMode == GestureHintMode.SHOWN)
                 }
                 putInt("fusionPreviewCases", 7)
                 putInt("layoutCases", ControlCenterLayout.verify())
@@ -169,6 +212,9 @@ class SettingsProvider : ContentProvider() {
         if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
             method == "debug_verify_manager_motion") {
             return io.github.offlineglass.ui.verifyManagerBottomBarMotion()
+        }
+        if (method == io.github.offlineglass.hook.adapters.mi_gallery.GalleryWindowSession.METHOD) {
+            return io.github.offlineglass.hook.adapters.mi_gallery.GalleryWindowSession.acquire(context, extras)
         }
         if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
             method == "debug_verify_blur_edges") {
@@ -276,14 +322,6 @@ class SettingsProvider : ContentProvider() {
                 putStringArrayList("failures", failures)
             }
         }
-        if (method == ConfigContract.METHOD_GET) {
-            android.util.Log.i(
-                "LiquidTabUI",
-                "providerCall isDE=${context.isDeviceProtectedStorage} " +
-                    "appIsDE=${context.applicationContext?.isDeviceProtectedStorage} " +
-                    "dir=${context.filesDir?.parent}",
-            )
-        }
         return when (method) {
             ConfigContract.METHOD_DOUYIN_TOP_TABS -> {
                 val callers = context.packageManager.getPackagesForUid(android.os.Binder.getCallingUid()).orEmpty()
@@ -325,27 +363,16 @@ class SettingsProvider : ContentProvider() {
                 }
                 Bundle.EMPTY
             }
-            ConfigContract.METHOD_GET -> {
-                val packageName = arg.orEmpty()
-                LocalSettings.configSnapshot(context, packageName).apply {
-                    // The provider runs in the module's own process, whose
-                    // configuration still tracks the real device state even
-                    // when a hooked app's process is pinned to the day
-                    // configuration by HyperOS force-dark.
-                    putBoolean(ConfigContract.KEY_SYSTEM_DARK, SystemTheme.isDark(context))
-                }
-            }
-
             ConfigContract.METHOD_REPORT_ACTIVE -> {
                 arg?.takeIf { it.isNotBlank() }?.let { LocalSettings.reportActive(context, it) }
                 Bundle.EMPTY
             }
 
             ConfigContract.METHOD_SNAPSHOT -> {
-                val settings = LocalSettings.snapshot(context)
+                val prefs = LocalSettings.exportPreferences(context)
                 Bundle().apply {
-                    putString(ConfigContract.KEY_LAST_ACTIVE_PACKAGE, settings.lastActivePackage)
-                    putLong(ConfigContract.KEY_LAST_ACTIVE_TIME, settings.lastActiveTime)
+                    putString(ConfigContract.KEY_LAST_ACTIVE_PACKAGE, prefs.getString(ConfigContract.KEY_LAST_ACTIVE_PACKAGE, null))
+                    putLong(ConfigContract.KEY_LAST_ACTIVE_TIME, prefs.getLong(ConfigContract.KEY_LAST_ACTIVE_TIME, 0L))
                 }
             }
 

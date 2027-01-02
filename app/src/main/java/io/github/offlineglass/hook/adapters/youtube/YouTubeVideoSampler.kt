@@ -53,8 +53,21 @@ internal class YouTubeVideoSampler {
     private var pendingFrames: MutableList<AppVideoBackdrop>? = null
     private val panelPosition = IntArray(2)
 
+    fun recheckOverlap() { lastScan = 0L }
+
+    // Split only the branch which supplies this frame. A recycled cell can
+    // change parents without changing the decoder or its surface identity.
+    fun decoderPathInto(path: MutableSet<View>) {
+        path.clear()
+        var current = source
+        while (current != null && path.size < 64 && path.add(current))
+            current = current.parent as? View
+    }
+
     fun frame(host: GlassHostLayout): AppVideoBackdrop? {
         if (snapshots.isEmpty()) return null
+        val owner = source ?: return null
+        if (!ready(owner) || (owner is SurfaceView && owner.surfaceControl !== sourceControl)) return null
         host.getLocationInWindow(panelPosition)
         val density = host.resources.displayMetrics.density
         val padding = io.github.offlineglass.rendering.NativeBackdropBlur.padding(

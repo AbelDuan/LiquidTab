@@ -37,6 +37,30 @@ public final class ChatGptNativeContract {
         }
     }
 
+    // Validate the runtime signature on both fresh and cached bindings. Resolve
+    // the argument indices only once and keep the same method for invocation.
+    static final class OutlineCall {
+        private final java.lang.reflect.Method method;
+        private final int sizeIndex, directionIndex, densityIndex;
+        OutlineCall(java.lang.reflect.Method method, Class<?> direction, Class<?> density) {
+            this.method=method;
+            List<Class<?>> types=Arrays.asList(method.getParameterTypes());
+            sizeIndex=types.indexOf(long.class);
+            directionIndex=types.indexOf(direction);
+            densityIndex=types.indexOf(density);
+            if(types.size()!=3||sizeIndex<0||directionIndex<0||densityIndex<0||
+                sizeIndex==directionIndex||sizeIndex==densityIndex||directionIndex==densityIndex)
+                throw new IllegalArgumentException("Incompatible outline parameter roles");
+        }
+        Object invoke(Object shape,long size,Object direction,Object density) throws ReflectiveOperationException {
+            Object[] args=new Object[3];
+            args[sizeIndex]=size;
+            args[directionIndex]=direction;
+            args[densityIndex]=density;
+            return method.invoke(shape,args);
+        }
+    }
+
     public record Ref(String owner,String name,String result,List<String> args) {
         public String key(){return owner+"|"+name+"|"+result+"|"+String.join(",",args);}
     }
@@ -45,6 +69,7 @@ public final class ChatGptNativeContract {
         final Ref ref;final int flags;final Set<String> strings=new HashSet<>();
         final Map<String,List<Field>> castReads=new HashMap<>();
         final Map<String,List<Field>> labelled=new HashMap<>();final List<Ref> calls=new ArrayList<>();final List<Field> reads=new ArrayList<>(),writes=new ArrayList<>();
+        List<Ref> placementCalls=List.of();
         Body(Ref r,int f){ref=r;flags=f;}
     }
     static final class Type {
@@ -114,6 +139,20 @@ public final class ChatGptNativeContract {
     private static boolean getter(Body b){
         return (b.flags & (8 | 64)) == 0 && args(b.ref) && b.writes.isEmpty();
     }
+    // LayoutNode's nullable Boolean reports the optional lookahead pass. Only
+    // the primitive property printed as isPlaced describes the current layout.
+    static List<Ref> placementCandidates(Type layout, Body description) {
+        return layout.methods.stream().filter(b -> description.placementCalls.contains(b.ref)
+            && description.calls.contains(b.ref) && getter(b) && b.ref.result.equals("Z")
+            && b.calls.isEmpty() && !b.reads.isEmpty()).filter(b -> {
+                String owner=LAYOUT;
+                for (Field read : b.reads) {
+                    if (!read.owner.equals(owner)) return false;
+                    owner=read.type;
+                }
+                return owner.equals("Z");
+            }).map(b -> b.ref).toList();
+    }
     private boolean outerGetter(Body b){
         if(!getter(b)||!b.ref.result.startsWith("L")||b.reads.size()!=2||!b.calls.isEmpty())return false;
         Field chain=b.reads.get(0), outer=b.reads.get(1);
@@ -159,31 +198,46 @@ public final class ChatGptNativeContract {
         String wrapper=unique("canvas.type",wrappers.stream().filter(w->type(w).interfaces.contains(canvasApi)&&
             type(w).methods.stream().anyMatch(b->b.calls.stream().anyMatch(c->c.owner.equals("Landroid/graphics/Canvas;")&&c.name.equals("drawPath")))).toList());
         if(wrapper!=null)field("canvas.native",wrapper,f->f.type.equals("Landroid/graphics/Canvas;"));
-        // A Background draws content, caches an outline, and has a Shape field
-        // with the packed-size/layout-direction/density -> outline contract.
-        List<Body> backgrounds=all().stream().filter(b->b.ref.result.equals("V")&&args(b.ref,scope)&&b.calls.contains(content)&&
-            type(b.ref.owner).fields.stream().filter(f->f.type.equals("F")).count()==1&&
-            type(b.ref.owner).fields.stream().filter(f->f.type.equals("J")).count()>=2&&
-            type(b.ref.owner).fields.stream().anyMatch(f->index.hasType(f.type)&&type(f.type).methods.stream().anyMatch(m->
-                m.ref.args.size()==3&&m.ref.args.get(0).equals("J")&&m.ref.args.get(1).equals(direction.result)&&
-                index.hasType(m.ref.args.get(2))&&type(m.ref.args.get(2)).methods.stream().anyMatch(d->d.ref.name.equals("getDensity"))))).toList();
-        Ref draw=unique("background.draw",backgrounds.stream().map(b->b.ref).toList());
-        if(draw==null)return;String background=draw.owner;unique("background.type",List.of(background));
-        List<Field> shapes=type(background).fields.stream().filter(f->index.hasType(f.type)&&type(f.type).methods.stream().anyMatch(m->m.ref.args.size()==3&&m.ref.args.get(0).equals("J")&&m.ref.args.get(1).equals(direction.result))).toList();
-        Field shape=unique("background.shape",shapes.stream().filter(f->!body(draw).writes.contains(f)).toList());
-        if(shape!=null)try { bindComposerFade(node,background,shape.type); }
-        catch(RuntimeException e){roles.setProperty("fade.failure",e.toString());}
-        if(shape!=null)method("shape.outline",shape.type,b->b.ref.args.size()==3&&b.ref.args.get(0).equals("J")&&b.ref.args.get(1).equals(direction.result));
+        // Determine the roles independently of the optimizer's argument order.
         Field canvasScope=unique("scope.canvasScope",body(direction).reads.stream().filter(f->f.owner.equals(scope)).toList());
-        if(canvasScope!=null){
-            Field params=unique("scope.parameters",body(direction).reads.stream().filter(f->f.owner.equals(canvasScope.type)).toList());
-            if(params!=null){
-                field("parameters.size",params.type,f->f.type.equals("J"));
-                field("parameters.direction",params.type,f->f.type.equals(direction.result));
-                if(shape!=null){Ref outline=type(shape.type).methods.get(0).ref;if(outline.args.size()==3)field("parameters.density",params.type,f->f.type.equals(outline.args.get(2)));}
-                field("parameters.canvas",params.type,f->f.type.equals(canvasApi));
+        if(canvasScope==null)return;
+        Field params=unique("scope.parameters",body(direction).reads.stream().filter(f->f.owner.equals(canvasScope.type)).toList());
+        if(params==null)return;
+        field("parameters.size",params.type,f->f.type.equals("J"));
+        field("parameters.direction",params.type,f->f.type.equals(direction.result));
+        field("parameters.canvas",params.type,f->f.type.equals(canvasApi));
+        Field density=field("parameters.density",params.type,f->index.hasType(f.type)&&type(f.type).methods.stream()
+            .anyMatch(m->m.ref.name.equals("getDensity")&&args(m.ref)&&m.ref.result.equals("F")));
+        if(density==null)return;
+        // Background reads the current shape, then caches the shape, outline,
+        // size and direction together. Reject unrelated draw modifiers.
+        record Background(Ref draw,Field shape,Ref outline) {}
+        List<Background> matches=new ArrayList<>();
+        for(Body b:all()){
+            if(!b.ref.result.equals("V")||!args(b.ref,scope)||!b.calls.contains(content)
+                ||!b.calls.contains(direction)||!node.equals(type(b.ref.owner).parent))continue;
+            Set<Field> cached=new HashSet<>();
+            for(Field f:b.writes)if(f.owner.equals(b.ref.owner))cached.add(f);
+            if(cached.stream().noneMatch(f->f.type.equals("J"))||cached.stream().noneMatch(f->f.type.equals(direction.result)))continue;
+            for(Field f:new LinkedHashSet<>(b.reads)){
+                if(!f.owner.equals(b.ref.owner)||cached.contains(f)||!index.hasType(f.type)
+                    ||cached.stream().noneMatch(previous->previous.type.equals(f.type)))continue;
+                for(Body candidate:type(f.type).methods){
+                    Ref r=candidate.ref;
+                    if((candidate.flags&8)==0&&r.args.size()==3&&r.args.contains("J")&&r.args.contains(direction.result)
+                        &&r.args.contains(density.type)&&index.hasType(r.result)&&cached.stream().anyMatch(value->value.type.equals(r.result)))
+                        matches.add(new Background(b.ref,f,r));
+                }
             }
         }
+        Ref draw=unique("background.draw",matches.stream().map(Background::draw).toList());
+        if(draw==null)return;
+        String background=draw.owner;unique("background.type",List.of(background));
+        Field shape=unique("background.shape",matches.stream().map(Background::shape).toList());
+        Ref outline=unique("shape.outline",matches.stream().map(Background::outline).toList());
+        if(shape==null||outline==null)return;
+        try { bindComposerFade(node,background,shape.type); }
+        catch(RuntimeException e){roles.setProperty("fade.failure",e.toString());}
         List<Body> invalidations=type(coord).methods.stream().filter(b->args(b.ref)&&b.ref.result.equals("V")&&b.calls.contains(b.ref)&&
             b.reads.stream().anyMatch(f->f.owner.equals(coord)&&f.type.equals(coord))&&
             b.calls.stream().anyMatch(c->!c.owner.equals(coord)&&c.result.equals("V")&&args(c))).toList();
@@ -198,13 +252,18 @@ public final class ChatGptNativeContract {
         if(root!=null)unique("coordinate.screen",packed.stream().filter(b->b.calls.contains(root)&&b.reads.stream().anyMatch(f->f.owner.equals(VIEW)&&f.type.equals("[F"))).map(b->b.ref).toList());
         Ref matrix=method("coordinate.relativeMatrix",coord,b->b.ref.result.equals("V")&&b.ref.args.size()==2&&b.ref.args.get(1).equals("[F")&&!b.ref.args.get(0).equals(coord));
         if(matrix!=null){String coordsApi=matrix.args.get(0);method("coordinate.size",coordsApi,b->args(b.ref)&&b.ref.result.equals("J"));}
-        field("layout.owner",LAYOUT,f->f.type.equals("Landroidx/compose/ui/node/Owner;"));
-        Ref placed=method("layout.placed",LAYOUT,b->args(b.ref)&&b.ref.result.equals("Ljava/lang/Boolean;"));
+        // Owner can be narrowed to the concrete platform view by the optimizer.
+        // Only accept the field used during the layout's semantics lifecycle.
+        String ownerApi="Landroidx/compose/ui/node/Owner;";
+        field("layout.owner",LAYOUT,f->(f.type.equals(ownerApi)||f.type.equals(VIEW))
+            &&type(LAYOUT).methods.stream().anyMatch(m->m.reads.contains(f)&&m.calls.stream()
+                .anyMatch(r->r.owner.equals(ownerApi)&&r.name.equals("getSemanticsOwner")&&args(r))));
         method("layout.children",LAYOUT,this::childrenGetter);
         unique("node.delegate",body(content).reads.stream().filter(f->f.type.equals(node)&&!f.owner.equals(node)).toList());
         Ref text=method("layout.description",LAYOUT,b->b.ref.name.equals("toString")&&args(b.ref)&&b.strings.contains(" deactivated: "));
         if(text!=null)unique("layout.deactivated",body(text).labelled.getOrDefault(" deactivated: ",List.of()).stream().filter(f->f.owner.equals(LAYOUT)&&f.type.equals("Z")).toList());
         if(text!=null){
+            unique("layout.placed",placementCandidates(type(LAYOUT),body(text)));
             var virtualFields=body(text).labelled.getOrDefault(" isVirtual: ",List.of());
             Field virtual=unique("layout.virtual",virtualFields.stream().filter(f->f.owner.equals(LAYOUT)&&f.type.equals("Z")).toList());
             if(virtual!=null)method("layout.parent",LAYOUT,b->args(b.ref)&&b.ref.result.equals(LAYOUT)
@@ -221,7 +280,6 @@ public final class ChatGptNativeContract {
         } catch (RuntimeException error) {
             roles.setProperty("semanticsChangesFailure", error.toString());
         }
-        Ref outline=shape==null?null:type(shape.type).methods.stream().filter(b->b.ref.args.size()==3&&b.ref.args.get(0).equals("J")&&b.ref.args.get(1).equals(direction.result)).map(b->b.ref).findFirst().orElse(null);
         if(outline!=null){
             // A border draws content first, then outlines the shape and rounds its stroke to pixels.
             unique("border.draw",all().stream().filter(m->args(m.ref,scope)&&m.ref.result.equals("V")
@@ -295,7 +353,9 @@ public final class ChatGptNativeContract {
             .filter(body -> body.strings.contains("elevatedContentGradient"))
             .flatMap(body -> body.calls.stream())
             .filter(call -> call.name.equals("<init>") && call.args.size() == 4
-                && call.args.get(0).startsWith("L") && call.args.subList(1, 4).equals(List.of("I", "J", "Z")))
+                && call.args.get(0).startsWith("L") && call.args.contains("J") && call.args.contains("Z")
+                && index.hasType(call.owner) && type(call.owner).methods.stream()
+                    .anyMatch(m -> args(m.ref) && m.ref.result.equals(node)))
             .toList());
         if (element == null || !index.hasType(element.owner)) return;
         Ref created = unique("searchGradient.nodeConstructor", type(element.owner).methods.stream()
@@ -318,15 +378,25 @@ public final class ChatGptNativeContract {
     // Verify the cache lambda and its draw closure before touching any shared cache node.
     private void bindComposerFade(String node,String background,String shape){
         List<Body> fades=all().stream().filter(m->m.strings.contains("ComposerSurfaceFade")
-            &&m.ref.result.equals("V")&&m.calls.stream().anyMatch(c->args(c,"Ljava/util/List;","F","F","I"))).toList();
+            &&m.ref.result.equals("V")).toList();
         if(fades.size()!=1)return;
         Body fade=fades.get(0);
         Ref fill=unique("fade.fill",fade.calls.stream().filter(r->r.args.size()==4&&r.args.get(0).equals(r.result)
             &&r.args.get(2).equals(shape)&&r.args.get(3).equals("I")).toList());
         if(fill==null)return;
         field("fade.brush",background,f->f.type.equals(fill.args.get(1)));
-        unique("fade.gradient",fade.calls.stream().filter(r->args(r,"Ljava/util/List;","F","F","I")
-            &&index.hasType(r.result)&&fade.calls.indexOf(r)<fade.calls.indexOf(fill)).map(r->r.result).toList());
+        // LinearGradient can be constructed inline or through the Brush factory.
+        Set<String> gradients=new HashSet<>();
+        for(Ref r:fade.calls.subList(0,fade.calls.indexOf(fill))){
+            String value=r.name.equals("<init>") ? r.owner : r.result;
+            if(!r.args.contains("Ljava/util/List;")||!r.args.contains("I"))continue;
+            String ancestor=value;
+            for(int depth=0;depth<4&&index.hasType(ancestor);depth++){
+                ancestor=type(ancestor).parent;
+                if(fill.args.get(1).equals(ancestor)){gradients.add(value);break;}
+            }
+        }
+        unique("fade.gradient",gradients);
         Set<Field> tags=new HashSet<>();
         for(Ref r:fade.calls)if(args(r,fill.result,"Ljava/lang/String;")&&r.result.equals(fill.result)&&body(r)!=null)
             for(Ref ctor:body(r).calls)if(ctor.name.equals("<init>")&&args(ctor,"Ljava/lang/String;")&&index.hasType(ctor.owner))
@@ -336,19 +406,22 @@ public final class ChatGptNativeContract {
         unique("fade.tag",tags);
     }
 
+    private static boolean brushRecipe(Ref r){
+        return r.args.size()==2 && r.args.contains("F") && r.args.contains("J") && r.result.startsWith("L");
+    }
     private boolean insetBrushBuilder(Ref ctor) {
         if(!ctor.name.equals("<init>") || ctor.args.size()!=4 || !ctor.args.get(0).equals("J")
             || !index.hasType(ctor.owner) || !type(ctor.owner).interfaces.contains("Lkotlin/jvm/functions/Function1;"))return false;
         for(Body lambda:type(ctor.owner).methods){
             if(!args(lambda.ref,"Ljava/lang/Object;") || !lambda.ref.result.equals("Ljava/lang/Object;"))continue;
             for(Ref brush:lambda.calls){
-                if(!args(brush,"F","J") || !brush.result.startsWith("L") || body(brush)==null)continue;
-                if(body(brush).calls.stream().noneMatch(r->r.result.equals(brush.result)&&r.args.size()==3
-                    &&r.args.get(0).startsWith("[L")&&r.args.get(1).equals("F")&&r.args.get(2).equals("I")))continue;
+                if(!brushRecipe(brush) || body(brush)==null)continue;
+                if(body(brush).calls.stream().noneMatch(r->r.result.equals(brush.result)&&r.args.size()>=3
+                    &&r.args.get(0).startsWith("[L")&&r.args.contains("F")&&r.args.contains("I")))continue;
                 for(Ref draw:lambda.calls)if(draw.name.equals("<init>")&&draw.args.size()==5
-                    &&draw.args.get(3).equals("F")&&draw.args.get(4).equals(brush.result)
-                    &&draw.args.get(2).equals(ctor.args.get(2))&&draw.args.get(0).equals(ctor.args.get(3))
-                    &&draw.args.get(1).equals(ctor.args.get(3)))return true;
+                    &&draw.args.contains("F")&&draw.args.contains(brush.result)
+                    &&draw.args.contains(ctor.args.get(2))&&draw.args.contains(ctor.args.get(3))
+                    &&(draw.args.contains(ctor.args.get(1))||Collections.frequency(draw.args,ctor.args.get(3))==2))return true;
             }
         }
         return false;
@@ -418,7 +491,7 @@ public final class ChatGptNativeContract {
             // Both builders must use the same cache factory and the same gradient recipe.
             Set<Ref> recipes = new HashSet<>();
             for(Body m:type(builder.owner).methods) for(Ref r:m.calls)
-                if(args(r,"F","J") && r.result.startsWith("L")) recipes.add(r);
+                if(brushRecipe(r)) recipes.add(r);
             // A separate inset mask lives on the page, not on the dock. Its
             // callback clips a brush to the gap above the navigation insets.
             Set<String> insetBuilders = new HashSet<>();
@@ -441,17 +514,22 @@ public final class ChatGptNativeContract {
             Set<String> tabs = new HashSet<>();
             for(Body entry:index.methods.values()){
                 if(!entry.strings.contains("MainTabBarHost") || !entry.strings.contains("main-tab-bar"))continue;
-                for(Ref r:entry.calls){
-                    if(!r.result.equals(modifier)||r.args.size()!=3||!r.args.get(0).equals(modifier)
-                        ||!r.args.get(1).equals("J")||body(r)==null||!body(r).calls.contains(cache))continue;
-                    for(Ref ctor:body(r).calls){
+                // A small tab modifier may have been inlined into the host.
+                List<Body> hosts=new ArrayList<>();
+                hosts.add(entry);
+                for(Ref r:entry.calls)if(r.result.equals(modifier)&&r.args.contains(modifier)
+                    &&r.args.contains("J")&&body(r)!=null)hosts.add(body(r));
+                for(Body host:hosts){
+                    int cacheIndex=host.calls.indexOf(cache);
+                    if(cacheIndex<0)continue;
+                    for(Ref ctor:host.calls.subList(0,cacheIndex)){
                         if(!ctor.name.equals("<init>")||!ctor.args.contains("J")||!index.hasType(ctor.owner)
                             ||!type(ctor.owner).interfaces.contains(function))continue;
                         for(Body lambda:type(ctor.owner).methods)
                             if(args(lambda.ref,object)&&lambda.ref.result.equals(object)
                                 &&lambda.calls.stream().anyMatch(recipes::contains)
                                 &&lambda.calls.stream().anyMatch(v->v.name.equals("<init>")&&v.args.size()==2
-                                    &&v.args.get(0).equals("F")&&recipes.stream().anyMatch(p->p.result.equals(v.args.get(1)))))
+                                    &&v.args.contains("F")&&recipes.stream().anyMatch(p->v.args.contains(p.result))))
                                 tabs.add(ctor.owner);
                     }
                 }
@@ -719,7 +797,12 @@ public final class ChatGptNativeContract {
             if(count<0||(long)start+count*2L>b.length)throw new IOException("DEX code bounds");
             
             String label=null;Map<Integer,Object> registers=new HashMap<>();
+            boolean layoutDescription=r.owner.equals(LAYOUT)&&r.name.equals("toString")&&args(r);
             for(int pos=0;pos<count;){int word=u2(start+pos*2),op=word&255,w=instructionWidth(start,pos,count,word);
+                // Optimizers can hoist the getter ahead of all builder calls.
+                // Track its move-result through the actual append argument.
+                if(layoutDescription&&op==0x0a&&!body.calls.isEmpty())
+                    registers.put(word>>>8,body.calls.get(body.calls.size()-1));
                 if(op==0x1a||op==0x1b){String value=str(op==0x1a?u2(start+(pos+1)*2):u4(start+(pos+1)*2));body.strings.add(value);registers.put(word>>>8,value);}
                 if((op>=0x6e&&op<=0x72)||(op>=0x74&&op<=0x78)){
                     Ref call=ref(u2(start+(pos+1)*2));body.calls.add(call);
@@ -728,6 +811,13 @@ public final class ChatGptNativeContract {
                         Object value=registers.get(argument);
                         if(value instanceof String)label=(String)value;
                         else if(value instanceof Field && label!=null){body.labelled.computeIfAbsent(label,k->new ArrayList<>()).add((Field)value);label=null;}
+                        else if(layoutDescription){
+                            if(" isPlaced: ".equals(label)&&value instanceof Ref&&args(call,"Z")){
+                                if(body.placementCalls.isEmpty())body.placementCalls=new ArrayList<>();
+                                body.placementCalls.add((Ref)value);
+                            }
+                            label=null;
+                        }
                     }
                 }
                 if(op==0x01||op==0x04||op==0x07){int destination=(word>>>8)&15,source=word>>>12;registers.put(destination,registers.get(source));}

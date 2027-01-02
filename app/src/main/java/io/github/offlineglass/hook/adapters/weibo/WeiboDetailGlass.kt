@@ -261,7 +261,7 @@ internal object WeiboDetailGlass {
             if (view.paddingBottom != bottom) {
                 view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bottom)
             }
-            view.clipToPadding = clip
+            if (view.clipToPadding != clip) view.clipToPadding = clip
         }
     }
 

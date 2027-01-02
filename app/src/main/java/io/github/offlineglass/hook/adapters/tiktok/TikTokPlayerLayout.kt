@@ -1,5 +1,6 @@
 package io.github.offlineglass.hook.adapters.tiktok
 
+import io.github.offlineglass.hook.adapters.shortfeed.isTallVideo
 import android.view.Gravity
 import android.view.SurfaceView
 import android.view.TextureView
@@ -16,7 +17,6 @@ internal object TikTokPlayerLayout {
     private var coverId = 0
     private val modal = TikTokPageLayout()
     private val media = java.util.WeakHashMap<View, Boolean>()
-    private val diagnosed = java.util.WeakHashMap<View, Boolean>()
     fun owns(view: View) = media.containsKey(view)
 
     fun install(loader: ClassLoader) {
@@ -30,35 +30,23 @@ internal object TikTokPlayerLayout {
                 media[view] = true
                 if (view is TextureView) TikTokTextureHooks.observe(view)
                 TikTokVideoCenter.prepare(view)
-                val root = view.rootView
-                if (root.isAttachedToWindow && diagnosed.put(root, true) == null) view.postDelayed({
-                    runCatching {
-                        val lines = ArrayList<String>()
-                        var node: View? = view
-                        for (depth in 0..20) {
-                            val current = node ?: break
-                            val xy = IntArray(2).also(current::getLocationInWindow)
-                            val p = current.layoutParams
-                            lines += "${current.javaClass.name}/${AdapterNavigationSearch.resourceEntryName(current)} xy=${xy.toList()} size=${current.width}x${current.height} lp=${p?.width}x${p?.height} pad=${current.paddingTop}/${current.paddingBottom} margin=${(p as? ViewGroup.MarginLayoutParams)?.topMargin}/${(p as? ViewGroup.MarginLayoutParams)?.bottomMargin}"
-                            node = current.parent as? View
-                        }
-                        java.io.File(view.context.getExternalFilesDir(null), "tiktok_media_geometry.txt").writeText(lines.joinToString("\n"))
-                    }
-                }, 1500L)
             }
         })
         XposedBridge.hookAllMethods(View::class.java, "setLayoutParams", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val view = param.thisObject as? View ?: return
-                if (!owns(view) && view !is SurfaceView && view !is TextureView) {
-                    if (coverId == 0) coverId = view.resources.getIdentifier("cover", "id", "com.zhiliaoapp.musically")
-                    if (coverId == 0 || view.id != coverId) return
-                }
-                val parent = view.parent as? ViewGroup ?: return
-                if (!owns(view) && AdapterNavigationSearch.resourceEntryName(parent) != "player_view" &&
-                    view.id != coverId) return
                 val original = param.args.firstOrNull() as? FrameLayout.LayoutParams ?: return
-                if (original.width <= 0 || original.height <= 0 || modal.overlayVisible(view.rootView)) return
+                if (original.width <= 0 || original.height <= 0) return
+                val parent = view.parent as? ViewGroup ?: return
+                val player = owns(view)
+                if (!player && view !is SurfaceView && view !is TextureView) {
+                    if (view.id == View.NO_ID) return
+                    if (coverId == 0) coverId = view.resources.getIdentifier("cover", "id",
+                        "com.zhiliaoapp.musically").takeIf { it != 0 } ?: View.NO_ID
+                    if (view.id != coverId) return
+                }
+                if (!player && (coverId <= 0 || view.id != coverId) &&
+                    AdapterNavigationSearch.resourceEntryName(parent) != "player_view") return
                 val viewport = TikTokVideoCenter.feedViewport(view) ?: return
                 param.args[0] = fit(original, viewport.first, viewport.second, tallVideoFill(view))
             }
@@ -79,13 +67,12 @@ internal object TikTokPlayerLayout {
 
     fun tallVideoFill(view: View): Boolean {
         val config = io.github.offlineglass.hook.HookConfigReader.read(view.context, "com.zhiliaoapp.musically")
-        return config.enabled && config.tiktokTallVideoFill
+        return config.enabled && config.tallVideoFill
     }
 
     fun fit(original: FrameLayout.LayoutParams, width: Int, height: Int,
             fillTallVideo: Boolean = false): FrameLayout.LayoutParams {
-        val atLeastNineSixteen = original.height.toLong() * 9 + 16 >= original.width.toLong() * 16
-        val fillHeight = fillTallVideo && atLeastNineSixteen
+        val fillHeight = fillTallVideo && isTallVideo(original.width, original.height)
         val scale = if (fillHeight) height.toDouble() / original.height
             else minOf(width.toDouble()/original.width, height.toDouble()/original.height)
         val h = if (fillHeight) height.coerceAtLeast(1) else (original.height*scale).toInt().coerceAtLeast(1)

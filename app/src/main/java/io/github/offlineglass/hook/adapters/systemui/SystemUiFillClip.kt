@@ -7,7 +7,6 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.view.View
 import android.view.ViewOutlineProvider
-import io.github.offlineglass.hook.setBottomBarSquircle
 import java.lang.ref.WeakReference
 
 /** Native progress owns both its animated rectangle and the small radius of its leading edge. */
@@ -28,8 +27,8 @@ internal class SystemUiFillClip(host: View) {
     fun backdrop(width: Int, height: Int, radius: Float, smoothing: Float): Path {
         val fitted = SystemUiMaterial.fittedRadius(width.toFloat(), height.toFloat(), radius)
         val smooth = when (smoothing) {
-            0f, SystemUiGlass.GLASMIO_CURVE, SystemUiGlass.SHADE_MIUIX_CURVE, SystemUiGlass.SLIDER_CURVE -> smoothing
-            else -> -if (smoothing.isFinite()) kotlin.math.abs(smoothing).coerceIn(.5f, 1f) else 1f
+            0f -> 0f
+            else -> SystemUiGlass.GLASMIO_CURVE
         }
         if (fullWidth != width || fullHeight != height || fullRadius != fitted || fullSmoothing != smooth) {
             fullWidth = width; fullHeight = height; fullRadius = fitted; fullSmoothing = smooth
@@ -37,9 +36,6 @@ internal class SystemUiFillClip(host: View) {
             if (smooth == 0f) { backdrop.reset(); backdrop.addRoundRect(fullBounds, fitted, fitted, Path.Direction.CW) }
             else if (smooth == SystemUiGlass.GLASMIO_CURVE)
                 SystemUiGlasmioCurve.setContour(backdrop, width.toFloat(), height.toFloat(), fitted)
-            else if (smooth == SystemUiGlass.SHADE_MIUIX_CURVE || smooth == SystemUiGlass.SLIDER_CURVE)
-                backdrop.set(SystemUiGlassCurve.contour(width.toFloat(), height.toFloat(), fitted, slider = smooth == SystemUiGlass.SLIDER_CURVE))
-            else backdrop.setBottomBarSquircle(fullBounds, fitted, smooth)
         }
         return backdrop
     }
@@ -47,7 +43,7 @@ internal class SystemUiFillClip(host: View) {
     fun clipBackdrop(canvas: Canvas, width: Int, height: Int, radius: Float, smoothing: Float) {
         val contour = backdrop(width, height, radius, smoothing)
         canvas.clipPath(contour)
-        if ((smoothing == SystemUiGlass.SLIDER_CURVE || smoothing == SystemUiGlass.GLASMIO_CURVE) && radius > 0f)
+        if (smoothing != 0f && radius > 0f)
             edgeCoverage.clip(canvas, contour, width, height)
     }
 

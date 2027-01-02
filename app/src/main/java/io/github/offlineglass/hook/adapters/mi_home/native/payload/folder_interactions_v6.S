@@ -1,3 +1,4 @@
+#ifndef LIQUIDTAB_LSP_INPROCESS
 .text
 .global mi_home_interaction_semantics_hook
 .hidden mi_home_interaction_semantics_hook
@@ -31,6 +32,7 @@ mi_home_interaction_semantics_hook:
     ldr x17, [x17]
     br x17
 .size mi_home_interaction_semantics_hook, .-mi_home_interaction_semantics_hook
+#endif
 
 .section .note.GNU-stack,"",%progbits
 

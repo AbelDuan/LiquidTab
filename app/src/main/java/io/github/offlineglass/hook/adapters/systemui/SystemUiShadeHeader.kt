@@ -45,7 +45,7 @@ internal object SystemUiShadeHeader {
         XposedBridge.hookMethod(draw, object : XC_MethodHook() {
             override fun beforeHookedMethod(p: MethodHookParam) {
                 val config = SystemUiGlass.config ?: return
-                if (!config.enabled || !config.usesShadeLiquidGlass) return
+                if (!config.rendersShadeGlass) return
                 val canvas = p.args[1] as Canvas
                 val child = p.args[2] as View
                 if (!canvas.isHardwareAccelerated || SystemUiScope.mode(child) != SystemUiScope.Mode.SHADE) return

@@ -45,6 +45,12 @@ internal object SystemUiSliderColor {
     }
 
     private val fills = WeakHashMap<View, Fill>()
+    // VolumeColumn.initColumn inflates with attachToRoot=false. The controller
+    // may then put the same column in an embedded or a standalone panel.
+    private val attachment = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = update(v)
+        override fun onViewDetachedFromWindow(v: View) = SystemUiScope.forget(v)
+    }
     private var selectedPalette = arrayListOf<Point>()
     private var activePalettes = emptySet<List<Point>>()
     private var getBlurMode: Method? = null
@@ -74,6 +80,7 @@ internal object SystemUiSliderColor {
         val id = view.resources.getIdentifier(colorResource, "color", "miui.systemui.plugin")
         if (id == 0) return
         fills[view] = Fill(view, id).also { it.original = copyPalette(getPalette?.invoke(view)) }
+        view.addOnAttachStateChangeListener(attachment)
         update(view)
     }
 
@@ -82,7 +89,7 @@ internal object SystemUiSliderColor {
         val fill = fills[view] ?: return null
         val original = fill.original?.takeIf { it == raw } ?: copyPalette(raw)
         fill.original = original
-        fill.selected = usesSolidFill(SystemUiGlass.config) && selectedPalette.isNotEmpty() && original in activePalettes
+        fill.selected = usesSolidFill(view) && selectedPalette.isNotEmpty() && original in activePalettes
         if (original.isNotEmpty() && view.foreground === fill) view.foreground = null
         return selectedPalette.takeIf { fill.selected }
     }
@@ -92,7 +99,7 @@ internal object SystemUiSliderColor {
         val fill = fills[view] ?: return
         val current = view.foreground
         val original = fill.original ?: return
-        val enabled = usesSolidFill(SystemUiGlass.config)
+        val enabled = usesSolidFill(view)
         val select = enabled && selectedPalette.isNotEmpty() && original in activePalettes
         if (select != fill.selected) {
             writing = true
@@ -111,14 +118,26 @@ internal object SystemUiSliderColor {
 
     fun geometryChanged(view: View) {
         if (Looper.myLooper() !== Looper.getMainLooper()) return
-        fills[view]?.takeIf { it === view.foreground }?.invalidateSelf()
+        // Only a mounted fill needs notification. Most views are unrelated.
+        val fill = view.foreground as? Fill ?: return
+        if (fills[view] === fill) fill.invalidateSelf()
     }
 
     fun refresh(previous: GlassConfig?, current: GlassConfig?) {
-        if (usesSolidFill(previous) != usesSolidFill(current)) fills.keys.toList().forEach(::update)
+        if (previous?.rendersShadeGlass != current?.rendersShadeGlass ||
+            previous?.controlsVolume != current?.controlsVolume) fills.keys.toList().forEach(::update)
     }
 
-    private fun usesSolidFill(config: GlassConfig?) = config?.let { it.enabled && it.usesShadeLiquidGlass } == true
+    fun refreshVolume() {
+        fills.keys.toList().forEach { if (SystemUiGlass.modeFor(it) == SystemUiScope.Mode.POPUP) update(it) }
+    }
+
+    private fun usesSolidFill(view: View): Boolean {
+        if (!view.isAttachedToWindow || SystemUiScope.nativeSliderChild(view)) return false
+        return if (SystemUiGlass.modeFor(view) == SystemUiScope.Mode.POPUP)
+            SystemUiGlass.config?.controlsVolume == true
+        else SystemUiGlass.config?.rendersShadeGlass == true
+    }
 
     fun activeCount() = fills.count { (view, fill) -> view.isAttachedToWindow && (fill.selected || view.foreground === fill) }
 

@@ -146,10 +146,12 @@ internal class ClassicalCompactNavigation(
             wrapper.alpha = fraction
             wrapper.translationX = x - wrapper.left
             wrapper.translationY = y - wrapper.top
-            wrapper.isClickable = fraction >= .65f
-            wrapper.importantForAccessibility = if (wrapper.isClickable) View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            val clickable = fraction >= .65f
+            if (wrapper.isClickable != clickable) wrapper.isClickable = clickable
+            val role = if (clickable) View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            wrapper.contentDescription = label
+            if (wrapper.importantForAccessibility != role) wrapper.importantForAccessibility = role
+            if (wrapper.contentDescription != label) wrapper.contentDescription = label
         }
     }
 }

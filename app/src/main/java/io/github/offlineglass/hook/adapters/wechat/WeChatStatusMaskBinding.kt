@@ -31,14 +31,10 @@ internal object WeChatStatusMaskBinding {
                 }
             })
         }
-        WeChatUiHooks.hookAllMethods(View::class.java, "setAlpha", object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                if (writing) return
-                val state = masks[param.thisObject] ?: return
-                state.nativeAlpha = param.args[0] as Float
-                param.args[0] = 0f
-            }
-        })
+        WeChatViewHooks.alpha({ if (writing) null else masks[it] }) { _, state, args ->
+            state.nativeAlpha = args[0] as Float
+            args[0] = 0f
+        }
     }
 
     fun bind(list: View) {

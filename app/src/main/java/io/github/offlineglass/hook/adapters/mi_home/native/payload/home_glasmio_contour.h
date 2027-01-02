@@ -68,4 +68,23 @@ struct Corner {
   return {sx*(1-lo*x),sy*(1-lo*y)};
  }
 };
+
+// Store only the dimensionless solution. Absolute vertices and native path
+// ownership stay with the caller. cx and cy are determined by sx and sy.
+struct CornerSamples {
+ struct Entry {
+  float sx=0,sy=0,strength=-1;
+  home_shape::Point points[segments+1]{};
+ } entries[4]{};
+ unsigned cursor=0;
+ const home_shape::Point* get(const Corner& field){
+  for(const auto& entry:entries)
+   if(entry.sx==field.sx&&entry.sy==field.sy&&entry.strength==field.strength)
+    return entry.points;
+  auto& entry=entries[cursor++%4];
+  for(unsigned j=0;j<=segments;++j)entry.points[j]=field.point(j,segments);
+  entry.sx=field.sx;entry.sy=field.sy;entry.strength=field.strength;
+  return entry.points;
+ }
+};
 }

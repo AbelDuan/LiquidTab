@@ -14,8 +14,8 @@ internal class XReplyPageSource(private val bridge: XComposeBridge) {
     private val coordinates=bridge.bindings.fields["hazeAreaCoordinate"]
         ?: bridge.fields(areaType).single { it.type==bridge.coordinateType }
     private val nativePaths=mutableMapOf<Class<*>,List<Field>?>()
-    var diagnostic="awaiting native Haze areas"
-        private set
+    private var layerCount=0
+    val diagnostic: String get()=if(layerCount==0) "awaiting native Haze areas" else "native Haze source layers=$layerCount"
     init {
         require(selection.declaringClass==bridge.drawMethod.declaringClass && selection.type==List::class.java)
         require(recording.declaringClass==areaType && recording.type==Boolean::class.javaPrimitiveType)
@@ -38,19 +38,36 @@ internal class XReplyPageSource(private val bridge: XComposeBridge) {
         return path[1].get(backend) as? RenderNode
     }
     data class Input(val node: RenderNode,val transform: Matrix)
-    fun resolve(consumer: Any,coordinate: Any): List<Input>? {
+    private val scratch=Matrix()
+    fun resolve(consumer: Any,coordinate: Any,previous: List<Input>?): List<Input>? {
         if(!selection.declaringClass.isInstance(consumer)) return null
         val selected=selection.get(consumer) as? List<*> ?: return null
         if(selected.isEmpty() || selected.size>32) return null
-        return selected.map { area ->
+        var updated=if(previous?.size==selected.size) null else ArrayList<Input>(selected.size)
+        for(i in selected.indices) {
+            val area=selected[i]
             if(area==null || !areaType.isInstance(area) || recording.getBoolean(area)) return null
             val position=coordinates.get(area) ?: return null
-            if(bridge.bounds(position)==null) return null
+            if(!bridge.hasBounds(position)) return null
             val graphicsLayer=layer.invoke(area) ?: return null
             val node=nativeNode(graphicsLayer) ?: return null
             if(!node.hasDisplayList()) return null
-            Input(node,bridge.transform(position,coordinate))
-        }.also { diagnostic="native Haze source layers=${it.size}" }
+            bridge.transform(position,coordinate,scratch)
+            // Only immutable snapshots may be retained by the front RenderNode.
+            // Keep sampling the live layer, including video and IME movement.
+            val old=previous?.getOrNull(i)
+            if(old!=null && old.node===node && old.transform==scratch) {
+                updated?.add(old)
+            } else {
+                val next=updated ?: ArrayList<Input>(selected.size).also { list ->
+                    for(j in 0 until i) list.add(requireNotNull(previous)[j])
+                    updated=list
+                }
+                next.add(Input(node,Matrix(scratch)))
+            }
+        }
+        layerCount=selected.size
+        return updated ?: previous
     }
     fun draw(canvas: Canvas,inputs: List<Input>,padding: Float) {
         for(input in inputs) {
@@ -62,5 +79,5 @@ internal class XReplyPageSource(private val bridge: XComposeBridge) {
             } finally { canvas.restoreToCount(save) }
         }
     }
-    fun clear() { nativePaths.clear() }
+    fun clear() { nativePaths.clear();layerCount=0 }
 }

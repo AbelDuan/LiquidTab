@@ -81,7 +81,10 @@ internal object SpotifyHomeTopBar {
         private val nativeChrome=SpotifyNativeTopChrome()
         private var scanAt = 0L
         private var startupLayoutAttempts=0
+        private val topViews = SpotifyTopViews(content)
+        private val visibilityBounds = Rect()
         private val startupLayout=ViewTreeObserver.OnGlobalLayoutListener {
+            topViews.clear()
             // Coalesce bounded startup layout signals into the existing pre-draw.
             // No scans, scheduled retries or whole-window draw veto here.
             if(!active && startupLayoutAttempts<12) {
@@ -108,6 +111,9 @@ internal object SpotifyHomeTopBar {
         private data class Behavior(val view: View, val params: ViewGroup.LayoutParams,
             val field: java.lang.reflect.Field, val original: Any, val setter: java.lang.reflect.Method)
         private val behaviors=ArrayList<Behavior>(2)
+        private class BehaviorAccess(val field: java.lang.reflect.Field, val setter: java.lang.reflect.Method)
+        private var coordinatorType: Class<*>? = null
+        private val scrollAccess = HashMap<Class<*>, BehaviorAccess?>()
         private var originalAlpha = 1f
         private var originalBackground: Drawable? = null
         private var originalElevation = 0f
@@ -129,7 +135,7 @@ internal object SpotifyHomeTopBar {
         private fun find(root: View,name: String): View? {
             val id=nativeIds.getOrPut(name) { activity.resources.getIdentifier(name,"id",activity.packageName) }
             if(id==0)return null
-            return root.findViewById<View>(id)?.takeUnless { it is AdapterOwnedOverlay || it is GlassHostLayout }
+            return topViews.find(root,id,name=="sidedrawer_compose_view")?.takeUnless { it is AdapterOwnedOverlay || it is GlassHostLayout }
         }
 
         private val attachState = object : View.OnAttachStateChangeListener {
@@ -137,6 +143,7 @@ internal object SpotifyHomeTopBar {
                 if(!stopped) { scanAt=0L;observeTree();content.postInvalidateOnAnimation() }
             }
             override fun onViewDetachedFromWindow(v: View) {
+                topViews.clear()
                 observer?.takeIf { it.isAlive }?.let { it.removeOnPreDrawListener(this@Session);it.removeOnGlobalLayoutListener(startupLayout) };observer=null
                 if(activity.isFinishing || activity.isDestroyed)stop()
             }
@@ -192,7 +199,7 @@ internal object SpotifyHomeTopBar {
             SpotifyTopDrawer.bind(overlay,activity)
             if (active) appbar?.let { it.translationY=0f;if(it.top!=0)it.offsetTopAndBottom(-it.top) }
             val drawer = find(content, "sidedrawer_compose_view")
-            if (drawer?.isShown == true && drawer.alpha>.001f && drawer.getGlobalVisibleRect(Rect())) {
+            if (drawer?.isShown == true && drawer.alpha>.001f && drawer.getGlobalVisibleRect(visibilityBounds)) {
                 // The drawer is an occluder, not a home-page exit. Keep native
                 // chrome suppressed and retain controls, scroll and bindings.
                 if(active) {
@@ -207,7 +214,7 @@ internal object SpotifyHomeTopBar {
             if (SpotifyTopContinuity.eager(activity,"home") || scanAt==0L || now-scanAt >= 350L || (nativeHeader!=null && nativeHeader!==header && nativeHeader.isShown) || (active && header?.isAttachedToWindow != true)) {
                 scanAt=now
                 val next = nativeHeader
-                if (next == null || !next.isShown || !next.getGlobalVisibleRect(Rect())) { deactivate(); return }
+                if (next == null || !next.isShown || !next.getGlobalVisibleRect(visibilityBounds)) { deactivate(); return }
                 if (header !== next) {
                     restore(); active=false; header=next; appbar=find(content,"app_bar") as? ViewGroup
                     binding=SpotifyHeaderBinding(next) { active && activity.hasWindowFocus() }; signature=""
@@ -538,7 +545,10 @@ internal object SpotifyHomeTopBar {
             if(behaviors.isEmpty()) detachNativeScroll(parent,current)
             val padding=feedTop+space
             if(current.paddingTop!=padding) current.setPadding(current.paddingLeft,padding,current.paddingRight,current.paddingBottom)
-            appliedTop=padding;current.clipToPadding=false
+            appliedTop=padding
+            // RecyclerView requests another layout even for an unchanged value
+            // once laid out. Pre-draw must not schedule its own next traversal.
+            if(current.clipToPadding)current.clipToPadding=false
             if(parent.width>0 && parent.height>0 && (current.top!=0 || current.height!=parent.height)) {
                 current.measure(View.MeasureSpec.makeMeasureSpec(parent.width,View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(parent.height,View.MeasureSpec.EXACTLY))
@@ -562,9 +572,14 @@ internal object SpotifyHomeTopBar {
             var branch: View=recycler
             while(branch.parent is View && branch.parent!==coordinator) branch=branch.parent as View
             val bar=appbar ?: return
-            fun read(view: View): Behavior? {
-                val params=view.layoutParams ?: return null
-                val field=params.javaClass.fields.filter { f ->
+            // LayoutParams can appear before CoordinatorLayout publishes its
+            // behavior. Cache only class metadata, including structural misses.
+            if (coordinatorType !== coordinator.javaClass) {
+                coordinatorType = coordinator.javaClass
+                scrollAccess.clear()
+            }
+            fun resolve(type: Class<*>): BehaviorAccess? {
+                val field=type.fields.filter { f ->
                     !java.lang.reflect.Modifier.isStatic(f.modifiers) && f.type.methods.any { m ->
                         m.returnType==Boolean::class.javaPrimitiveType && m.parameterCount==3 &&
                             m.parameterTypes[0].isInstance(coordinator) &&
@@ -573,14 +588,25 @@ internal object SpotifyHomeTopBar {
                             m.parameterTypes[2]==Int::class.javaPrimitiveType
                     }
                 }.singleOrNull()?.apply { isAccessible=true } ?: return null
-                val value=field.get(params) ?: return null
-                val setter=params.javaClass.methods.singleOrNull { m ->
+                val setter=type.methods.singleOrNull { m ->
                     m.parameterCount==1 && m.parameterTypes[0]==field.type && m.returnType==Void.TYPE
                 } ?: return null
-                return Behavior(view,params,field,value,setter)
+                return BehaviorAccess(field, setter)
             }
-            val pair=listOfNotNull(read(bar),read(branch))
-            if(pair.size!=2)return
+            fun read(view: View): Behavior? {
+                val params = view.layoutParams ?: return null
+                val type = params.javaClass
+                if (!scrollAccess.containsKey(type)) {
+                    if (scrollAccess.size >= 8) scrollAccess.clear()
+                    scrollAccess[type] = resolve(type)
+                }
+                val access = scrollAccess[type] ?: return null
+                val value = access.field.get(params) ?: return null
+                return Behavior(view, params, access.field, value, access.setter)
+            }
+            val header = read(bar) ?: return
+            val body = read(branch) ?: return
+            val pair = listOf(header, body)
             try {
                 pair.forEach { it.setter.invoke(it.params,null);it.view.requestLayout() }
                 behaviors.addAll(pair)
@@ -617,6 +643,7 @@ internal object SpotifyHomeTopBar {
             cachedSceneTime=Long.MIN_VALUE
         }
         fun stop() {
+            topViews.clear()
             if(stopped)return
             stopped=true;restore();active=false
             overlay.focusChanged=null

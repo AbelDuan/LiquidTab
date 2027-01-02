@@ -6,7 +6,10 @@ import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.util.Log
+import java.lang.ref.WeakReference
+import java.util.WeakHashMap
 import io.github.offlineglass.hook.adapters.bilibili.BilibiliCommentGlass
 import io.github.offlineglass.hook.adapters.bilibili.BilibiliDetailInsetsHooks
 import io.github.offlineglass.hook.adapters.bilibili.BilibiliInCommentIndex
@@ -45,31 +48,74 @@ internal object BilibiliInCommentHooks {
             installCompose(loader, abi)
             runCatching {
                 val layout = abi.viewportLayout()
-                abi.viewportInsetCallers().forEach { XposedBridge.framework().deoptimize(it) }
-                BilibiliDetailInsetsHooks.bindCommentViewportDispatch(layout.declaringClass)
                 viewportType = layout.declaringClass
+                runCatching {
+                    abi.viewportInsetCallers().forEach { XposedBridge.framework().deoptimize(it) }
+                    BilibiliDetailInsetsHooks.bindCommentViewportDispatch(layout.declaringClass)
+                }.onFailure { Log.w(TAG, "Comment inset dispatch unavailable", it) }
                 val invalidate = runCatching { abi.compositionInvalidator() }
-                    .onFailure { Log.w(TAG, "Existing comment composition unavailable", it) }
-                    .getOrElse { { _: View -> } }
-                BilibiliDetailInsetsHooks.refreshCommentInsets(layout.declaringClass, invalidate)
+                    .onFailure { Log.w(TAG, "Existing comment composition unavailable", it) }.getOrNull()
+                if (invalidate != null) runCatching {
+                    val id = context.resources.getIdentifier("comment_container", "id", context.packageName)
+                    if (id > 0) XposedBridge.hookMethod(layout, CommentLayout(id, invalidate))
+                }.onFailure { Log.w(TAG, "Comment layout recovery unavailable", it) }
+                BilibiliDetailInsetsHooks.refreshCommentInsets(layout.declaringClass) { host ->
+                    if (invalidate != null) runCatching { invalidate(host) }
+                        .onFailure { Log.w(TAG, "Existing comment composition", it) }
+                }
             }.onFailure { Log.w(TAG, "Native viewport geometry retained", it) }
         }
 
         // A validated cache needs only reflection. Install it before the page
         // can make its first composition, without waiting for a posted callback.
         BilibiliInCommentIndex.cached(apk, cache.path)?.let { cached ->
-            runCatching { activate(BilibiliInCommentAbi(cached, loader)) }
-                .onFailure { Log.w(TAG, "Cached comment contract unavailable", it) }
-            return
+            val linked = runCatching {
+                BilibiliInCommentAbi(cached, loader).also {
+                    if (!cached.containsKey("listFailure")) it.listBinding
+                }
+            }.onFailure { Log.w(TAG, "Rebuilding invalid cached comment contract", it) }.getOrNull()
+            if (linked != null) {
+                runCatching { activate(linked) }.onFailure { Log.w(TAG, "Comment installation failed", it) }
+                return
+            }
         }
         Thread({
-            val linked = runCatching { BilibiliInCommentAbi(BilibiliInCommentIndex.resolve(apk, cache.path), loader) }
+            val linked = runCatching { BilibiliInCommentAbi(BilibiliInCommentIndex.rebuild(apk, cache.path), loader) }
             main.post {
                 linked.mapCatching(::activate)
-                    .onSuccess { Log.i(TAG, "Verified comment input, buttons and list") }
+                    .onSuccess { Log.i(TAG, "Verified comment controls, list=${linked.getOrNull()?.listInstalled}") }
                     .onFailure { Log.w(TAG, "Native comment UI retained", it) }
             }
         }, "LiquidTab-in-comment-contract").start()
+    }
+
+    // Discovery can finish before the detail window is registered or while
+    // Compose has no slots. Catch that first usable layout without polling.
+    private class CommentLayout(
+        private val containerId: Int,
+        private val recover: (View) -> Unit,
+    ) : XC_MethodHook() {
+        private val containers = WeakHashMap<View, WeakReference<ViewGroup>>()
+        private val pending = WeakHashMap<View, Boolean>()
+        override fun afterHookedMethod(param: MethodHookParam) {
+            val viewport = param.thisObject as? ViewGroup ?: return
+            if (!viewport.isAttachedToWindow || viewport.height <= 0 || viewport.width <= 0) return
+            val slot = containers[viewport]?.get()?.takeIf { it.isAttachedToWindow &&
+                generateSequence(it.parent as? View) { parent -> parent.parent as? View }.any { parent -> parent === viewport } }
+                ?: (viewport.findViewById<View>(containerId) as? ViewGroup)?.also {
+                    containers[viewport] = WeakReference(it)
+                } ?: return
+            if (slot.childCount != 1) return
+            val host = slot.getChildAt(0) as? ViewGroup ?: return
+            if (host.javaClass.name != "androidx.compose.ui.platform.ComposeView" ||
+                host.width <= 0 || host.height <= 0 || host.childCount == 0 ||
+                BilibiliCommentGlass.hasInternationalControls(host.getChildAt(0)) || pending.put(host, true) != null) return
+            host.post {
+                pending.remove(host)
+                if (host.parent === slot && host.isAttachedToWindow) runCatching { recover(host) }
+                    .onFailure { Log.w(TAG, "Comment layout recovery failed", it) }
+            }
+        }
     }
 
     private fun installCompose(loader: ClassLoader, abi: BilibiliInCommentAbi) {
@@ -81,12 +127,7 @@ internal object BilibiliInCommentHooks {
         val divider = key("CARD_DIVIDER")
         val page = key("PAGE_BACKGROUND")
         val sort = key("SORT")
-        val composerIndex = abi.lazyColumn.parameterTypes.indexOfFirst { it.name == "androidx.compose.runtime.Composer" }
-        val paddingType = abi.lazyColumn.parameterTypes[2]
-        check(composerIndex > 7 && abi.bottomPadding.declaringClass == paddingType && paddingType.isInterface)
-
         XposedBridge.framework().deoptimize(abi.input)
-        XposedBridge.framework().deoptimize(abi.list)
 
         // Install the entry hook last so a partial hook installation never strips native backgrounds.
         XposedBridge.hookMethod(abi.color, object : XC_MethodHook() {
@@ -130,42 +171,9 @@ internal object BilibiliInCommentHooks {
                 param.args[3] = 0f
             }
         })
-        XposedBridge.hookMethod(abi.list, object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) { listDepth.set((listDepth.get() ?: 0) + 1) }
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val depth = (listDepth.get() ?: 1) - 1
-                if (depth == 0) listDepth.remove() else listDepth.set(depth)
-            }
-        })
-        XposedBridge.hookMethod(abi.lazyColumn, object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                if ((listDepth.get() ?: 0) == 0) return
-                runCatching {
-                    val view = abi.view(param.args[composerIndex]) ?: return
-                    if (!view.isAttachedToWindow || view.rootView !is android.view.ViewGroup) return
-                    val current = param.args[0] ?: abi.empty
-                    val listKey = param.args[1] ?: param.args[composerIndex - 1] ?: return
-                    val padding = param.args[2]
-                    val density = view.resources.displayMetrics.density
-                    val bottom = 44f + glassHostBottomMarginPx(view) / density + 8f
-                    val withSafeEnd = Proxy.newProxyInstance(loader, arrayOf(paddingType)) { self, method, args ->
-                        when {
-                            method == abi.bottomPadding -> maxOf(bottom, (padding?.let { method.invoke(it) } as? Float) ?: 0f)
-                            method.name == "equals" -> self === args?.firstOrNull()
-                            method.name == "hashCode" -> System.identityHashCode(self)
-                            method.name == "toString" -> "LiquidTabCommentPadding"
-                            padding != null -> method.invoke(padding, *(args ?: emptyArray()))
-                            else -> 0f
-                        }
-                    }
-                    val modifier = BilibiliCommentGlass.viewport(view, current, listKey = listKey)
-                    param.args[0] = modifier
-                    param.args[2] = withSafeEnd
-                    // Modifier and content padding are arguments 0 and 2.
-                    param.args[param.args.lastIndex] = (param.args.last() as Int) and 5.inv()
-                }.onFailure { Log.w(TAG, "Comment list binding", it) }
-            }
-        })
+        runCatching { installList(loader, abi, abi.listBinding) }
+            .onSuccess { abi.listInstalled = true }
+            .onFailure { Log.w(TAG, "Comment list unavailable, retaining native row space", it) }
         XposedBridge.hookAllMethods(Activity::class.java, "dispatchTouchEvent", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val activity = param.thisObject as? Activity ?: return
@@ -181,6 +189,48 @@ internal object BilibiliInCommentHooks {
             override fun afterHookedMethod(param: MethodHookParam) {
                 composing.remove()
                 BilibiliCommentGlass.end()
+            }
+        })
+    }
+
+    private fun installList(loader: ClassLoader, abi: BilibiliInCommentAbi, binding: BilibiliInCommentAbi.ListBinding) {
+        val composerIndex = binding.composerIndex
+        val paddingType = binding.paddingType
+        XposedBridge.framework().deoptimize(binding.list)
+        XposedBridge.hookMethod(binding.list, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) { listDepth.set((listDepth.get() ?: 0) + 1) }
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val depth = (listDepth.get() ?: 1) - 1
+                if (depth == 0) listDepth.remove() else listDepth.set(depth)
+            }
+        })
+        XposedBridge.hookMethod(binding.lazyColumn, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                if ((listDepth.get() ?: 0) == 0) return
+                runCatching {
+                    val view = abi.view(param.args[composerIndex]) ?: return
+                    if (!view.isAttachedToWindow || view.rootView !is android.view.ViewGroup) return
+                    val current = param.args[0] ?: abi.empty
+                    val listKey = param.args[1] ?: param.args[composerIndex - 1] ?: return
+                    val padding = param.args[2]
+                    val density = view.resources.displayMetrics.density
+                    val bottom = 44f + glassHostBottomMarginPx(view) / density + 8f
+                    val withSafeEnd = Proxy.newProxyInstance(loader, arrayOf(paddingType)) { self, method, args ->
+                        when {
+                            method == binding.bottomPadding -> maxOf(bottom, (padding?.let { method.invoke(it) } as? Float) ?: 0f)
+                            method.name == "equals" -> self === args?.firstOrNull()
+                            method.name == "hashCode" -> System.identityHashCode(self)
+                            method.name == "toString" -> "LiquidTabCommentPadding"
+                            padding != null -> method.invoke(padding, *(args ?: emptyArray()))
+                            else -> 0f
+                        }
+                    }
+                    val modifier = BilibiliCommentGlass.viewport(view, current, listKey = listKey)
+                    param.args[0] = modifier
+                    param.args[2] = withSafeEnd
+                    // Modifier and content padding are arguments 0 and 2.
+                    param.args[param.args.lastIndex] = (param.args.last() as Int) and 5.inv()
+                }.onFailure { Log.w(TAG, "Comment list binding", it) }
             }
         })
     }

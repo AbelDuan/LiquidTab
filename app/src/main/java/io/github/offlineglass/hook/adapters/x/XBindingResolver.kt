@@ -12,8 +12,8 @@ import java.util.zip.ZipFile
  * Reflection revalidates cached descriptors before any interception is installed.
  */
 internal object XBindingResolver {
-    private const val SCHEMA = "semantic-contract-v13"
-    private val roles = listOf("landing", "bottom", "glassBottom", "glassBottomTabs", "postFab", "chatFab", "toggle", "drawerContainer", "drawerRenderer", "drawerOpen", "detailConstructor", "detailDestroy",
+    private const val SCHEMA = "semantic-contract-v15"
+    private val roles = listOf("landing", "bottom", "glassBottom", "glassBottomTabs", "postFab", "chatFab", "toggle", "drawerContainer", "drawerRenderer", "drawerOpen", "detailConstructor", "detailDestroy", "replyBorderOnly",
         "gestureDrawerContainer", "gestureDrawerRenderer", "gestureDrawerOpen", "replyComposer", "replySurface", "backgroundFactory", "coordinateBounds", "coordinateRoot", "coordinateSize", "drawContent", "backgroundNodeConstructor", "backgroundInvalidation", "hazeDraw", "hazeAreas", "hazeAreaRecording", "hazeAreaLayer", "hazeAreaCoordinate", "replyBorderFactory", "replyBorderScope", "replyBorderShape", "replyMaskOwner", "replyMaskScope", "replyMaskFactory")
     data class Bindings(val methods: Map<String, Method>, val detailClass: Class<*>?, val report: String,
                         val backgroundNode: Class<*>? = null, val fields: Map<String,java.lang.reflect.Field> = emptyMap())
@@ -88,15 +88,24 @@ internal object XBindingResolver {
             resolved.getOrNull()?.let { methods[role] = it }
             if (resolved.isFailure) failures += role
         }
-        if (strict) require(failures.isEmpty()) { "Cached binding failed reflection validation" }
         methods["landing"]?.let { landing ->
             val enums=landing.parameterTypes.filter { type -> type.isEnum && XApkIndex.TAB_NAMES.all { name ->
                 runCatching { type.getField(name).type==type }.getOrDefault(false)
             } }
             if(enums.size!=1 || landing.parameterTypes.none { it.name=="kotlin.jvm.functions.Function1" }) {
                 methods.remove("landing");failures+="landing:enum/callback contract"
+            } else {
+                val glass = listOfNotNull(methods["glassBottom"], methods["glassBottomTabs"])
+                if (glass.isNotEmpty() && (glass.size != 2 || glass.any { renderer ->
+                    renderer.parameterTypes.count { it == enums.single() } != 1
+                })) {
+                    methods.remove("glassBottom")
+                    methods.remove("glassBottomTabs")
+                    failures += "glassBottom:incomplete pair or mismatched tab model"
+                }
             }
         }
+        if (strict) require(failures.isEmpty()) { "Cached binding failed reflection validation" }
         if (properties.getProperty("replyMaskOwner.candidates", "0") != "0" && methods["replyMaskOwner"] == null) {
             methods.remove("replyMaskScope")
             methods.remove("replyMaskFactory")

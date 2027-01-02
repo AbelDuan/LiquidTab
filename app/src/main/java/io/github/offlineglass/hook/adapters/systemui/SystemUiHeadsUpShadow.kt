@@ -26,6 +26,7 @@ internal object SystemUiHeadsUpShadow {
     private lateinit var setter: Method
     private var replaying = false
     private var active = 0
+    val hasActiveShadows get() = active > 0
 
     fun install(row: Class<*>, normal: Field) {
         val f = Float::class.javaPrimitiveType
@@ -212,7 +213,7 @@ internal object SystemUiHeadsUpShadow {
                     val width = 336 - step * 8
                     val height = 92 + step * 18
                     val left = (336 - width) / 2
-                    val path = SystemUiGlassCurve.contour(width.toFloat(), height.toFloat(), 32f)
+                    val path = SystemUiGlasmioCurve.contour(width.toFloat(), height.toFloat(), 32f)
                     val layer = prepare(SystemUiGlass.HeadsUpContour(path, left, width, height))
                     node = layer
                     layer.setPosition(80, 70, 416, 162)
@@ -284,7 +285,7 @@ internal object SystemUiHeadsUpShadow {
         try {
             for (width in listOf(336, 232)) for (r in listOf(30f, 43f)) {
                 val h = 92
-                val shape = SystemUiGlassCurve.contour(width.toFloat(), h.toFloat(), r)
+                val shape = SystemUiGlasmioCurve.contour(width.toFloat(), h.toFloat(), r)
                 val pad = shadow.record(layer, shape, width, h)
                 layer.setPosition(0, 0, width + pad * 2, h + pad * 2)
                 val frame = io.github.offlineglass.rendering.BoundedContourGpuProbe.renderNode(layer.width, layer.height) {

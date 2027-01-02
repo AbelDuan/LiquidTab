@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.hongguo
 
+import io.github.offlineglass.hook.adapters.shortfeed.FeedActionRow
+import io.github.offlineglass.hook.adapters.shortfeed.FeedFamily
 import android.content.Context
 import android.os.SystemClock
 import android.os.Trace
@@ -19,6 +21,7 @@ import kotlin.math.roundToInt
 
 /** Homepage video overlays share the native player page, independently of its bottom tab row. */
 internal class HongguoPlaybackLayout {
+    private val actionRow = FeedActionRow(FeedFamily.HONGGUO)
     private data class Target(
         val view: View,
         val track: View? = null,
@@ -33,11 +36,12 @@ internal class HongguoPlaybackLayout {
         val children = owner.childCount
     }
     private data class SeekAccessors(val track: Method, val artworkRoot: Method, val thumb: Method)
-    private data class Shift(val original: Float, val applied: Float)
+    private class Shift(val original: Float, var applied: Float)
 
     private var observer: ViewTreeObserver? = null
     private var nativeScene: View? = null
     private var nativeChannel: String? = null
+    private var suspended = false
     private var dirty = true
     private var nextScan = 0L
     private var players = emptyList<Player>()
@@ -53,12 +57,46 @@ internal class HongguoPlaybackLayout {
     private val viewportLocation = IntArray(2)
     private val playerSearch = ArrayDeque<ViewGroup>()
 
+    fun setArtworkAlpha(alpha: Float) = actionRow.setArtworkAlpha(alpha)
+
+    fun observeSeek(event: android.view.MotionEvent) {
+        var match: View? = null
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+            for (player in players) for (target in player.targets) {
+                val track = target.track ?: continue
+                if (!actionRow.hitsTrack(event, track)) continue
+                if (match != null) return actionRow.observeSeek(event, null)
+                match = track
+            }
+        }
+        actionRow.observeSeek(event, match)
+    }
+
     fun update(host: GlassHostLayout, source: ViewGroup?, scene: View?, channel: String?) {
         val root = host.parent as? ViewGroup ?: return clear()
-        if (!host.config.enabled || !host.isShown || !host.barVisibilityTarget ||
-            source?.isShown != true || host.height <= 0 || root.height <= root.width
-        ) return clear()
-        if (scene == null) return
+        if (!host.config.enabled || host.height <= 0 || root.height <= root.width ||
+            scene == null || !scene.isAttachedToWindow) return clear()
+        if (nativeScene === scene && nativeChannel == channel && actionRow.retainingSeek()) {
+            // The native progress layer temporarily removes the information and
+            // interaction panels. Keep their translations and the current owner.
+            actionRow.update(host, true, scene)
+            return
+        }
+        if (!host.isShown || !host.barVisibilityTarget || source?.isShown != true) {
+            // Fast-forward temporarily hides the native row. Do not drop the feed's
+            // edge-to-edge reservation or flash the unshifted controls on release.
+            if (nativeScene !== scene) return clear()
+            if (!suspended) {
+                actionRow.suspendForOverlay()
+                suspended = true
+            }
+            return
+        }
+        if (suspended) {
+            suspended = false
+            dirty = true
+            nextScan = 0L
+        }
 
         val treeObserver = root.viewTreeObserver
         if (observer !== treeObserver) {
@@ -73,7 +111,7 @@ internal class HongguoPlaybackLayout {
             nextScan = 0L
         }
         val now = SystemClock.uptimeMillis()
-        if (dirty && now >= nextScan) {
+        if (dirty && now >= nextScan && (players.isNotEmpty() || scene.width > 0 && scene.height > 0)) {
             dirty = false
             nextScan = now + if (players.isEmpty()) 350L else 180L
             val tracing = BuildConfig.DEBUG && Trace.isEnabled()
@@ -87,24 +125,37 @@ internal class HongguoPlaybackLayout {
             }
         }
         feedViewport.apply()
+        actionRow.update(host, players.isNotEmpty(), scene)
         if (players.isEmpty()) return
 
-        root.getLocationOnScreen(rootLocation)
         // Keep drag scale and translation out of the player coordinate system.
         if (!host.isLaidOut || host.isLayoutRequested || host.barVisibilityAnimating) return
+        root.getLocationOnScreen(rootLocation)
         val barTop = rootLocation[1] + host.top - root.scrollY
-        val bottomGap = (rootLocation[1] + root.height - barTop - host.height).coerceAtLeast(0)
-        val progressGap = bottomGap / 2
-        val controlGap = progressGap + (4f * host.resources.displayMetrics.density).roundToInt()
+        val rootBottom = rootLocation[1] + root.height
+        val bottomGap = rootBottom - barTop - host.height
+        val density = host.resources.displayMetrics.density
+        val layout = if (host.usesFeedCollapseGeometry) host.animatedNavigationLayout() else null
+        val height = host.height.toFloat()
+        var panelTop = layout?.let { it.mainBottomY(height) - (it.mainHeight ?: height) } ?: 0f
+        if (layout != null && layout.actionSize > 0f)
+            panelTop = minOf(panelTop, layout.actionBottomY(height) - layout.actionSize)
+        val trackBottom = HongguoFeedMotion.trackBottom(barTop, bottomGap, panelTop, actionRow.rowTop,
+            actionRow.expandedRise, layout?.collapseProgress ?: 0f, density)
+        val controlBottom = HongguoFeedMotion.controlBottom(trackBottom, density)
         for (player in players) {
             if (!player.view.isAttachedToWindow) continue
-            player.view.getLocationOnScreen(playerLocation)
             val viewport = player.viewport
-            val pageOffset = if (viewport != null) {
+            // For panels without a seek bar the player origin cancels out.
+            // Only a native track needs the additional player-to-page offset.
+            val top = if (viewport != null) {
                 viewport.getLocationOnScreen(viewportLocation)
-                playerLocation[1] - viewportLocation[1] - viewport.paddingTop
-            } else 0
-            val commonBottom = playerLocation[1] + player.view.height - pageOffset
+                viewportLocation[1] + viewport.paddingTop
+            } else {
+                player.view.getLocationOnScreen(playerLocation)
+                playerLocation[1]
+            }
+            val commonBottom = top + player.view.height
             for ((view, track) in player.targets) {
                 if (!view.isAttachedToWindow || !view.isShown || view.height == 0 || track?.isShown == false) {
                     restore(view)
@@ -114,19 +165,24 @@ internal class HongguoPlaybackLayout {
                 val previous = shifts[view]?.takeIf { it.applied == current }
                 val original = previous?.original ?: current
                 val nativeBottom = if (track == null) commonBottom else {
+                    val pageOffset = if (viewport == null) 0 else {
+                        player.view.getLocationOnScreen(playerLocation)
+                        playerLocation[1] - top
+                    }
                     track.getLocationOnScreen(targetLocation)
                     targetLocation[1] + trackEdge(track) + (original - current).roundToInt() - pageOffset
                 }
-                val gap = if (track != null) progressGap else controlGap
-                val lift = (nativeBottom - (barTop - gap)).coerceAtLeast(0)
-                if (lift == 0 || lift > host.height + bottomGap + gap) {
+                val desired = if (track != null) trackBottom else controlBottom
+                val lift = nativeBottom - desired
+                if (lift <= 0 || nativeBottom > rootBottom) {
                     restore(view)
                     continue
                 }
                 val translated = original - lift
                 if (current != translated || previous == null) {
                     view.translationY = translated
-                    shifts[view] = Shift(original, translated)
+                    if (previous == null) shifts[view] = Shift(original, translated)
+                    else previous.applied = translated
                 }
             }
         }
@@ -349,6 +405,8 @@ internal class HongguoPlaybackLayout {
     }
 
     fun clear() {
+        actionRow.clear()
+        suspended = false
         if (observer == null) return
         observer?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(onLayout)
         observer = null

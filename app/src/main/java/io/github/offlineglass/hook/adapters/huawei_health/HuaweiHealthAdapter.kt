@@ -2,7 +2,6 @@ package io.github.offlineglass.hook.adapters.huawei_health
 
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
-import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
@@ -160,19 +159,41 @@ internal object HuaweiHealthAdapter : TargetAdapter {
         super.installHooks(lpparam, spec)
     }
 
+    private fun isNavigation(view: ViewGroup): Boolean {
+        val name = view.javaClass.name
+        val isBarClass = name == HEALTH_BOTTOM_VIEW ||
+            (name.contains("hwbottomnavigationview") && name.endsWith(HW_BAR_LEAF))
+        return isBarClass && view.isAttachedToWindow && view.visibility == View.VISIBLE &&
+            view.width > 0 && view.height > 0
+    }
+
+    // The tab strip is a sibling of the pager. Look only in the native
+    // activity shell before asking the general finder to walk the entire feed.
+    private fun mainStrip(root: View): ViewGroup? {
+        fun fallback() = AdapterNavigationSearch.findFirst(root, ::isNavigation)
+        val content = if (root.id == android.R.id.content) root as? ViewGroup
+            else if (root.parent !is ViewGroup) root.findViewById<View>(android.R.id.content) as? ViewGroup else null
+        if (content == null || content.childCount !in 1..12) return fallback()
+        var match: ViewGroup? = null
+        for (i in 0 until content.childCount) {
+            val layout = content.getChildAt(i) as? ViewGroup ?: continue
+            if (layout.childCount > 24) continue
+            for (j in 0 until layout.childCount) {
+                val strip = layout.getChildAt(j) as? ViewGroup ?: continue
+                if (strip.childCount > 12 || resourceEntryName(strip) != TAB_STRIP_ID) continue
+                for (k in 0 until strip.childCount) {
+                    val bar = strip.getChildAt(k) as? ViewGroup ?: continue
+                    if (resourceEntryName(bar) != MAIN_TABS_ID || !isNavigation(bar)) continue
+                    if (match != null) return null
+                    match = bar
+                }
+            }
+        }
+        return match ?: fallback()
+    }
+
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {
-        val navigation = AdapterNavigationSearch.findFirst(root) { view ->
-            val name = view.javaClass.name
-            val isBarClass = name == HEALTH_BOTTOM_VIEW ||
-                (name.contains("hwbottomnavigationview") && name.endsWith(HW_BAR_LEAF))
-            isBarClass &&
-                view.isAttachedToWindow && view.visibility == View.VISIBLE &&
-                view.width > 0 && view.height > 0
-        }
-        if (navigation == null) {
-            Log.i("HealthGlassDiag", "find: bottom bar not ready; will retry")
-            return null
-        }
+        val navigation = mainStrip(root) ?: return null
         return NavigationCandidate(navigation, navigation.childCount.coerceIn(2, 7), 1_000)
     }
 
@@ -188,13 +209,18 @@ internal object HuaweiHealthAdapter : TargetAdapter {
         runCatching { XposedHelpers.callMethod(navigation, "setBlurEnable", false) }
         stripBackgrounds(navigation)
         suppressTabStripAndExtendFeed(navigation)
-        navigation.invalidate()
+    }
+
+    override fun suppressNativeBottomChrome(host: View, navigation: ViewGroup) {
+        // Blur has a dedicated setter hook and an explicit reset on install and rebind.
+        stripBackgrounds(navigation)
+        suppressTabStripAndExtendFeed(navigation)
     }
 
     override fun suppressNativeBottomChromeOnRebind(navigation: ViewGroup) {
         // Night-mode/theme rebinds can restore stripped chrome and re-fit the feed
         // layout; the whole pass is idempotent so simply run it again.
-        suppressTabStripAndExtendFeed(navigation)
+        suppressNativeBottomChrome(navigation)
     }
 
     /**
@@ -209,14 +235,13 @@ internal object HuaweiHealthAdapter : TargetAdapter {
     private fun suppressTabStripAndExtendFeed(navigation: ViewGroup) {
         val strip = navigation.parent as? ViewGroup ?: return
         if (resourceEntryName(strip) != TAB_STRIP_ID) return
-        strip.background = ColorDrawable(Color.TRANSPARENT)
-        strip.clipChildren = false
-        strip.clipToPadding = false
+        makeTransparent(strip)
+        if (strip.clipChildren) strip.clipChildren = false
+        if (strip.clipToPadding) strip.clipToPadding = false
         for (index in 0 until strip.childCount) {
             val child = strip.getChildAt(index) ?: continue
             if (child === navigation) continue
-            child.background = ColorDrawable(Color.TRANSPARENT)
-            child.backgroundTintList = null
+            makeTransparent(child)
         }
         val root = strip.parent as? ViewGroup ?: navigation.rootView as? ViewGroup ?: return
         var feed: View? = null
@@ -232,6 +257,8 @@ internal object HuaweiHealthAdapter : TargetAdapter {
         // layout_above=hw_main_tabs_layout pins the feed on top of the tab strip.
         // Removing the rule and matching the parent height extends the feed under
         // the floating glass bar all the way to the screen bottom.
+        if (params.getRule(RelativeLayout.ABOVE) == 0 &&
+            params.height == RelativeLayout.LayoutParams.MATCH_PARENT) return
         params.removeRule(RelativeLayout.ABOVE)
         params.height = RelativeLayout.LayoutParams.MATCH_PARENT
         feed.layoutParams = params
@@ -243,26 +270,43 @@ internal object HuaweiHealthAdapter : TargetAdapter {
      * (ImageView.setImageDrawable) and the HwTextView labels untouched for the shared
      * renderer to re-project from source.
      */
-    private fun stripBackgrounds(root: ViewGroup) {
-        val stack = ArrayDeque<View>()
-        stack += root
-        while (stack.isNotEmpty()) {
-            val view = stack.removeLast()
-            if (view.background != null) {
-                view.background = ColorDrawable(Color.TRANSPARENT)
-                view.backgroundTintList = null
-            }
-            if (view is ViewGroup) {
-                view.clipChildren = false
-                view.clipToPadding = false
-                for (index in view.childCount - 1 downTo 0) {
-                    stack += view.getChildAt(index)
-                }
-            }
+    private fun stripBackgrounds(view: View, depth: Int = 0) {
+        if (view.background != null) makeTransparent(view)
+        if (view is ViewGroup && depth < 16) {
+            if (view.clipChildren) view.clipChildren = false
+            if (view.clipToPadding) view.clipToPadding = false
+            for (index in 0 until view.childCount) stripBackgrounds(view.getChildAt(index), depth + 1)
         }
     }
 
-    private fun resourceEntryName(view: View): String? = runCatching {
-        if (view.id == View.NO_ID) null else view.resources.getResourceEntryName(view.id)
-    }.getOrNull()
+    private fun makeTransparent(view: View) {
+        val current = view.background
+        if (current !is ColorDrawable || current.color != Color.TRANSPARENT || current.colorFilter != null) {
+            view.background = ColorDrawable(Color.TRANSPARENT)
+        }
+        if (view.backgroundTintList != null) view.backgroundTintList = null
+    }
+
+    // Resolve semantic names on first encounter. A different resource table or
+    // rebuilt view ID is checked again. Missing IDs may be installed lazily.
+    private class ChromeNames {
+        private var owner = java.lang.ref.WeakReference<android.content.res.Resources>(null)
+        private val names = android.util.SparseArray<String>()
+        fun name(view: View): String? {
+            val id = view.id
+            if (id == View.NO_ID || id == 0) return null
+            val resources = view.resources
+            if (owner.get() !== resources) {
+                names.clear()
+                owner = java.lang.ref.WeakReference(resources)
+            }
+            names[id]?.let { return it }
+            val entry = runCatching { resources.getResourceEntryName(id) }.getOrNull() ?: return null
+            if (names.size() >= 64) names.clear()
+            names.put(id, entry)
+            return entry
+        }
+    }
+    private val chromeNames = ThreadLocal.withInitial { ChromeNames() }
+    private fun resourceEntryName(view: View): String? = chromeNames.get()?.name(view)
 }

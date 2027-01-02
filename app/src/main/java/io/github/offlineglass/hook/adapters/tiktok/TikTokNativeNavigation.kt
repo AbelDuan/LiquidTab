@@ -12,6 +12,7 @@ import java.util.WeakHashMap
 internal object TikTokNativeNavigation {
     private val schemas = HashMap<Class<*>, Boolean>()
     private val rows = WeakHashMap<View, WeakReference<ViewGroup>>()
+    private val missUntil = WeakHashMap<View, Long>()
     private val position = IntArray(2)
 
     private fun cellSchema(type: Class<*>): Boolean = schemas.getOrPut(type) {
@@ -21,6 +22,19 @@ internal object TikTokNativeNavigation {
                 type.getMethod("getIconTabLogic").returnType != Void.TYPE &&
                 ImageView::class.java.isAssignableFrom(type.getMethod("getRedDotVIew").returnType)
         }.getOrDefault(false)
+    }
+
+    /** Secondary observers can run before the host is installed or while the native
+     * row is temporarily hidden. The actual first-layout scan never waits on them. */
+    fun observe(root: View): ViewGroup? {
+        val previous = rows[root]?.get()
+        if (previous != null && previous.isAttachedToWindow && previous.rootView === root &&
+            previous.childCount == 5 && previous.isShown) return previous
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now < (missUntil[root] ?: 0L)) return null
+        val value = find(root)
+        if (value == null) missUntil[root] = now + 96L
+        return value
     }
 
     fun find(root: View): ViewGroup? {
@@ -35,7 +49,10 @@ internal object TikTokNativeNavigation {
             val type = candidate.getChildAt(0).javaClass
             (1 until 5).all { candidate.getChildAt(it).javaClass === type } && cellSchema(type)
         }
-        if (row != null) rows[root] = WeakReference(row)
+        if (row != null) {
+            rows[root] = WeakReference(row)
+            missUntil.remove(root)
+        }
         return row
     }
 }

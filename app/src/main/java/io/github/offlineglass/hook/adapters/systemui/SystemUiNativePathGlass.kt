@@ -110,16 +110,23 @@ internal object SystemUiNativePathGlass {
                     if (p.args[0] != BACKGROUND_MODE) drop(p.thisObject as View)
                 }
             })
-            hooks += XposedBridge.hookMethod(api.beginRecording, object : XC_MethodHook() {
-                override fun afterHookedMethod(p: MethodHookParam) {
-                    if (!onMain() || owners.isEmpty() || p.hasThrowable()) return
-                    val layer = owners[p.thisObject] ?: return
-                    val canvas = p.result as? RecordingCanvas ?: return
-                    canvas.drawRenderNode(layer.node)
-                    if (recordings < Int.MAX_VALUE) recordings++
-                    seen += layer.role
+            // This is invoked by HWUI for every updated node in every window.
+            // No argument copy or compatibility callback object is needed.
+            val recording = XposedBridge.framework().hook(api.beginRecording)
+                .setExceptionMode(io.github.libxposed.api.XposedInterface.ExceptionMode.PASSTHROUGH)
+                .intercept { chain ->
+                    val canvas = chain.proceed()
+                    if (!SystemUiGlass.controlsPlates || !onMain() || canvas !is RecordingCanvas)
+                        return@intercept canvas
+                    val layer = owners[chain.thisObject] ?: return@intercept canvas
+                    runCatching {
+                        canvas.drawRenderNode(layer.node)
+                        if (recordings < Int.MAX_VALUE) recordings++
+                        seen += layer.role
+                    }.onFailure { SystemUiGlass.diagnostic("native path recording: ${it.javaClass.simpleName}") }
+                    canvas
                 }
-            })
+            hooks += XC_MethodHook.Unhook { recording.unhook() }
             contract = api
         }.onFailure { error ->
             hooks.forEach { it.unhook() }
@@ -174,8 +181,7 @@ internal object SystemUiNativePathGlass {
         val layer = existing ?: Layer(api, api.getNode.invoke(view) as RenderNode, role(view))
         val source = sources[view]?.get()
         try {
-            layer.update(rect, radius, bottomRadius, SystemUiGlass.usesSliderCurve(view),
-                SystemUiGlass.preservesNativeRadius(view), params, source, api.smallBlur.getInt(view), api.bigBlur.getInt(view))
+            layer.update(rect, radius, bottomRadius, params, source, api.smallBlur.getInt(view), api.bigBlur.getInt(view))
             if (existing == null) {
                 layers[view] = layer
                 layer.host.get()?.let { owners[it] = layer }
@@ -229,9 +235,6 @@ internal object SystemUiNativePathGlass {
         private val bounds = Rect()
         private var radius = 0f
         private var bottomRadius = 0f
-        private var glasmioCurve = false
-        private var sliderCurve = false
-        private var preservesRadiusExtent = false
         private var source = WeakReference<View>(null)
         private var small = -1
         private var big = -1
@@ -249,11 +252,9 @@ internal object SystemUiNativePathGlass {
             glass.discardDisplayList()
         }
 
-        fun update(rect: Rect, r: Float, bottom: Float, slider: Boolean, preserveRadiusExtent: Boolean,
+        fun update(rect: Rect, r: Float, bottom: Float,
             params: FloatArray, nextSource: View?, smallBlur: Int, bigBlur: Int) {
-            val glasmio = SystemUiGlass.config?.systemUiGlasmioCurve == true
-            val geometryChanged = glasmioCurve != glasmio || bounds != rect || radius != r || bottomRadius != bottom || sliderCurve != slider ||
-                preservesRadiusExtent != preserveRadiusExtent
+            val geometryChanged = bounds != rect || radius != r || bottomRadius != bottom
             val compositeChanged = geometryChanged || !node.hasDisplayList()
             val rerecord = compositeChanged || !glass.hasDisplayList() ||
                 params[EDGE_WIDTH] != last?.get(EDGE_WIDTH) || params[EDGE_POWER] != last?.get(EDGE_POWER)
@@ -279,7 +280,7 @@ internal object SystemUiNativePathGlass {
                 val padY = if (rounded) minOf(EDGE_PADDING, (ATLAS_LIMIT - height) / 2) else 0
                 val glassWidth = width + 2 * padX
                 val glassHeight = height + 2 * padY
-                val path = SystemUiGlassCurve.build(width.toFloat(), height.toFloat(), r, bottom, slider, preserveRadiusExtent, glasmio)
+                val path = SystemUiGlasmioCurve.contour(width.toFloat(), height.toFloat(), r, bottom)
                 // Scale the actual curve for the atlas. Both nodes keep the same
                 // center in host space, including during asymmetric row expansion.
                 val atlasPath = if (padX == 0 && padY == 0) path else android.graphics.Path().also {
@@ -309,9 +310,6 @@ internal object SystemUiNativePathGlass {
                 bounds.set(rect)
                 radius = r
                 bottomRadius = bottom
-                glasmioCurve = glasmio
-                sliderCurve = slider
-                preservesRadiusExtent = preserveRadiusExtent
             }
         }
     }

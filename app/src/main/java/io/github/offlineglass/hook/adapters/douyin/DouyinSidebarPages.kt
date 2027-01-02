@@ -39,10 +39,8 @@ internal object DouyinSidebarPages {
                         roots[root] = true
                         android.util.Log.i("OfflineGlassDouyin", "sidebar bound fragment=$name root=${root.javaClass.name}")
                         // One small binding record, not a frame-by-frame diagnostic walk.
-                        runCatching {
-                            java.io.File(root.context.getExternalFilesDir(null), "dy_sidebar_binding_status.txt")
-                                .writeText("time=${System.currentTimeMillis()} fragment=$name root=${root.javaClass.name}\n")
-                        }
+                        writePageReport(root.context, "dy_sidebar_binding_status.txt",
+                            "time=${System.currentTimeMillis()} fragment=$name root=${root.javaClass.name}\n")
                     }
                 })
             }.onFailure {

@@ -23,7 +23,8 @@ internal object SystemUiScope {
         val capturesNotificationBackdrop get() = this == OVERLAY || this == LOCKSCREEN_NOTIFICATION
     }
     private class Native(owner: Any, val state: Field, val expanded: Field) { val owner = WeakReference(owner) }
-    private class Ownership(view: View, val window: Mode?, val controlCenter: Boolean, mainPanel: View?) {
+    private class Ownership(view: View, val anchor: SystemUiWindowBlur.Anchor?, val controlCenter: Boolean, mainPanel: View?) {
+        val window = anchor?.mode
         val mainPanel = WeakReference(mainPanel)
         val parent = WeakReference(view.parent)
         val root = WeakReference(view.rootView)
@@ -45,8 +46,18 @@ internal object SystemUiScope {
                     if (mainPanel == null && SystemUiSampling.isMainPanel(current)) mainPanel = current
                     node = current.parent as? View
                 } }
-                Ownership(view, SystemUiWindowBlur.scope(view), center, mainPanel).also { ownership[view] = it }
+                Ownership(view, SystemUiWindowBlur.owner(view), center, mainPanel).also { ownership[view] = it }
             }
+
+    // Embedded panels belong to the same background throughout both springs,
+    // even when the animator has not yet made that background visible. Only
+    // the standalone window switches ownership as updateExpandedH toggles it.
+    fun nativeSliderChild(view: View): Boolean {
+        val anchor = owner(view).anchor ?: return false
+        val frame = anchor.frame?.get() ?: return false
+        return frame !== view && (anchor.mode == Mode.SHADE ||
+            anchor.mode == Mode.POPUP && frame.visibility == View.VISIBLE)
+    }
 
     fun mainPanel(view: View): View? = owner(view).takeIf { it.controlCenter && it.window == null }?.mainPanel?.get()
     // MainPanelAnimController fades the RecyclerView's container to zero while
@@ -57,6 +68,12 @@ internal object SystemUiScope {
         return panel.alpha <= 0f || (panel.parent as? View)?.alpha == 0f
     }
     fun inControlCenter(view: View): Boolean = owner(view).controlCenter
+
+    fun lockSessionActive(): Boolean {
+        val binding = native ?: return false
+        val controller = binding.owner.get() ?: return false
+        return binding.state.getInt(controller) in 1..2 // KEYGUARD or SHADE_LOCKED
+    }
 
     fun mode(view: View): Mode {
         val known = owner(view)
@@ -96,6 +113,9 @@ internal object SystemUiScope {
             override fun afterHookedMethod(p: MethodHookParam) {
                 if (Looper.myLooper() == Looper.getMainLooper()) {
                     // SystemUiMediaLayout.refresh() // Archived media-card layout experiment.
+                    if (!p.hasThrowable() && p.result == true && !lockSessionActive()) {
+                        SystemUiGlass.discardLockInput()
+                    }
                     SystemUiLockscreen.refresh()
                     SystemUiGlass.nativeAnimationFrame()
                 }

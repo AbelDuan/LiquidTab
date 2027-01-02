@@ -1,10 +1,12 @@
 package io.github.offlineglass.hook.adapters.x
 
 import android.animation.ValueAnimator
+import android.graphics.Outline
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
 import io.github.offlineglass.hook.GlassHostLayout
@@ -108,9 +110,30 @@ internal class XChromeCollapseController(host: GlassHostLayout) {
             EdgeNavigationCollapse.anchoredSpringLayout(w, h, collapsedSize(), motionProgress, slots)
         XAdapter.updateFloatingCollapse(host, motionProgress, w, panelHeight)
         host.refreshAnimatedBarGeometry()
+        if (layout != null && host.z > 0f && host.outlineProvider !is PanelOutline) {
+            host.outlineProvider = PanelOutline(host.outlineProvider)
+        }
         host.invalidateOutline()
     }
     private var appliedProgress = -1f
+
+    // Glasmio updates the contact surface without rebuilding the classic
+    // clip path on intermediate frames. Keep the existing platform shadow,
+    // but give it the same bottom-anchored, spring-adjusted bounds.
+    private inner class PanelOutline(val original: ViewOutlineProvider?) : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            val bar = layout
+            val config = (view as GlassHostLayout).config
+            if (bar == null || !config.glassmioEnabled || !config.liquidGlassEnabled || config.solidBarEnabled) {
+                original?.getOutline(view, outline) ?: outline.setEmpty()
+                return
+            }
+            val bottom = bar.mainBottomY(view.height.toFloat()).toInt()
+            val height = bar.mainHeight?.toInt() ?: view.height
+            outline.setRoundRect(bar.mainLeft.toInt(), bottom - height, bar.mainRight.toInt(), bottom,
+                minOf(bar.mainWidth, height.toFloat()) * .5f)
+        }
+    }
 
     private fun expand() {
         policy.expand()
@@ -144,7 +167,11 @@ internal class XChromeCollapseController(host: GlassHostLayout) {
     fun dispose() {
         disposed = true
         animation?.cancel(); animation = null
-        hostRef.get()?.let { it.removeCallbacks(refreshTask); it.accessibilityDelegate = null }
+        hostRef.get()?.let {
+            it.removeCallbacks(refreshTask)
+            it.accessibilityDelegate = null
+            (it.outlineProvider as? PanelOutline)?.let { outline -> it.outlineProvider = outline.original }
+        }
         hostRef.clear()
     }
 }

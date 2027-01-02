@@ -62,6 +62,30 @@ class Model {
     // unscrolled child transforms; it is not an extra screen coordinate.
     struct ScrollData { uint32_t actions; float position, maximum, minimum; };
     ScrollData scroll_[1024]{}, pending_scroll_[1024]{};
+    // The decoder is serialized by the provider. Scratch indices are never
+    // published and don't change the prefix consumed by older callers.
+    uint64_t hotseats_[16]{};
+    struct PacketIds {
+        uint16_t rows[2048]{};
+        uint16_t occupied[1024]{};
+        unsigned count=0;
+        void clear(){while(count)rows[occupied[--count]]=0;}
+        bool insert(const Node* pending,unsigned n){
+            unsigned index=(uint32_t(pending[n].id)*2654435761u)>>21;
+            for(;rows[index];index=(index+1)&2047)
+                if(pending[rows[index]-1].id==pending[n].id)return false;
+            rows[index]=uint16_t(n+1);occupied[count++]=uint16_t(index);return true;
+        }
+    } packet_ids_;
+    struct ScrollMemo {
+        Node* owner[8]{};
+        float value[8]{};
+    };
+    void update_hotseat(size_t slot,Role role){
+        const auto bit=uint64_t{1}<<(slot&63);
+        if(role==Hotseat)hotseats_[slot>>6]|=bit;
+        else hotseats_[slot>>6]&=~bit;
+    }
     Node* find(int32_t id,bool create=false) {
         unsigned index=(uint32_t(id)*2654435761u)&1023u;
         for(unsigned n=0;n<1024;n++,index=(index+1)&1023u){
@@ -126,7 +150,7 @@ class Model {
         // the verified first-page basis so the offset is applied exactly once.
         return base+(step>0?1.f:-1.f)*(data.position-data.minimum);
     }
-    bool owner(Node& node,Owner& output) {
+    bool owner(Node& node,Owner& output,ScrollMemo& memo) {
         float matrix[16];memcpy(matrix,node.matrix,sizeof(matrix));
         Node* current=&node;int32_t visited[64];unsigned depth=0;
         while(current->id!=0){
@@ -136,7 +160,17 @@ class Model {
             current=find(current->parent);
             if(!current||!current->valid)return false;
             float local[16];memcpy(local,current->matrix,sizeof(local));
-            float scroll=page_scroll(*current);
+            // The page container is shared by the visible and off-screen
+            // folders. Its scroll basis remains valid only for this packet.
+            const auto slot=size_t(current-nodes_);
+            float scroll=0;
+            if(scroll_[slot].actions&12){
+                const auto index=slot&7;
+                if(memo.owner[index]!=current){
+                    memo.owner[index]=current;memo.value[index]=page_scroll(*current);
+                }
+                scroll=memo.value[index];
+            }
             // parent * translation(-scroll, 0) * child, in logical units.
             if(scroll!=0)for(unsigned row=0;row<4;row++)local[12+row]-=local[row]*scroll;
             product(matrix,local,matrix);
@@ -161,19 +195,22 @@ public:
     static constexpr size_t legacy_prefix_bytes(){return offsetof(Model,menu_ids_);}
     bool seed_legacy(const void* bytes,size_t size){
         if(!bytes||size!=legacy_prefix_bytes())return false;
-        memcpy(this,bytes,size);return true;
+        memcpy(this,bytes,size);
+        for(size_t i=0;i<1024;i++)update_hotseat(i,nodes_[i].used?nodes_[i].role:None);
+        return true;
     }
     const char* error()const{return error_;}
     bool update(const void* bytes,size_t length,const StringView* strings,size_t count,Snapshot& out,
                 InteractionSnapshot* interaction=nullptr,bool interaction_only=false) {
         error_=nullptr;
         if(!bytes||!strings||!length||length>262144||count>4096)return fail("packet limits");
+        packet_ids_.clear();
         Cursor c{static_cast<const unsigned char*>(bytes),length,0};unsigned used=0;
         while(c.valid&&c.offset<c.size){
             if(used==1024)return fail("node update capacity");
             Node& n=pending_[used];n={};n.used=n.valid=true;n.parent=-1;
             n.id=c.take<int32_t>();if(n.id<0)return fail("negative node identity");
-            for(unsigned j=0;j<used;j++)if(pending_[j].id==n.id)return fail("duplicate node identity");
+            if(!packet_ids_.insert(pending_,used))return fail("duplicate node identity");
             c.take<uint64_t>();auto& scroll=pending_scroll_[used];
             scroll.actions=c.take<uint32_t>();c.skip(7*4);
             scroll.position=c.take<float>();scroll.maximum=c.take<float>();scroll.minimum=c.take<float>();
@@ -203,58 +240,66 @@ public:
         for(unsigned i=0;i<used;i++){
             Node* node=find(pending_[i].id,true);if(!node)return fail("node cache capacity");
             int32_t parent=node->parent;*node=pending_[i];node->parent=parent;
-            scroll_[size_t(node-nodes_)]=pending_scroll_[i];
+            const auto slot=size_t(node-nodes_);
+            scroll_[slot]=pending_scroll_[i];
+            update_hotseat(slot,node->role);
         }
         for(unsigned i=0;i<used;i++)for(unsigned j=0;j<pending_[i].count;j++){
             Node* child=find(pending_[i].children[j],true);if(!child)return fail("node cache capacity");
             child->parent=pending_[i].id;
         }
+        // Resolve each owner once for both consumers and keep stable order
+        // when parent-only packets move all folders at once.
+        ScrollMemo memo;
+        Snapshot next{};
+        Owner menus[32];
         unsigned alive=0;
         for(unsigned i=0;i<folder_count_;i++)if(Node* node=find(folder_ids_[i])){
-            Owner value{};if(node->role==Folder&&owner(*node,value))folder_ids_[alive++]=node->id;
+            if(node->role==Folder&&owner(*node,next.folders[alive],memo))folder_ids_[alive++]=node->id;
         }
         folder_count_=alive;
         alive=0;
         for(unsigned i=0;i<menu_count_;i++)if(Node* node=find(menu_ids_[i])){
-            Owner value{};if(node->role==ShortcutMenu&&owner(*node,value))menu_ids_[alive++]=node->id;
+            if(node->role==ShortcutMenu&&owner(*node,menus[alive],memo))menu_ids_[alive++]=node->id;
         }
         menu_count_=alive;
         for(unsigned i=0;i<used;i++)if(pending_[i].role==ShortcutMenu){
-            Node* node=find(pending_[i].id);Owner value{};if(!owner(*node,value))continue;
+            Node* node=find(pending_[i].id);
             bool known=false;for(unsigned j=0;j<menu_count_;j++)if(menu_ids_[j]==node->id)known=true;
-            if(!known){if(menu_count_==32)return fail("shortcut menu owner capacity");menu_ids_[menu_count_++]=node->id;}
+            Owner value;
+            if(known||!owner(*node,value,memo))continue;
+            if(menu_count_==32)return fail("shortcut menu owner capacity");
+            menus[menu_count_]=value;menu_ids_[menu_count_++]=node->id;
         }
         for(unsigned i=0;i<used;i++)if(pending_[i].role==Folder){
-            Node* node=find(pending_[i].id);Owner value{};if(!owner(*node,value))continue;
+            Node* node=find(pending_[i].id);
             bool known=false;for(unsigned j=0;j<folder_count_;j++)if(folder_ids_[j]==node->id)known=true;
-            if(!known){if(folder_count_==128)return fail("folder owner capacity");folder_ids_[folder_count_++]=node->id;}
+            Owner value;
+            if(known||!owner(*node,value,memo))continue;
+            if(folder_count_==128)return fail("folder owner capacity");
+            next.folders[folder_count_]=value;folder_ids_[folder_count_++]=node->id;
         }
         Node* root=find(0);if(!root||!root->valid)return fail("root temporarily absent");
-        Snapshot next{};next.viewport[0]=root->rect[2]-root->rect[0];next.viewport[1]=root->rect[3]-root->rect[1];
+        next.count=folder_count_;
+        next.viewport[0]=root->rect[2]-root->rect[0];next.viewport[1]=root->rect[3]-root->rect[1];
         if(next.viewport[0]<100||next.viewport[1]<100||next.viewport[0]>20000||next.viewport[1]>20000)return fail("viewport contract");
         // Overlay semantics can temporarily exclude the main Hotseat. Publish
         // independently before the legacy main-page ownership gate below.
         if(interaction){
-            InteractionSnapshot value{};value.epoch=++interaction_epoch_;
+            auto& value=*interaction;value={};value.epoch=++interaction_epoch_;
             memcpy(value.viewport,next.viewport,sizeof(value.viewport));
-            for(unsigned i=0;i<menu_count_;i++){
-                Node* node=find(menu_ids_[i]);if(node&&owner(*node,value.menus[value.menu_count]))++value.menu_count;
-            }
-            for(unsigned i=0;i<folder_count_;i++){
-                Node* node=find(folder_ids_[i]);if(node&&owner(*node,value.folders[value.folder_count]))++value.folder_count;
-            }
-            *interaction=value;
+            value.menu_count=menu_count_;value.folder_count=folder_count_;
+            memcpy(value.menus,menus,menu_count_*sizeof(Owner));
+            memcpy(value.folders,next.folders,folder_count_*sizeof(Owner));
         }
         if(interaction_only)return interaction!=nullptr;
-        for(unsigned i=0;i<1024;i++)if(nodes_[i].used&&nodes_[i].role==Hotseat){
-            Owner value{};if(!owner(nodes_[i],value))continue;
+        for(unsigned word=0;word<16;word++)for(auto bits=hotseats_[word];bits;bits&=bits-1){
+            const unsigned i=word*64+__builtin_ctzll(bits);
+            Owner value{};if(!owner(nodes_[i],value,memo))continue;
             if(next.has_hotseat)return fail("ambiguous hotseat ownership");
             next.hotseat=value;next.has_hotseat=true;
         }
         if(!next.has_hotseat)return fail("launcher hotseat ownership absent");
-        for(unsigned i=0;i<folder_count_;i++){
-            Node* node=find(folder_ids_[i]);if(node&&owner(*node,next.folders[next.count]))++next.count;
-        }
         next.epoch=++epoch_;out=next;return true;
     }
 };

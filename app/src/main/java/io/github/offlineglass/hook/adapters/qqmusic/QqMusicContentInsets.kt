@@ -21,10 +21,12 @@ internal class QqMusicContentInsets {
     private var reservedHeight = 0
 
     fun update(source: ViewGroup, pageIndex: Int?) {
-        if (activePage != pageIndex) restore()
         if (pageIndex == null) {
             restore()
             return
+        }
+        if (activePage != pageIndex || mainPager?.let { !it.isAttachedToWindow || it.rootView !== source.rootView } == true) {
+            restore()
         }
         activePage = pageIndex
         if (margins.isNotEmpty()) {
@@ -97,7 +99,7 @@ internal class QqMusicContentInsets {
     }
 
     private fun applyInsets() {
-        plates.keys.forEach { it.visibility = View.INVISIBLE }
+        plates.keys.forEach { if (it.visibility != View.INVISIBLE) it.visibility = View.INVISIBLE }
         tops.forEach { (view, original) ->
             val gap = (TOP_BREATHING_DP * view.resources.displayMetrics.density).toInt()
             val top = original + gap
@@ -114,7 +116,7 @@ internal class QqMusicContentInsets {
         paddings.forEach { (view, original) ->
             val bottom = original.first + reservedHeight
             if (view.paddingBottom != bottom) view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bottom)
-            view.clipToPadding = false
+            if (view.clipToPadding) view.clipToPadding = false
         }
     }
 

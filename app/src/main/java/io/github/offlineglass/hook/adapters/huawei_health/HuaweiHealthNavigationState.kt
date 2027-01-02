@@ -80,22 +80,27 @@ internal class HuaweiHealthNavigationState(
     }
 
     private val spacing = HealthPageSpacing()
+    // Consumed synchronously by GlassHostLayout's scene recording pass.
+    private val feedLayers = ArrayList<View>(12)
     override fun onHostFrame(host: View) {
         spacing.update(host, this.host.adapterNavigationSource, this.host.config.enabled, host.resources.displayMetrics.density)
     }
 
     override fun onHostDetached() {
         spacing.clear()
+        feedLayers.clear()
         nativeAccent = null
     }
 
     override val allowsSoftwareBackdropCapture: Boolean get() = false
 
     override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> {
-        val safe = ArrayList<View>(hostIndex + 8)
+        val safe = feedLayers
+        safe.clear()
+        val nativeRow = host.adapterNavigationSource
         for (index in 0 until hostIndex) {
             val child = content.getChildAt(index) ?: continue
-            if (child === host || child === host.adapterNavigationSource) continue
+            if (child === host || child === nativeRow) continue
             if (child is SurfaceView || child is TextureView) continue
             if (child.visibility != View.VISIBLE || child.alpha <= 0.001f) continue
             if (child.javaClass.name == MAIN_LAYOUT && child is ViewGroup) {
@@ -104,7 +109,7 @@ internal class HuaweiHealthNavigationState(
                 // and the native tab strip; keep the feed pager and the rest.
                 for (subIndex in 0 until child.childCount) {
                     val sub = child.getChildAt(subIndex) ?: continue
-                    if (sub === host.adapterNavigationSource) continue
+                    if (sub === nativeRow) continue
                     if (sub is SurfaceView || sub is TextureView) continue
                     if (sub.visibility != View.VISIBLE || sub.alpha <= 0.001f) continue
                     safe += sub

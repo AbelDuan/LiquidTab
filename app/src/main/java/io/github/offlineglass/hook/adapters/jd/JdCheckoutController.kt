@@ -57,11 +57,15 @@ internal class JdCheckoutController(
         syncPageVisibility(3)
         var current = binding
         if (current == null || !current.isCurrent()) {
+            // The previous successful lookup does not rate-limit a new footer.
+            if (current != null) nextFindAt = 0L
             releaseBinding()
             val now = SystemClock.uptimeMillis()
             if (now < nextFindAt) return
-            nextFindAt = now + 120L
-            current = checkoutFinder.find(glass) ?: return
+            current = checkoutFinder.find(glass) ?: run {
+                nextFindAt = now + 120L
+                return
+            }
             val parent = glass.parent as? FrameLayout ?: return
             val overlay = JdCartLiquidButtons(glass.context, glass, current) {
                 previewScene ?: binding?.eventRoot?.takeIf { it.isAttachedToWindow && it.isShown }

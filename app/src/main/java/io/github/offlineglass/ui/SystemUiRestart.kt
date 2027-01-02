@@ -8,6 +8,7 @@ import android.content.pm.ApplicationInfo
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import io.github.offlineglass.config.ConfigContract
 import io.github.offlineglass.hook.adapters.personalassistant.AssistantGlass
 import io.github.offlineglass.hook.adapters.personalassistant.AssistantReload
 import io.github.offlineglass.hook.adapters.systemui.FusionProcessReload
@@ -18,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 private const val SYSTEM_UI = "com.android.systemui"
 private val systemUiRestartPending = AtomicBoolean()
 private val assistantReloadPending = AtomicBoolean()
+private val securityCoreReloadPending = AtomicBoolean()
 
 private data class ReloadTarget(
     val packageName: String,
@@ -40,6 +42,11 @@ internal fun requestSystemUiRestart(context: Context) = requestProcessReload(
 
 internal fun requestAssistantReload(context: Context) = requestProcessReload(
     context, listOf(ReloadTarget(AssistantGlass.PACKAGE, AssistantReload.ACTION, "智能助理")), assistantReloadPending,
+)
+
+internal fun requestSecurityCoreReload(context: Context) = requestProcessReload(
+    context, listOf(ReloadTarget(ConfigContract.SECURITY_CORE_PACKAGE,
+        ConfigContract.ACTION_RELOAD_SECURITY_CORE, "系统功能组件")), securityCoreReloadPending,
 )
 
 private fun requestProcessReload(

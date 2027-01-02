@@ -112,6 +112,29 @@ internal class GlasmioContactRow : Shape by CircleShape {
 
     companion object {
         const val GAP_RATIO = .18f
+        /** A channel with one or two side controls. Shape and shader use the same regions. */
+        fun joinActions(width: Float, height: Float, density: Float, inset: Float, right: Boolean): Shape {
+            if (inset <= 0f || height <= 0f) return CircleShape
+            fun segment(l: Float, r: Float): LiquidContactCapsule {
+                val rect = Rect(l, 0f, r, height)
+                return LiquidContactCapsule(rect.size, rect)
+            }
+            val left = segment(0f, height)
+            val middle = segment(inset, if (right) width - inset else width)
+            val regions = if (right) listOf(left, middle, segment(width - height, width))
+                else listOf(left, middle)
+            val reach = 6f * density
+            if (inset - height >= reach)
+                return NavigationGlassUnionShape(SplitOutline(regions, height), regions, reach, height)
+            val pair = NavigationNativeUnion.create(left, middle, reach, false)
+                ?: return CircleShape
+            val outline = if (right) MirroredOutline(pair, width, regions, reach)
+                else object : Shape {
+                    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density) =
+                        Outline.Generic(pair.path)
+                }
+            return NavigationGlassUnionShape(outline, regions, reach, height)
+        }
 
         fun shape(width: Float, height: Float, density: Float, progress: Float): Shape {
             if (progress >= 1f || width < height * 3.5f || height <= 0f) return CircleShape

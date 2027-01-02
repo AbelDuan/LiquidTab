@@ -82,8 +82,7 @@ internal object QqMusicAdapter : TargetAdapter {
         }
     }
 
-    override fun immersionWasReset(immersiveStub: Any?): Boolean = immersiveStub != null &&
-        runCatching { XposedHelpers.callMethod(immersiveStub, "isForceImmersive") == false }.getOrDefault(false)
+    override val monitorsImmersionReset = true
 
     override fun beforeNavigationScan(activity: Activity) {
         val shell = AdapterNavigationSearch.findFirst(activity.window.decorView) {

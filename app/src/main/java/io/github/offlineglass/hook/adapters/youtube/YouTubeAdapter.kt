@@ -18,6 +18,7 @@ internal object YouTubeAdapter : TargetAdapter {
     override val deferCompanionRemovalOnDetach = true
     override val ownsNavigationFinding = true
     override val recheckNavigationBindingOnLayout = true
+    override val refreshHostGeometryOnRebind = true
     override val ownsNavigationTap = true
     override val feedCollapseUsesStructuralScrollTarget = true
     override fun pageFeedCollapseEnabled(config: GlassConfig) = config.feedScrollCollapse
@@ -37,10 +38,10 @@ internal object YouTubeAdapter : TargetAdapter {
                         row.getChildAt(i).let { "${it.contentDescription} listener=${it.hasOnClickListeners()}" }
                     }
                 }
-            source.post {
-                runCatching {
-                    java.io.File(source.context.getExternalFilesDir(null), "youtube_pivot_binding.txt")
-                        .writeText("semantic-pivot roles=$roles rows=$rows")
+            source.context.applicationContext?.let { app ->
+                val message = "semantic-pivot roles=$roles rows=$rows"
+                io.github.offlineglass.hook.HookConfigReader.onStartupWorker {
+                    app.getExternalFilesDir(null)?.resolve("youtube_pivot_binding.txt")?.writeText(message)
                 }
             }
         }

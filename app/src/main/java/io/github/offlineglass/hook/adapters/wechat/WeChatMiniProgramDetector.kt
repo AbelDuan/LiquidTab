@@ -75,10 +75,7 @@ internal class WeChatMiniProgramDetector {
         }
         if (candidate !is ViewGroup || depth >= WECHAT_MINI_PANEL_MAX_DEPTH) return
         // The mini-app desktop belongs to the list header, outside conversation rows.
-        val count = if (candidate is android.widget.ListView &&
-            candidate.javaClass.name == "com.tencent.mm.ui.conversation.ConversationListView") {
-            (candidate.headerViewsCount - candidate.firstVisiblePosition).coerceIn(0, candidate.childCount)
-        } else candidate.childCount
+        val count = WeChatRecentDrawerDetector.desktopChildCount(candidate)
         for (index in 0 until count) {
             if (remaining <= 0 || (foundTitle != null && foundContent != null)) break
             scan(candidate.getChildAt(index), depth + 1)

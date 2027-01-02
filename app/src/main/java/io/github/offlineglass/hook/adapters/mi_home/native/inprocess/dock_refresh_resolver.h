@@ -61,6 +61,12 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
  for(unsigned index=0;index<Count;index++)lookup.emplace(names[index],index);
  metadata.visit_definitions([&](const char* name,Definition def){
   const auto role=lookup.find(name);if(role==lookup.end()||def.kind!=2||(role->second==Update&&def.size!=40))return;
+  // An AOT tear-off can carry the same semantic name as the method.
+  // Only the body that actually dispatches the retained closure owns disposal.
+  if(role->second==Dispose){
+   const uint32_t dispatch[]={0xb8407020,0x8b1c8000,0xf90001e0};
+   if(!home_launcher_sites::unique_window(elf,def,dispatch,[](const auto&,auto,auto){return true;}))return;
+  }
   definitions[role->second]=def;++counts[role->second];
  });
  for(unsigned index=0;index<Count;index++){
@@ -215,7 +221,13 @@ bool resolve(const home_engine::Elf& elf,const home_engine::Elf& metadata,Compar
   };
   auto bind_factory=[&](){
    decltype(next.position_pools) offsets{};
-   const auto getter=address(Height)+12;const auto grid=read(getter+4);
+   // GridController may inline the config getter or call it. Follow the
+   // same height producer as the layout and verify the captured singleton.
+   const auto reader=home_dock_app::grid_height_read(elf,definitions[Height],definitions[Config],address(Rx));
+   if(!reader.pc||!verified(reader.pc-(reader.via_rx?8:0),reader.via_rx?16:8))return false;
+   const auto& owner=definitions[reader.via_rx?Height:Config];
+   if(owner.size<24)return false;
+   const auto getter=owner.address+12;const auto grid=read(getter+4);
    const uint32_t limit[]={0x8b000043,0xf9403750,0xeb10007f};
    if(read(getter)!=0xf9403f40||(grid&0xffc003ff)!=0xf9400000||read(getter+8)!=0x6b16001f||
       !verified(getter,12)||!equal(context_alloc+16,limit))return false;

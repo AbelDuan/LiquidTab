@@ -3,6 +3,7 @@ package io.github.offlineglass.hook.adapters.bilibili_in
 import android.graphics.Canvas
 import android.graphics.RectF
 import android.view.View
+import android.view.ViewGroup
 import io.github.offlineglass.hook.adapters.bilibili.BilibiliCommentGlass
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -52,9 +53,26 @@ internal class BilibiliInCommentAbi(private val roles: Properties, private val l
     val size = method("size")
     val minHeight = method("minHeight")
     val rowPadding = method("rowPadding")
-    val list = method("list")
-    val lazyColumn = method("lazyColumn")
-    val bottomPadding = method("bottomPadding")
+    // Scope the list independently. Without a verified viewport, retain the
+    // native row height so the last comment remains reachable.
+    inner class ListBinding {
+        val list = method("list")
+        val lazyColumn = method("lazyColumn")
+        val bottomPadding = method("bottomPadding")
+        val composerIndex = lazyColumn.parameterTypes.indexOfFirst { it.name == "androidx.compose.runtime.Composer" }
+        val paddingType = lazyColumn.parameterTypes[2]
+        init {
+            check(list.returnType == Any::class.java && Modifier.isStatic(lazyColumn.modifiers))
+            check(composerIndex >= 8 && bottomPadding.declaringClass == paddingType && paddingType.isInterface)
+            check(lazyColumn.parameterTypes.first() == modifier && bottomPadding.returnType == Float::class.javaPrimitiveType)
+        }
+    }
+    val listBinding by lazy {
+        require(!roles.containsKey("listFailure")) { roles.getProperty("listFailure") }
+        ListBinding()
+    }
+    var listInstalled = false
+    private val rebind = BilibiliInCommentRebind()
 
     fun viewportLayout(): Method {
         require(roles.containsKey("viewportLayout")) { roles.getProperty("viewportFailure", "Missing comment viewport layout") }
@@ -73,8 +91,15 @@ internal class BilibiliInCommentAbi(private val roles: Properties, private val l
         val composition = field("composition")
         val invalidate = method("invalidateComposition")
         return { view ->
-            if (view.isAttachedToWindow && wrapper.declaringClass.isInstance(view)) {
-                wrapper.get(view)?.let(composition::get)?.let { invalidate.invoke(it) }
+            if (view is ViewGroup && view.isAttachedToWindow && view.width > 0 && view.height > 0 &&
+                wrapper.declaringClass.isInstance(view)) {
+                val child = view.getChildAt(0)
+                if (child != null && child.isAttachedToWindow && child.width > 0 && child.height > 0) {
+                    val delegate = wrapper.get(view)?.let(composition::get)
+                    rebind.recover(view, delegate, BilibiliCommentGlass.hasInternationalControls(child)) {
+                        invalidate.invoke(it)
+                    }
+                }
             }
         }
     }
@@ -122,8 +147,7 @@ internal class BilibiliInCommentAbi(private val roles: Properties, private val l
         check(drawElement.declaringClass.isInterface && positionElement.declaringClass.isInterface &&
             modifier.isAssignableFrom(drawElement.declaringClass) &&
             modifier.isAssignableFrom(positionElement.declaringClass) && modifier.isInstance(floating))
-        check(list.returnType == Any::class.java && Modifier.isStatic(input.modifiers) &&
-            Modifier.isStatic(background.modifiers) && Modifier.isStatic(lazyColumn.modifiers))
+        check(Modifier.isStatic(input.modifiers) && Modifier.isStatic(background.modifiers))
         // The fallback ABI must preserve both a usable modifier and native state.
         check(decorate(empty, {}, {}) !== empty)
         newState()
@@ -135,7 +159,11 @@ internal class BilibiliInCommentAbi(private val roles: Properties, private val l
     override fun pad(base: Any, start: Float, top: Float, end: Float, bottom: Float): Any =
         requireNotNull(rowPadding.invoke(null, base, start, top, end, bottom, 0))
 
-    override fun floatInput(base: Any): Any = requireNotNull(then.invoke(floating, base))
+    override fun input(base: Any, side: Float, bottom: Float): Any =
+        rebind.input(base, side, bottom, listInstalled) { original ->
+            val row = if (listInstalled) requireNotNull(then.invoke(floating, original)) else original
+            pad(row, side, 0f, side, bottom)
+        }
 
     override fun decorate(base: Any, draw: (Any) -> Unit, position: (Any) -> Unit): Any {
         val element = elements[draw]?.get() ?: Proxy.newProxyInstance(loader, arrayOf(drawElement.declaringClass, positionElement.declaringClass)) { self, method, args ->

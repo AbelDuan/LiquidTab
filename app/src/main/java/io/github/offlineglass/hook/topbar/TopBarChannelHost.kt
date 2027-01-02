@@ -8,7 +8,7 @@ import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
 
-/** Owns fixed-size channel interaction and glass lifecycle, not native page routing. */
+/** Owns channel interaction and glass lifecycle, not native page routing. */
 internal object TopBarChannelHost {
     /** Preserve adapter-owned scene, tap handling and foreground projection. */
     fun createPanel(context: Context, config: GlassConfig, slots: Int,
@@ -20,7 +20,7 @@ internal object TopBarChannelHost {
             io.github.offlineglass.rendering.IndicatorInteractionPolicy.FIXED_SIZE)
         return GlassHostLayout(context, config, slots, nonSelectableIndices,
             nativeSelectionReliable, navigationSource, sliderEnabled = sliderEnabled,
-            adapterOverride = adapterOverride)
+            adapterOverride = adapterOverride, topChannel = isChannel)
     }
 
     fun create(context: Context, config: GlassConfig, material: TopBarMaterialPolicy,

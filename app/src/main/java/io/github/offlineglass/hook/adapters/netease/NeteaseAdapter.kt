@@ -89,24 +89,23 @@ internal object NeteaseAdapter : TargetAdapter {
             "com.netease.cloudmusic.module.minibar.widget.VipRenewPopupMinibarGuideView",
             "com.netease.cloudmusic.ui.ad.dslview.common.AdMinibarGuideDSLView",
         ).mapNotNull { name -> runCatching { Class.forName(name, false, lpparam.classLoader) }.getOrNull() }
+        NeteasePlayerAlphaGuard.installPromotions(promoTypes)
         runCatching {
-            XposedBridge.hookAllMethods(View::class.java, "onAttachedToWindow", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val view = param.thisObject as? View ?: return
-                    if (!NeteasePromoVisibilityGuard.owns(view) && promoTypes.none { it.isInstance(view) }) return
-                    if (promoTypes.any { it.isInstance(view) }) {
-                        NeteasePromoVisibilityGuard.hideAdContainer(view)
-                    } else NeteasePromoVisibilityGuard.hide(view)
-                }
-            })
-            XposedBridge.hookAllMethods(View::class.java, "setVisibility", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val view = param.thisObject as? View ?: return
-                    if (NeteasePromoVisibilityGuard.owns(view) || promoTypes.any { it.isInstance(view) }) {
-                        param.args[0] = View.GONE
+            val method = View::class.java.getDeclaredMethod("onAttachedToWindow")
+            XposedBridge.framework().hook(method)
+                .setExceptionMode(io.github.libxposed.api.XposedInterface.ExceptionMode.PASSTHROUGH)
+                .intercept { chain ->
+                    val view = chain.thisObject as View
+                    try { chain.proceed() } finally {
+                        try {
+                            if (NeteasePlayerAlphaGuard.isPromotion(view)) {
+                                NeteasePromoVisibilityGuard.hideAdContainer(view)
+                            } else if (NeteasePromoVisibilityGuard.owns(view)) NeteasePromoVisibilityGuard.hide(view)
+                        } catch (error: Throwable) {
+                            XposedBridge.log("[LiquidTab][NetEase] promotion attachment failed: $error")
+                        }
                     }
                 }
-            })
         }
         // Bind the stable, semantic promotion views. Their plugin class names
         // are obfuscated and change independently of the view contract.
@@ -225,10 +224,15 @@ internal object NeteaseAdapter : TargetAdapter {
         synchronized(viewportHookedClasses) {
             if (!viewportHookedClasses.add(ownerClass)) return
         }
+        var pagerResources = java.lang.ref.WeakReference<android.content.res.Resources>(null)
+        var pagerId = 0
         fun extend(parent: android.view.ViewGroup, remeasure: Boolean) {
-            val id = parent.resources.getIdentifier(
-                "mainActivityViewPager", "id", "com.netease.cloudmusic",
-            )
+            val resources = parent.resources
+            if (pagerResources.get() !== resources || pagerId == 0) {
+                pagerResources = java.lang.ref.WeakReference(resources)
+                pagerId = resources.getIdentifier("mainActivityViewPager", "id", "com.netease.cloudmusic")
+            }
+            val id = pagerId
             if (id == 0) return
             val pager = parent.findViewById<View>(id) ?: return
             val wantedHeight = parent.measuredHeight - pager.top
@@ -243,8 +247,8 @@ internal object NeteaseAdapter : TargetAdapter {
             if (!remeasure && (pager.height != wantedHeight || pager.width != wantedWidth)) {
                 pager.layout(pager.left, pager.top, pager.left + wantedWidth, pager.top + wantedHeight)
             }
-            parent.clipChildren = false
-            parent.clipToPadding = false
+            if (parent.clipChildren) parent.clipChildren = false
+            if (parent.clipToPadding) parent.clipToPadding = false
         }
         XposedBridge.hookAllMethods(ownerClass, "onMeasure", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {

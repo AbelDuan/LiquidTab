@@ -19,12 +19,12 @@ internal class TaobaoNavigationVisibility {
 
     fun bind(source: ViewGroup?) {
         if (source == null || !source.isAttachedToWindow) return
-        val cached=nativeHost.get()
-        if(row.get()===source&&cached?.isAttachedToWindow==true&&cached.rootView===source.rootView)return
+        val cached = nativeHost.get()
         sourceType = source.javaClass.name
         var ancestor: View? = source
-        repeat(8) {
-            val current = ancestor ?: return
+        for (depth in 0 until 8) {
+            val current = ancestor ?: break
+            if (current === cached && row.get() === source && current.isAttachedToWindow) return
             if (current is TabHost && current.javaClass.name == "com.taobao.tao.navigation.TBFragmentTabHost") {
                 nativeHost = WeakReference(current)
                 row = WeakReference(source)
@@ -34,6 +34,8 @@ internal class TaobaoNavigationVisibility {
             }
             ancestor = current.parent as? View
         }
+        // A replacement row must never inherit the retired router's selection.
+        if (cached != null || row.get() != null) clear()
     }
 
     fun retain(host: View?, selected: Int): Boolean {

@@ -100,6 +100,12 @@ internal object WeChatUiHooks {
         checkNotNull(registering).handles.add(XposedBridge.hookMethod(member, callback))
     }
 
+    // A feature may own one entry in a shared framework interception. Retire
+    // it with the same registration transaction as its ordinary callbacks.
+    fun register(install: () -> XC_MethodHook.Unhook) {
+        checkNotNull(registering).handles.add(install())
+    }
+
     // Record each successful registration even if a later overload throws.
     fun hookAllMethods(type: Class<*>, name: String, callback: XC_MethodHook) {
         for (method in type.declaredMethods) if (method.name == name) hookMethod(method, callback)

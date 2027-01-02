@@ -7,7 +7,6 @@ import android.database.ContentObserver
 import android.graphics.Point
 import android.graphics.drawable.ColorDrawable
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.View
@@ -19,6 +18,7 @@ import android.widget.ListView
 import android.widget.RelativeLayout
 import io.github.offlineglass.config.ConfigContract
 import io.github.offlineglass.config.GlassConfig
+import io.github.offlineglass.hook.HookConfigReader
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 import io.github.offlineglass.hook.adapters.personalassistant.AssistantDesktopWidgetEffect
@@ -27,6 +27,7 @@ import java.lang.reflect.Method
 import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Write material uniforms on the same RenderNode that owns the live PassBlur texture. */
 internal object SidebarGlass {
@@ -46,11 +47,10 @@ internal object SidebarGlass {
     private var sampling: SidebarBackdropScale? = null
     private lateinit var dockType: Class<*>
     private lateinit var appsType: Class<*>
-    private var io: Handler? = null
     private lateinit var api: Api
     private var appearance: SidebarMaterial.Appearance? = null
-    private var settingsLoaded = false
-    private var observer: ContentObserver? = null
+    private var settingsRevision = -1L
+    @Volatile private var observer: ContentObserver? = null
     private var refreshSettings: (() -> Unit)? = null
     private var writing = false
     private var boundLoader: ClassLoader? = null
@@ -73,14 +73,13 @@ internal object SidebarGlass {
     private fun note(event: String, detail: String) {
         if (!BuildConfig.DEBUG || event in events) return
         val context = processContext ?: return
-        val worker = io ?: return
         events.add(event)
-        worker.post { runCatching {
+        HookConfigReader.onStartupWorker { runCatching {
             context.getExternalFilesDir(null)?.resolve("liquidtab-sidebar-trace.txt")
                 ?.appendText("pid=${android.os.Process.myPid()} $event $detail\n")
         } }
     }
-    private val reported = mutableSetOf<String>()
+    private val reported = mutableMapOf<String, SidebarMaterial.Appearance>()
     private val hostLifetime = object : View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(v: View) = Unit
         override fun onViewDetachedFromWindow(v: View) { release(v as ViewGroup) }
@@ -150,18 +149,19 @@ internal object SidebarGlass {
         if (!AssistantLiveGlass.supported) return
         val panel = Class.forName("com.miui.gamebooster.windowmanager.newbox.TurboLayout", false, loader)
         require(RelativeLayout::class.java.isAssignableFrom(panel))
-        getter = panel.declaredMethods.single {
+        val methods = panel.declaredMethods
+        getter = methods.single {
             it.name == "getDockLayout" && it.parameterCount == 0 && FrameLayout::class.java.isAssignableFrom(it.returnType)
         }
-        appsGetter = panel.declaredMethods.single {
+        appsGetter = methods.single {
             it.name == "getAppsLayout" && it.parameterCount == 0 && LinearLayout::class.java.isAssignableFrom(it.returnType)
         }
         appsType = appsGetter.returnType
-        previewGetter = panel.declaredMethods.singleOrNull {
+        previewGetter = methods.singleOrNull {
             it.name == "getAbstractDockLayout" && it.parameterCount == 0 && it.returnType == View::class.java
         }
         dockType = getter.returnType
-        boxGetter = panel.declaredMethods.singleOrNull {
+        boxGetter = methods.singleOrNull {
             it.name == "getBoxView" && it.parameterCount == 0 && it.returnType == View::class.java
         }
         sampling = runCatching { SidebarBackdropScale() }
@@ -338,8 +338,11 @@ internal object SidebarGlass {
     private fun track(method: Method, replace: (ViewGroup, Surface, Array<Any?>) -> Unit) {
         XposedBridge.hookMethod(method, object : XC_MethodHook() {
             override fun beforeHookedMethod(p: MethodHookParam) {
-                if (writing || !isSurface(p.thisObject) || Looper.myLooper() != main.looper) return
-                val host = p.thisObject as ViewGroup
+                // All active entries already belong to a verified surface. Avoid
+                // probing previews and walking the same weak map twice, and never
+                // touch the UI-owned maps from another thread.
+                if (writing || Looper.myLooper() != main.looper) return
+                val host = p.thisObject as? ViewGroup ?: return
                 val state = active[host] ?: return
                 replace(host, state, p.args)
             }
@@ -355,20 +358,26 @@ internal object SidebarGlass {
     }
 
     private fun observe(context: Context) {
-        if (observer != null && settingsLoaded) return
+        if (observer != null && settingsRevision >= 0L) return
         if (refreshSettings == null) {
-            val worker = Handler(HandlerThread("LiquidTab-SidebarSettings").apply { start() }.looper)
-            io = worker
+            // The shared serial worker retires when idle. Coalesce a burst
+            // before it runs, allowing one follow-up while the GET is in flight.
+            val queued = AtomicBoolean()
             val read = Runnable {
+                queued.set(false)
+                var revision = -1L
                 val config = runCatching {
                     val b = context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_GET,
                         SECURITY_PACKAGE, null) ?: return@Runnable
                     if (b.getString(ConfigContract.KEY_PACKAGE) != SECURITY_PACKAGE ||
-                        !b.containsKey(ConfigContract.KEY_REVISION)) return@Runnable
+                        !b.containsKey(ConfigContract.KEY_ENABLED)) return@Runnable
+                    revision = b.getLong(ConfigContract.KEY_REVISION, -1L)
+                    if (revision < 0L) return@Runnable
                     SidebarMaterial.appearance(GlassConfig.fromBundle(b))
                 }.getOrElse { Log.w(TAG, "Sidebar settings unavailable", it); return@Runnable }
                 main.post {
-                    settingsLoaded = true
+                    if (revision < settingsRevision) return@post
+                    settingsRevision = revision
                     note("settings", "mode=${config?.mode ?: "NATIVE"}")
                     if (config != appearance) {
                         val changed = config?.mode != appearance?.mode
@@ -376,19 +385,23 @@ internal object SidebarGlass {
                         // Do not leave a shared transition plate or a hidden apps
                         // panel using the previous recipe between attach events.
                         if (changed) active.keys.toList().forEach(::release)
-                        panels.keys.toList().filter { it.isAttachedToWindow }.forEach(::update)
+                        panels.keys.toList().forEach { if (it.isAttachedToWindow && it !in pending) update(it) }
                     }
                 }
             }
-            val reload: () -> Unit = { worker.removeCallbacks(read); worker.post(read) }
+            val reload: () -> Unit = {
+                if (queued.compareAndSet(false, true)) HookConfigReader.onStartupWorker { read.run() }
+            }
             val listener = object : ContentObserver(null) {
                 override fun onChange(selfChange: Boolean) = reload()
             }
             // Some ROMs deny observers to overlays. A fresh attach can still load a snapshot.
-            observer = runCatching {
-                context.contentResolver.registerContentObserver(ConfigContract.URI, false, listener)
-                listener
-            }.onFailure { Log.w(TAG, "Settings observer unavailable", it) }.getOrNull()
+            HookConfigReader.onStartupWorker {
+                observer = runCatching {
+                    context.contentResolver.registerContentObserver(ConfigContract.URI, false, listener)
+                    listener
+                }.onFailure { Log.w(TAG, "Settings observer unavailable", it) }.getOrNull()
+            }
             refreshSettings = reload
         }
         refreshSettings?.invoke()
@@ -456,14 +469,22 @@ internal object SidebarGlass {
     }
 
     private fun videoContent(box: FrameLayout): FrameLayout? {
-        val content = (0 until box.childCount).map { box.getChildAt(it) }.filterIsInstance<FrameLayout>()
-            .singleOrNull { named(it, "main_content") } ?: return null
-        return content.takeIf {
-            (0 until it.childCount).count { i ->
-                val child = content.getChildAt(i)
-                child is ListView && named(child, "lv_main_container")
-            } == 1
+        var content: FrameLayout? = null
+        for (index in 0 until box.childCount) {
+            val child = box.getChildAt(index) as? FrameLayout ?: continue
+            if (!named(child, "main_content")) continue
+            if (content != null) return null
+            content = child
         }
+        val body = content ?: return null
+        var found = false
+        for (index in 0 until body.childCount) {
+            val child = body.getChildAt(index)
+            if (child !is ListView || !named(child, "lv_main_container")) continue
+            if (found) return null
+            found = true
+        }
+        return body.takeIf { found }
     }
 
     // The toolbox's native SRC_OVER blend is its base coat. Its drawable, if present,
@@ -556,7 +577,7 @@ internal object SidebarGlass {
                 }
                 edge.update(dock, spec.highlight.coerceIn(0f, 2f))
             } else removeEdge(dock, state)
-            if (BuildConfig.DEBUG || reported.add(role)) {
+            if (reported.put(role, settings) != settings) {
                 val receipt = "pid=${android.os.Process.myPid()} role=$role mode=${settings.mode} backend=pass-glass type=1 " +
                     "blurPx=${state.blurPx} rangeDp=${state.rangeDp} refraction=${spec.refraction} tint=${spec.tint} " +
                     "widgetEdge=${state.edge != null}"
@@ -567,7 +588,7 @@ internal object SidebarGlass {
                     if (active[dock] === state) {
                         val details = sampling?.describe(dock).orEmpty()
                         val message = "$receipt $details rim=${state.edge?.bounds?.toShortString()} glasmioReady=${state.lens?.ready}"
-                        io?.post {
+                        HookConfigReader.onStartupWorker {
                             runCatching { context.getExternalFilesDir(null)?.resolve("liquidtab-sidebar-$role.txt")?.writeText(message) }
                         }
                     }

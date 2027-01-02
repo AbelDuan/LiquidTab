@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.amap
 
+/* Archived: AMap only customizes the bottom navigation. See WORKSPACE.md.
+
 import android.graphics.RectF
 import android.util.Log
 import android.view.RoundedRectBlurRegion
@@ -79,3 +81,5 @@ internal class AmapMapBlur : SurfaceHolder.Callback {
         map = null
     }
 }
+
+*/

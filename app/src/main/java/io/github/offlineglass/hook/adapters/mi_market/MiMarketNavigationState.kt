@@ -54,9 +54,11 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
     private var searchPressed = false
     private var searchPress = 0f
     private var searchAnimator: android.animation.ValueAnimator? = null
+    private val touchOrigin = IntArray(2)
     override fun actionButtonPressProgress() = searchPress
     fun onSearchTouch(host: View, event: android.view.MotionEvent) {
-        val location = IntArray(2); host.getLocationOnScreen(location)
+        val location = touchOrigin
+        host.getLocationOnScreen(location)
         val x = event.rawX - location[0]; val y = event.rawY - location[1]
         val inside = x >= host.width - host.height && x <= host.width && y in 0f..host.height.toFloat()
         val pressed = when (event.actionMasked) {
@@ -78,8 +80,8 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
         // View alpha otherwise allocates a bounds-sized overlap layer that
         // cuts the ambient shadow even when parent clipChildren is false.
         if (glass.hasOverlappingRendering()) glass.forceHasOverlappingRendering(false)
-        glass.clipToOutline = false
-        hostRef = WeakReference(glass)
+        if (glass.clipToOutline) glass.clipToOutline = false
+        if (hostRef.get() !== glass) hostRef = WeakReference(glass)
         chrome.update(glass, currentNativePage(), currentVisualPage())
         val observer = glass.viewTreeObserver
         if (observer !== scrollObserver && observer.isAlive) {
@@ -140,9 +142,12 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
         }
     }
     private var cachedTabs: List<View> = emptyList()
+    private var cachedEntries: List<Pair<Int, View>> = emptyList()
     private val defaults = WeakHashMap<View, android.graphics.drawable.Drawable>()
-    private val fields = HashMap<Pair<Class<*>, String>, java.lang.reflect.Field?>()
-    private val methods = HashMap<Pair<Class<*>, String>, java.lang.reflect.Method?>()
+    private val fields = HashMap<Class<*>, MutableMap<String, java.lang.reflect.Field?>>()
+    private val methods = HashMap<Class<*>, MutableMap<String, java.lang.reflect.Method?>>()
+    private val labelMetrics = Paint.FontMetrics()
+    private val badgeMetrics = Paint.FontMetrics()
     private val os4Icons = WeakHashMap<Any, Drawable>()
     private val liveIconCopies = WeakHashMap<Drawable, Drawable>()
     private var iconConfiguration: android.content.res.Configuration? = null
@@ -176,6 +181,7 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
     /** The Market adapter supplies its live controller from Market's own lifecycle hook. */
     fun bindBottomTab(bottomTab: ViewGroup) {
         cachedTabs = emptyList()
+        cachedEntries = emptyList()
         if (explicitBottomTab?.get() !== bottomTab) os4Icons.clear()
         explicitBottomTab = WeakReference(bottomTab)
         cachedBottomTab = WeakReference(bottomTab)
@@ -273,7 +279,7 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
     override fun refreshNavigationSource(host: View): Boolean {
         val tabs = navigationEntries()
         if (tabs.isEmpty()) return false
-        val selected = selectedIndex().coerceIn(0, tabs.lastIndex)
+        val selected = selectedIndex(tabs).coerceIn(0, tabs.lastIndex)
         (host as? GlassHostLayout)?.updateAdapterSlotCount(3, selected)
         return true
     }
@@ -292,12 +298,13 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
             os4Icons.clear()
         }
         labelPaint.textSize = 11f * frame.scaledDensity
+        labelPaint.getFontMetrics(labelMetrics)
         tabs.forEachIndexed { index, entry ->
             val (nativeIndex, tab) = entry
             val info = tabInfo(tab, nativeIndex)
-            val title = listOf("首页", "我")[index]
+            val title = if (index == 0) "首页" else "我"
             val icon = liveIcon(tab) ?: miux4Icon(info, tab) ?: run {
-                val item = tab as View
+                val item = tab
                 (field(item, "mIconView") as? ImageView)?.drawable
                     ?: defaults[item]
                     ?: info?.let {
@@ -310,7 +317,7 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
             val iconHeight = icon?.let {
                 iconWidth * it.intrinsicHeight.coerceAtLeast(1) / it.intrinsicWidth.coerceAtLeast(1)
             } ?: iconWidth
-            val metrics = labelPaint.fontMetrics
+            val metrics = labelMetrics
             val gap = 0.5f * frame.density
             val groupHeight = iconHeight + gap + metrics.descent - metrics.ascent
             val groupTop = (frame.height - groupHeight) / 2f
@@ -342,7 +349,8 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
             val cx = layout.actionLeft + layout.actionSize / 2f
             val cy = frame.height / 2f
             val p = labelPaint
-            p.color = Color.WHITE; p.style = Paint.Style.STROKE; p.strokeWidth = 2.4f * frame.density
+            p.color = if (frame.darkGlass) Color.WHITE else NORMAL_ICON_COLOR
+            p.style = Paint.Style.STROKE; p.strokeWidth = 2.4f * frame.density
             p.strokeCap = Paint.Cap.ROUND
             val save = canvas.save()
             val scale = 1f + 0.08f * searchPress
@@ -409,36 +417,36 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
         val cx = x + width * 0.38f
         val cy = maxOf(y - 9.5f * frame.density, frame.badgeTopLimit + h / 2f)
         canvas.drawRoundRect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, h / 2, h / 2, badgePaint)
-        val fm = badgeTextPaint.fontMetrics
+        val fm = badgeMetrics
+        badgeTextPaint.getFontMetrics(fm)
         canvas.drawText(text, cx, cy - (fm.ascent + fm.descent) / 2f, badgeTextPaint)
     }
 
-    private fun selectedIndex(): Int {
+    private fun selectedIndex(entries: List<Pair<Int, View>> = navigationEntries()): Int {
         val bottom = bottomTab() ?: return 0
         val fieldName = if (isMiux4Controller) "currentTabIndex" else "mCurrentTabIndex"
         val nativeIndex = (field(bottom, fieldName) as? Number)?.toInt() ?: 0
-        val entries=navigationEntries()
         return entries.indexOfFirst { it.first == nativeIndex }.coerceAtLeast(0)
     }
 
     internal fun navigationEntries(): List<Pair<Int, View>> {
         val native = tabViews()
-        val entries = native.mapIndexedNotNull { index, tab ->
-            val info = tabInfo(tab, index) ?: return@mapIndexedNotNull null
-            val tag = callNoArgs(info, "getTag") as? String
-            val title=callNoArgs(info,"getTitle") as? String
-            val order = when (tag) {
-                "native_market_home", "index" -> 0
-                "native_market_rank", "rank" -> 1
-                "native_market_mine", "mine" -> 2
-                else -> if(title=="榜单" || title=="排行榜")1 else return@mapIndexedNotNull null
+        // Validate the live roles even on a same-size update. Rank has no bottom
+        // slot; reading every tab's title to recognize it cannot change this pair.
+        var home = -1
+        var mine = -1
+        for (index in native.indices) {
+            val info = tabInfo(native[index], index) ?: continue
+            when (callNoArgs(info, "getTag") as? String) {
+                "native_market_home", "index" -> if (home < 0) home = index else return emptyList()
+                "native_market_mine", "mine" -> if (mine < 0) mine = index else return emptyList()
             }
-            Triple(order, index, tab)
         }
-        val home=entries.singleOrNull { it.first == 0 } ?: return emptyList()
-        val mine=entries.singleOrNull { it.first == 2 } ?: return emptyList()
-        // Home and Mine remain native-owned; other entries never get a bottom slot.
-        return listOf(home,mine).map { it.second to it.third }
+        if (home < 0 || mine < 0) return emptyList()
+        val previous = cachedEntries
+        if (previous.size == 2 && previous[0].first == home && previous[1].first == mine &&
+            previous[0].second === native[home] && previous[1].second === native[mine]) return previous
+        return listOf(home to native[home], mine to native[mine]).also { cachedEntries = it }
     }
 
     internal fun currentNativePage(): Any? = bottomTab()?.let { callNoArgs(it, "getCurrentFragment") }
@@ -452,23 +460,30 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
 
     private fun tabViews(): List<View> {
         val bottom = bottomTab() ?: return emptyList()
-        val expectedCount = (field(bottom, if (isMiux4Controller) "tabInfoList" else "mTabViews") as? List<*>)?.size
-        if (cachedTabs.isNotEmpty() && cachedTabs.size == expectedCount && cachedTabs.all { it.isAttachedToWindow }) {
+        val nativeList = field(bottom, if (isMiux4Controller) "tabInfoList" else "mTabViews") as? List<*>
+        val expectedCount = nativeList?.size
+        val controllers = if (isMiux4Controller) field(bottom, "tabControllers") as? List<*> else null
+        if (cachedTabs.isNotEmpty() && cachedTabs.size == expectedCount && cachedTabs.indices.all { index ->
+                val item = cachedTabs[index]
+                item.isAttachedToWindow && if (isMiux4Controller) {
+                    controllers?.getOrNull(index)?.let { callNoArgs(it, "getItemView") } === item
+                } else nativeList?.getOrNull(index) === item
+            }) {
             return cachedTabs
         }
         if (isMiux4Controller) {
-            val controllers = (field(bottom, "tabControllers") as? List<*>)?.filterNotNull().orEmpty()
-            val items = controllers.mapNotNull { controller ->
+            val items = controllers.orEmpty().filterNotNull().mapNotNull { controller ->
                 callNoArgs(controller, "getItemView") as? View
             }
-            if (controllers.isNotEmpty() && items.size == expectedCount &&
+            if (!controllers.isNullOrEmpty() && items.size == expectedCount && controllers.size == items.size &&
                 items.distinct().size == items.size && items.all { item ->
                     generateSequence(item.parent) { it.parent }.any { it === bottom }
                 }) return items.also { cachedTabs = it }
             android.util.Log.w("LiquidTabMarketBinding", "Native tab controller item views unavailable; no unverified fallback")
             return emptyList()
         }
-        (field(bottom, "mTabViews") as? List<*>)?.filterIsInstance<View>()?.takeIf { it.isNotEmpty() }?.let { cachedTabs = it; return it }
+        nativeList?.filterIsInstance<View>()?.takeIf { it.isNotEmpty() && it.size == expectedCount }
+            ?.let { cachedTabs = it; return it }
         val row = field(bottom, "tabViewsLayout") as? ViewGroup ?: return emptyList()
         return (0 until row.childCount).map(row::getChildAt)
             .filter { it.javaClass.name == "com.xiaomi.market.widget.TabView" }
@@ -480,11 +495,13 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
         val navigation = source
         if (navigation != null) {
             var parent: View? = navigation
-            repeat(16) {
-                if (parent?.javaClass?.name in setOf(BOTTOM_TAB_CLASS, MIUX4_BOTTOM_TAB_CLASS) && parent?.isAttachedToWindow == true) {
-                    (parent as? ViewGroup)?.let { return cacheBottomTab(it) }
+            for (depth in 0 until 16) {
+                val current = parent ?: break
+                val name = current.javaClass.name
+                if ((name == BOTTOM_TAB_CLASS || name == MIUX4_BOTTOM_TAB_CLASS) && current.isAttachedToWindow) {
+                    (current as? ViewGroup)?.let { return cacheBottomTab(it) }
                 }
-                parent = parent?.parent as? View
+                parent = current.parent as? View
             }
             findBottomTab(navigation)?.takeIf { it.isAttachedToWindow }
                 ?.let { return cacheBottomTab(it) }
@@ -523,32 +540,35 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
     }
 
     private fun cacheBottomTab(view: ViewGroup): ViewGroup {
+        if (cachedBottomTab.get() === view) return view
+        cachedTabs = emptyList()
+        cachedEntries = emptyList()
         cachedBottomTab = WeakReference(view)
         isMiux4Controller = view.javaClass.name == MIUX4_BOTTOM_TAB_CLASS
         return view
     }
 
     private fun field(instance: Any, name: String): Any? {
-        val key = instance.javaClass to name
-        if (fields.containsKey(key)) return fields[key]?.get(instance)
+        val members = fields.getOrPut(instance.javaClass) { HashMap() }
+        if (members.containsKey(name)) return members[name]?.get(instance)
         var type: Class<*>? = instance.javaClass
         while (type != null) {
             runCatching { type.getDeclaredField(name) }.getOrNull()?.let {
-                it.isAccessible = true; fields[key] = it; return it.get(instance)
+                it.isAccessible = true; members[name] = it; return it.get(instance)
             }
             type = type.superclass
         }
-        fields[key] = null
+        members[name] = null
         return null
     }
 
     private fun callNoArgs(instance: Any, name: String): Any? {
-        val key = instance.javaClass to name
-        if (!methods.containsKey(key)) {
-            methods[key] = instance.javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 }
+        val members = methods.getOrPut(instance.javaClass) { HashMap() }
+        if (!members.containsKey(name)) {
+            members[name] = instance.javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 }
                 ?.apply { isAccessible = true }
         }
-        return runCatching { methods[key]?.invoke(instance) }.getOrNull()
+        return runCatching { members[name]?.invoke(instance) }.getOrNull()
     }
 
     override fun dispose() {
@@ -565,6 +585,7 @@ internal class MiMarketNavigationState(private val context: Context) : AppNaviga
         explicitBottomTab = null
         cachedBottomTab.clear()
         cachedTabs = emptyList()
+        cachedEntries = emptyList()
         os4Icons.clear()
         liveIconCopies.clear()
         defaults.clear()

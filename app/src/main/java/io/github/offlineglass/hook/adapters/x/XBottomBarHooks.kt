@@ -35,20 +35,23 @@ internal object XBottomBarHooks {
         private set
     private var tabClick: Any? = null
     private var tabInvoke: Method? = null
+    private var activeRenderer: String? = null
     private var postHookReady = false
     private var chatHookReady = false
     private var report = "not initialized"
-    private var diagnosticsFile: java.io.File? = null
+    private var diagnosticsContext: android.content.Context? = null
     private val handler = Handler(Looper.getMainLooper())
     private val details = java.util.Collections.newSetFromMap(java.util.WeakHashMap<Any, Boolean>())
     private val restoreDetail = Runnable { if (details.isEmpty()) XAdapter.onDetailPageChanged(false) }
 
     val replacesCurrentPage: Boolean
-        get() = ready && tabClick != null
+        get() = ready && tabClick != null && activeRenderer != null
+    internal fun ownsWindow(root: android.view.View): Boolean =
+        replacesCurrentPage && activityRef?.get()?.window?.peekDecorView() === root
     val floatingActionReady: Boolean
         get() = replacesCurrentPage && if (selectedIndex == 4) chatHookReady && chatClick != null else selectedIndex != 2 && postHookReady && fabClick != null
     private fun portrait(): Boolean = activityRef?.get()?.resources?.configuration?.orientation == Configuration.ORIENTATION_PORTRAIT
-    internal fun diagnostic() = "$report; tab=$selectedIndex callback=${tabClick != null} post=$postHookReady chat=$chatHookReady"
+    internal fun diagnostic() = "$report; renderer=$activeRenderer tab=$selectedIndex callback=${tabClick != null} post=$postHookReady chat=$chatHookReady"
 
     fun install(param: XC_LoadPackage.LoadPackageParam) {
         if (bootstrapInstalled || param.processName != param.packageName) return
@@ -66,7 +69,7 @@ internal object XBottomBarHooks {
     }
 
     fun onConfigurationReady(context: Context, loader: ClassLoader) {
-        if (context is Activity) activityRef = WeakReference(context)
+        if (context is Activity) bindWindow(context)
         if (!initialized) initialize(context, loader)
         // Configuration may arrive after this Activity's first onPostResume.
         (context as? Activity)?.let(XPageSemantics::onHostReady)
@@ -106,15 +109,42 @@ internal object XBottomBarHooks {
         }
         android.util.Log.i(TAG, diagnostic())
         // Small, bounded support record: no page text, account data, or credentials.
-        diagnosticsFile = java.io.File(context.getExternalFilesDir(null) ?: context.cacheDir, "liquidtab-x-bindings.txt")
+        diagnosticsContext = context.applicationContext
         writeDiagnostics()
     }
 
-    private fun writeDiagnostics() { runCatching { diagnosticsFile?.writeText(diagnostic()) } }
+    private fun writeDiagnostics() {
+        diagnosticsContext?.let { writePageReport(it, "liquidtab-x-bindings.txt", diagnostic()) }
+        }
+
+        internal fun writePageReport(context: android.content.Context, name: String, snapshot: String) {
+            val app = context.applicationContext ?: return
+            HookConfigReader.onStartupWorker {
+                java.io.File(app.getExternalFilesDir(null) ?: app.cacheDir, name).writeText(snapshot)
+            }
+    }
+
+    private fun bindWindow(activity: Activity?) {
+        if (activity != null && (activity.packageName != XAdapter.PACKAGE_NAME ||
+                activity.javaClass.name !in targetSpec.activityHints)) return
+        if (activityRef?.get() === activity) return
+        activityRef = activity?.let(::WeakReference)
+        tabClick = null
+        fabClick = null
+        chatClick = null
+        activeRenderer = null
+        selectedIndex = 0
+    }
+
+    private fun activateRenderer(role: String) {
+        if (activeRenderer == role || activityRef?.get() == null) return
+        activeRenderer = role
+        writeDiagnostics()
+        XAdapter.onSelectedTabChanged()
+    }
 
     private fun installNavigation(bindings: XBindingResolver.Bindings) {
-            val landing = bindings.methods.getValue("landing")
-            val bottom = bindings.methods.getValue("bottom")
+            val landing = requireNotNull(bindings.methods["landing"]) { "no unique tab model with a verified renderer path" }
             val callbackIndices=landing.parameterTypes.indices.filter { landing.parameterTypes[it].name=="kotlin.jvm.functions.Function1" }
             val tabIndex=landing.parameterTypes.indices.single { landing.parameterTypes[it].isEnum && XApkIndex.TAB_NAMES.all { name -> runCatching { landing.parameterTypes[it].getField(name).type==landing.parameterTypes[it] }.getOrDefault(false) } }
             val function1 = landing.parameterTypes[callbackIndices.first()]
@@ -133,55 +163,73 @@ internal object XBottomBarHooks {
             XposedBridge.hookAllMethods(Activity::class.java, "onCreate", object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
                     val activity = p.thisObject as? Activity ?: return
-                    if (activity.packageName == XAdapter.PACKAGE_NAME) activityRef = WeakReference(activity)
+                    bindWindow(activity)
+                }
+            })
+            XposedBridge.hookAllMethods(Activity::class.java, "onDestroy", object : XC_MethodHook() {
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    if (activityRef?.get() === p.thisObject) bindWindow(null)
                 }
             })
             hook(landing, object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
-                    val index = tabTypes?.indexOfFirst { it === p.args[tabIndex] }?.takeIf { it >= 0 } ?: return
+                    if (activityRef?.get() == null) return
+                    val index = tabTypes?.indexOfFirst { it === p.args[tabIndex] } ?: -1
                     val callback=if(callbackIndices.size==1) p.args[callbackIndices.single()]
                     else callbackIndices.mapNotNull { p.args[it] }.singleOrNull { candidate ->
                         referenceNames.any { it.declaringClass.isInstance(candidate) && it.get(candidate)=="onTabClicked" }
                     }
-                    val bindingChanged = (tabClick == null) != (callback == null)
-                    val tabChanged = selectedIndex != index
-                    tabClick = callback
-                    selectedIndex = index
-                    if (bindingChanged) writeDiagnostics()
+                    val validClick = callback?.takeIf { index >= 0 && function1.isInstance(it) }
+                    val bindingChanged = (tabClick == null) != (validClick == null)
+                    val tabChanged = index >= 0 && selectedIndex != index
+                    tabClick = validClick
+                    if (index >= 0) selectedIndex = index
+                    if (bindingChanged || tabChanged) writeDiagnostics()
                     if (tabChanged || bindingChanged) {
                         XAdapter.onSelectedTabChanged()
                     }
                 }
             })
-            installBottomRenderer(bottom)
+            // Wait for the renderer X actually calls. A verified sibling alone
+            // is not permission to suppress a different native layout.
+            bindings.methods["bottom"]?.let { bottom -> optional("classic bottom") {
+                installBottomRenderer(bottom)
+                ready = true
+            } }
             bindings.methods["glassBottom"]?.let { renderer -> optional("native glass bottom") {
                 val tabs = bindings.methods.getValue("glassBottomTabs")
                 val renderDepth = ThreadLocal.withInitial { 0 }
-                hook(renderer, object : XC_MethodHook() {
-                    override fun beforeHookedMethod(p: MethodHookParam) { renderDepth.set((renderDepth.get() ?: 0) + 1) }
-                    override fun afterHookedMethod(p: MethodHookParam) {
-                        val depth = renderDepth.get() ?: 0
-                        if (depth <= 1) renderDepth.remove() else renderDepth.set(depth - 1)
-                    }
-                })
                 hook(tabs, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
                         // The dock publishes independently of this tab composable.
                         if ((renderDepth.get() ?: 0) > 0 && portrait() && replacesCurrentPage) p.setResult(null)
                     }
                 })
+                hook(renderer, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        renderDepth.set((renderDepth.get() ?: 0) + 1)
+                        activateRenderer("glass")
+                    }
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        val depth = renderDepth.get() ?: 0
+                        if (depth <= 1) renderDepth.remove() else renderDepth.set(depth - 1)
+                    }
+                })
+                ready = true
             } }
-            ready = true
+            check(ready) { "no hookable bottom renderer" }
     }
 
     private fun installBottomRenderer(bottom: Method) {
             val booleans=bottom.parameterTypes.indices.filter { bottom.parameterTypes[it]==Boolean::class.javaPrimitiveType }
             require(booleans.size==3) { "bottom:hidden flag group absent/ambiguous" }
             val hiddenIndex=booleans[1]
-            val dirtyIndex=bottom.parameterCount-1
+            val dirtyIndex=bottom.parameterTypes.indexOfFirst { it.name=="androidx.compose.runtime.Composer" } + 1
+            require(dirtyIndex > hiddenIndex && hiddenIndex < 10)
             require(bottom.parameterTypes[dirtyIndex]==Int::class.javaPrimitiveType)
             hook(bottom, object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
+                    activateRenderer("classic")
                     if (!portrait() || !replacesCurrentPage) return
                     p.args[hiddenIndex] = true
                     // The verified legacy renderer uses its second Boolean for hidden chrome.

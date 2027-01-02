@@ -27,27 +27,50 @@ static uintptr_t unique_window(const Elf& elf,const Definition& owner,const uint
  return found;
 }
 
+// The main window and overlay thunks can tail-call the very same delegate.
+// Require the main scene owner in the instantiated type. Its optional Rust
+// wrappers and the position of the receiver within them are not part of
+// the observer ABI: we only consume x1 and the three pointer/length pairs.
+static bool semantics_arguments(const unsigned char* entry,size_t size){
+ if(!entry||size!=12*4)return false;
+ const uint32_t slices[]={
+  0xf100005f,0x9a8303e3,0x9a9f1442, // bytes: null -> (1, 0)
+  0xf100009f,0x9a8503e5,0x9a840104, // strings: null -> (8, 0)
+  0xf10000df,0x9a8703e7,0x9a860106
+ };
+ unsigned next=0;
+ bool receiver=false,alignment=false;
+ for(size_t at=0;at<size-4;at+=4){
+  const auto op=word(entry+at);
+  if((op&0xffc003ffu)==0xf9400000u){ // ldr x0,[x0,#imm*8]
+   if(receiver)return false;
+   receiver=true;
+  }else if(op==0x52800108){ // mov w8,#8 must precede both uses
+   if(alignment||next>5)return false;
+   alignment=true;
+  }else if(next>=9||op!=slices[next++])return false;
+ }
+ return next==9&&alignment&&receiver;
+}
+
 template<class Compare>
 static uintptr_t resolve_semantics(const Elf& elf,const Elf& metadata,Compare&& compare){
  Definition callback{},delegate{};unsigned callback_count=0,delegate_count=0;
  metadata.visit_definitions([&](const char* name,Definition definition){
-  if(definition.kind!=2||strncmp(name,"_R",2)||!strstr(name,"30on_update_semantics_for_window"))return;
-  if(strstr(name,"20DynPlatformCallbacks")&&strstr(name,"24PlatformCallbacksWrapper")&&strstr(name,"25PlatformCallbacksDelegate")){
+  if(definition.kind!=2||strncmp(name,"_R",2)||!strstr(name,"30on_update_semantics_for_window")||
+     !strstr(name,"15engine_platform")||!strstr(name,"18platform_callbacks")||
+     !strstr(name,"25PlatformCallbacksDelegate"))return;
+  if(strstr(name,"20DynPlatformCallbacks")){
    callback=definition;++callback_count;
-  }else if(strstr(name,"25PlatformCallbacksDelegate")&&strstr(name,"17PlatformCallbacks")&&
-           strstr(name,"15engine_platform")&&strstr(name,"18platform_callbacks")){
+  }else if(strstr(name,"17PlatformCallbacks")){
    delegate=definition;++delegate_count;
   }
  });
- const uint32_t argument_abi[]={
-  0xf100005f,0x52800108,0xf9400c00,0x9a8303e3,0x9a9f1442,0xf100009f,
-  0x9a8503e5,0x9a840104,0xf10000df,0x9a8703e7,0x9a860106
- };
- if(callback_count!=1||delegate_count!=1||callback.size!=sizeof(argument_abi)+4)return 0;
+ if(callback_count!=1||delegate_count!=1||delegate.size<4)return 0;
  const auto*entry=elf.code(callback.address,callback.size);
- if(!entry||memcmp(entry,argument_abi,sizeof(argument_abi)))return 0;
- const auto branch=word(entry+sizeof(argument_abi));
- if((branch>>26)!=5||home_engine::destination(branch,callback.address+sizeof(argument_abi))!=int64_t(delegate.address)||
+ if(!semantics_arguments(entry,callback.size))return 0;
+ const auto branch=word(entry+callback.size-4);
+ if((branch>>26)!=5||home_engine::destination(branch,callback.address+callback.size-4)!=int64_t(delegate.address)||
     !elf.code(delegate.address,4)||!compare(elf,callback.address,callback.size)||!compare(elf,delegate.address,4))return 0;
  return callback.address;
 }

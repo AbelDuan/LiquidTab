@@ -31,18 +31,27 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
     private var retries = 0
     private var artworkVersion = 0L
     private val titleId by lazy { context.resources.getIdentifier("tab_name_v2", "id", context.packageName) }
+    private val titleIds by lazy {
+        intArrayOf(titleId, context.resources.getIdentifier("tab_name", "id", context.packageName))
+    }
     private val imageId by lazy { context.resources.getIdentifier("tab_img", "id", context.packageName) }
-    private fun title(cell: ViewGroup) = if (titleId == 0) null else cell.findViewById<TextView>(titleId)
+    private val iconContainerId by lazy { context.resources.getIdentifier("icon_img", "id", context.packageName) }
+    private fun title(cell: ViewGroup) = if (titleId == 0) null else cell.findViewById<View>(titleId) as? TextView
     override val glasmioTabLabels get() = names
     override fun glasmioArtworkKey(): Any = artworkVersion
     private var aiChatCacheAt = 0L
     private var aiChatCached = false
     private var aiChatRoot: View? = null
+    private var aiChatView: View? = null
     private var aiChatLayoutDirty = true
     private val aiChatLayoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
         aiChatLayoutDirty = true
     }
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val iconBounds = RectF()
+    private val metrics = Paint.FontMetrics()
+    private var selectedFilter: BlendModeColorFilter? = null
+    private var normalFilter: BlendModeColorFilter? = null
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textAlign = Paint.Align.CENTER
@@ -59,34 +68,67 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
         context.resources.getIdentifier("map_container", "id", context.packageName)
     }
     private var mapContainer: ViewGroup? = null
+    private var mapContent: ViewGroup? = null
     private var nextMapProbe = 0L
     private val overlays = ArrayList<View>(16)
+    // private var homeBacking: Int? = null
 
-    override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> {
-        overlays.clear()
-        if (mapContainerId == 0) return overlays
+    private fun mapIn(content: ViewGroup): ViewGroup? {
+        if (mapContainerId == 0) return null
         var map = mapContainer
-        if (map == null || !map.isAttachedToWindow || map.rootView !== content.rootView) {
+        if (map == null || content !== mapContent || !map.isAttachedToWindow || map.rootView !== content.rootView) {
+            if (map != null || content !== mapContent) nextMapProbe = 0L
+            mapContent = content
             mapContainer = null
             val now = SystemClock.uptimeMillis()
-            if (now < nextMapProbe) return overlays
+            if (now < nextMapProbe) return null
             nextMapProbe = now + 250L
-            map = content.findViewById<View>(mapContainerId) as? ViewGroup ?: return overlays
+            map = content.findViewById<View>(mapContainerId) as? ViewGroup ?: return null
             mapContainer = map
         }
-        val owner = map.parent as? ViewGroup ?: return overlays
+        return map
+    }
+
+    private fun sceneRoot(owner: ViewGroup, content: ViewGroup, hostIndex: Int): View? {
         var branch: View = owner
         var depth = 0
         while (branch.parent !== content && depth++ < 8) {
-            branch = branch.parent as? View ?: return overlays
+            branch = branch.parent as? View ?: return null
         }
-        if (content.indexOfChild(branch) !in 0 until hostIndex) return overlays
+        return branch.takeIf { content.indexOfChild(it) in 0 until hostIndex }
+    }
+
+    /* Archived with the glass search header and its split backdrop.
+    // Give the host the native home backing BEFORE it records the separate
+    // descendants. A DST_OVER fill afterwards cannot replace an opaque window.
+    override fun resolveBackdropScene(host: View): View? {
+        homeBacking = null
+        val content = host.parent as? ViewGroup ?: return null
+        val map = mapIn(content) ?: return null
+        val owner = map.parent as? ViewGroup ?: return null
+        val root = sceneRoot(owner, content, content.indexOfChild(host)) ?: return null
+        val dark = (host as? io.github.offlineglass.hook.GlassHostLayout)?.isDarkGlass() == true
+        homeBacking = AmapHomeScene.backingColor(map, if (dark) 0xff1e2126.toInt() else Color.WHITE)
+        return if (homeBacking != null) root else null
+    }
+
+    override fun backdropSceneBaseColor(scene: View, fallback: Int) = homeBacking ?: fallback
+    override fun emptyGlasmioSceneColor(dark: Boolean) = homeBacking
+    */
+
+    override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View> {
+        overlays.clear()
+        val map = mapIn(content) ?: return overlays
+        val owner = map.parent as? ViewGroup ?: return overlays
+        sceneRoot(owner, content, hostIndex) ?: return overlays
         val start = owner.indexOfChild(map)
         if (start < 0 || owner.childCount > 64) return overlays
+        // AmapHomeScene.collect(map, owner, start, overlays)
+        // The header is native again. Keep its panel intact so the panel's
+        // own fill and transition are recorded underneath the service icons.
         for (i in start + 1 until owner.childCount) {
             val child = owner.getChildAt(i)
-            if (child.visibility == View.VISIBLE && child !is android.view.SurfaceView)
-                overlays.add(child)
+            if (child.visibility == View.VISIBLE && child !is android.view.SurfaceView) overlays.add(child)
         }
         return overlays
     }
@@ -94,9 +136,7 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
 
 
     private fun cellIcon(cell: ViewGroup): Drawable? {
-        val tabImgId = runCatching {
-            context.resources.getIdentifier("tab_img", "id", context.packageName)
-        }.getOrDefault(0)
+        val tabImgId = imageId
         if (tabImgId != 0) {
             (cell.findViewById<View>(tabImgId) as? ImageView)?.drawable?.let { return it }
         }
@@ -122,10 +162,7 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
     }
 
     private fun cellLabel(cell: ViewGroup): String? {
-        for (name in listOf("tab_name_v2", "tab_name")) {
-            val id = runCatching {
-                context.resources.getIdentifier(name, "id", context.packageName)
-            }.getOrDefault(0)
+        for (id in titleIds) {
             if (id != 0) {
                 (cell.findViewById<View>(id) as? TextView)?.text?.toString()
                     ?.takeIf { it.isNotBlank() }?.let { return it }
@@ -162,7 +199,6 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
     }
 
     private fun cellIconBitmap(cell: ViewGroup): Bitmap? {
-        val iconContainerId = context.resources.getIdentifier("icon_img", "id", context.packageName)
         val iconContainer = if (iconContainerId != 0) cell.findViewById<View>(iconContainerId) else null
         if (iconContainer != null && iconContainer.width > 0 && iconContainer.height > 0 &&
             iconContainer.isShown && iconContainer.width <= cell.width && iconContainer.height <= cell.height) {
@@ -180,9 +216,22 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
         return cellIcon(cell)?.let(::iconBitmap)
     }
 
+    // TextView may return a mutable Spannable. Compare its current characters
+    // directly, preserving String.trim() without flattening spans on each frame.
+    private fun matchesTitle(cell: ViewGroup, expected: String): Boolean {
+        val text = title(cell)?.text ?: return cellLabel(cell) == expected
+        var begin = 0
+        var end = text.length
+        while (begin < end && text[begin].isWhitespace()) begin++
+        while (end > begin && text[end - 1].isWhitespace()) end--
+        if (end - begin != expected.length) return false
+        for (i in expected.indices) if (text[begin + i] != expected[i]) return false
+        return true
+    }
+
     private fun matches(row: List<ViewGroup>): Boolean =
         populated && row.size == bound.size && row.indices.all { i ->
-            row[i] === bound[i] && (title(row[i])?.text?.toString()?.trim() ?: cellLabel(row[i])) == names[i]
+            row[i] === bound[i] && matchesTitle(row[i], names[i])
         }
 
     private fun sync(source: ViewGroup, host: io.github.offlineglass.hook.GlassHostLayout?) {
@@ -254,7 +303,10 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
             val unselectedColor = if (darkGlass) 0xFFE6E6E6.toInt() else 0xFF5F6672.toInt()
             val itemScale = if (glasmio) extraScale else iconScale * extraScale
             labelPaint.textSize = 11f * scaledDensity
-            val fm = labelPaint.fontMetrics
+            val fm = metrics
+            labelPaint.getFontMetrics(fm)
+            if (selectedFilter?.color != accentColor) selectedFilter = BlendModeColorFilter(accentColor, BlendMode.SRC_IN)
+            if (normalFilter?.color != unselectedColor) normalFilter = BlendModeColorFilter(unselectedColor, BlendMode.SRC_IN)
             val labelHeight = fm.descent - fm.ascent
             val viewport = if (glasmio) glasmioIconPx else 31.68f * density
             val gap = 3f * density
@@ -274,10 +326,11 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
                 val dh = h * scale
                 canvas.save()
                 canvas.scale(itemScale, itemScale, centerX, iconCenterY)
-                iconPaint.colorFilter = BlendModeColorFilter(color, BlendMode.SRC_IN)
+                iconPaint.colorFilter = if (selected) selectedFilter else normalFilter
                 iconPaint.alpha = if (selected) 255 else 235
-                canvas.drawBitmap(bitmap, null, RectF(centerX - dw / 2f, iconCenterY - dh / 2f,
-                    centerX + dw / 2f, iconCenterY + dh / 2f), iconPaint)
+                iconBounds.set(centerX - dw / 2f, iconCenterY - dh / 2f,
+                    centerX + dw / 2f, iconCenterY + dh / 2f)
+                canvas.drawBitmap(bitmap, null, iconBounds, iconPaint)
                 if (!iconOnly && label != null) {
                     labelPaint.color = color
                     labelPaint.alpha = if (selected) 255 else 235
@@ -301,34 +354,51 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
 
     override fun pageAllowsNavigation(root: View?): Boolean = !isAiChatActive(root)
 
+    private val chatQueue = ArrayDeque<View>()
+
     private fun isAiChatActive(root: View?): Boolean {
         root ?: return aiChatCached
         if (root !== aiChatRoot) {
             aiChatRoot?.viewTreeObserver?.takeIf { it.isAlive }
                 ?.removeOnGlobalLayoutListener(aiChatLayoutListener)
             aiChatRoot = root
+            aiChatView = null
             root.viewTreeObserver.addOnGlobalLayoutListener(aiChatLayoutListener)
             aiChatLayoutDirty = true
         }
+        aiChatView?.let { chat ->
+            if (chat.isShown) {
+                var ancestor: View? = chat
+                while (ancestor != null && ancestor !== root) ancestor = ancestor.parent as? View
+                if (ancestor === root) return true
+            }
+            aiChatView = null
+            aiChatLayoutDirty = true
+        }
         val now = SystemClock.uptimeMillis()
-        val fallbackInterval = if (aiChatCached) 500L else 2_000L
-        if (!aiChatLayoutDirty && now - aiChatCacheAt < fallbackInterval) return aiChatCached
+        if (!aiChatLayoutDirty && now - aiChatCacheAt < 2_000L) return aiChatCached
         aiChatLayoutDirty = false
         aiChatCacheAt = now
-        val stack = ArrayDeque<View>()
-        stack += root
+        val stack = chatQueue
         var found = false
-        var scanned = 0
-        while (stack.isNotEmpty() && !found) {
-            val view = stack.removeLast()
-            val cls = view.javaClass.name
-            if (cls.contains("ainative") &&
-                (cls.contains("Chat") || cls.contains("AIChat") || cls.contains("AJXContainer"))) {
-                found = view.isShown
+        stack += root
+        try {
+            var scanned = 0
+            while (stack.isNotEmpty() && !found) {
+                val view = stack.removeLast()
+                if (view.visibility != View.VISIBLE) continue
+                val cls = view.javaClass.name
+                if (cls.contains("ainative") &&
+                    (cls.contains("Chat") || cls.contains("AIChat") || cls.contains("AJXContainer"))) {
+                    found = view.isShown
+                    if (found) aiChatView = view
+                }
+                if (!found && view is ViewGroup && scanned++ < 4096) {
+                    for (i in 0 until view.childCount) stack += view.getChildAt(i)
+                }
             }
-            if (!found && view is ViewGroup && scanned++ < 4096) {
-                for (i in 0 until view.childCount) stack += view.getChildAt(i)
-            }
+        } finally {
+            stack.clear()
         }
         aiChatCached = found
         return found
@@ -338,7 +408,11 @@ internal class AmapNavigationState(private val context: Context) : AppNavigation
         aiChatRoot?.viewTreeObserver?.takeIf { it.isAlive }
             ?.removeOnGlobalLayoutListener(aiChatLayoutListener)
         aiChatRoot = null
+        aiChatView = null
+        aiChatCached = false
+        mapContent = null
         mapContainer = null
+        // homeBacking = null
         overlays.clear()
         // Submitted display lists may still reference the previous bitmaps.
         icons.fill(null)

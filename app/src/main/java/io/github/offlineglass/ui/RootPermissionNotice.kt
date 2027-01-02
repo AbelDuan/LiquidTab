@@ -17,7 +17,6 @@ import io.github.neoruaa.glasmio.ui.GlasmioAlertButtonSpec
 import io.github.neoruaa.glasmio.ui.GlasmioAlertDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.delay
 import java.util.concurrent.TimeUnit
 
 /** Only probes identity; never changes USB, root configuration or services. */
@@ -50,11 +49,9 @@ internal fun rememberRootPermissionNotice(): ManagerAlert? {
     var checking by remember { mutableStateOf(false) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     var active by remember { mutableStateOf(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) }
-    var denied by remember { mutableStateOf(false) }
     DisposableEffect(lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, _ ->
             val resumed = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
-            if (resumed && !active) denied = false
             active = resumed
         }
         lifecycle.addObserver(observer)
@@ -62,19 +59,12 @@ internal fun rememberRootPermissionNotice(): ManagerAlert? {
     }
     LaunchedEffect(attempt, active) {
         if (!active) return@LaunchedEffect
-        do {
-            checking = true
-            val result = rootStatus()
+        checking = true
+        try {
+            message = rootStatus()
+        } finally {
             checking = false
-            if (result == null) {
-                denied = false
-                message = null
-            } else if (!denied || attempt > 0 && message != null) {
-                message = result
-                denied = true
-            }
-            delay(5000)
-        } while (active)
+        }
     }
     val body = message ?: return null
     return ManagerAlert("请授予 Root 权限", body, onDismiss = { message = null }, onConfirm = { attempt++ },

@@ -17,10 +17,12 @@ internal object AnimationResourceGuard {
         check(Looper.myLooper() == Looper.getMainLooper())
         hosts[host] = SystemClock.uptimeMillis() + 2000L
         android.os.Trace.beginSection("LiquidTab.AnimationGuard.Begin"); android.os.Trace.endSection()
-        schedule()
+        // Protection is checked against the current host and deadline on
+        // demand. Idle hosts don't need a second frame loop.
+        if (pending.isNotEmpty()) schedule()
     }
     fun protecting(view: View): Boolean {
-        if (Looper.myLooper() != Looper.getMainLooper()) return false
+        if (Looper.myLooper() != Looper.getMainLooper() || hosts.isEmpty()) return false
         val now = SystemClock.uptimeMillis()
         return hosts.any { (host, deadline) ->
             deadline > now && host.isAttachedToWindow && host.hasWindowFocus() &&
@@ -40,24 +42,29 @@ internal object AnimationResourceGuard {
         if (!scheduled) { scheduled = true; Choreographer.getInstance().postFrameCallback(frame) }
     }
     private fun sweep() {
+        if (pending.isEmpty()) return
         val now = SystemClock.uptimeMillis()
         hosts.entries.removeAll { (host, deadline) ->
             deadline <= now || !host.isAttachedToWindow || !host.hasWindowFocus() ||
                 !host.adapterNavigationAnimationRunning
         }
         val iterator = pending.entries.iterator()
-        val ready = ArrayList<Pair<View, () -> Unit>>()
+        var ready: ArrayList<Pair<View, () -> Unit>>? = null
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (!protecting(entry.key)) { ready += entry.key to entry.value; iterator.remove() }
+            if (!protecting(entry.key)) {
+                if (ready == null) ready = ArrayList()
+                ready.add(entry.key to entry.value)
+                iterator.remove()
+            }
         }
-        for ((view, work) in ready) {
+        for ((view, work) in ready.orEmpty()) {
             if (!view.isAttachedToWindow) continue
             if (!defer(view, work)) {
                 android.os.Trace.beginSection("LiquidTab.AnimationGuard.Work")
                 try { runCatching(work) } finally { android.os.Trace.endSection() }
             }
         }
-        if (hosts.isNotEmpty() || pending.isNotEmpty()) schedule()
+        if (pending.isNotEmpty()) schedule()
     }
 }

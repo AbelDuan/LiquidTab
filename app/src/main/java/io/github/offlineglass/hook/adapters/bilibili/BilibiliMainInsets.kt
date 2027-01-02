@@ -48,6 +48,13 @@ internal object BilibiliMainInsets {
 
     fun applies(decor: View, view: View, insets: WindowInsets): Boolean {
         val window = windows[decor] ?: return false
+        // A Compose feed can consume navigationBarsPadding independently of
+        // the drawer. Only the verified home feed owns this extra dispatch.
+        if (BilibiliHomeComposeInsets.drawsBehindNavigation(view)) {
+            val host = activity(view.context) ?: return false
+            return host.window.decorView === decor && window.gesture(insets) &&
+                !BilibiliDetailWindowMode.windowed(host) && !insets.isVisible(WindowInsets.Type.ime())
+        }
         if (view !is ViewGroup || view.id != window.drawerId || view.id == 0 ||
             (view.parent as? View)?.id != android.R.id.content || !window.gesture(insets)) return false
         val activity = activity(view.context) ?: return false

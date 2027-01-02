@@ -96,7 +96,7 @@ internal object SystemUiMotion {
         val expandBg = SystemUiMemberContract.unique(column, "getExpandBg", View::class.java)
         val targets = WeakHashMap<Any, List<WeakReference<View>>>()
         fun begin(animator: Any) {
-            if (SystemUiGlass.config?.usesShadeLiquidGlass != true || SystemUiGlass.config?.enabled != true ||
+            if (SystemUiGlass.config?.rendersShadeGlass != true ||
                 animators.none { it.first.isInstance(animator) }) return
             val list = collect.invoke(animator) as? List<*> ?: return
             if (list.size > 16 || list.any { !spec.isInstance(it) }) return
@@ -130,8 +130,12 @@ internal object SystemUiMotion {
             }
             next.forEach {
                 SystemUiSecondaryRadius.bind(it, animator)
-                SystemUiGlass.surface(it, secondary = true)
-                SystemUiGlass.nativeSdfMorph(it, true, keepLens = true)
+                // Bionics progress and volume-column targets still carry the
+                // animated radius. Rebinding them as secondary material here
+                // would replace their native state on every reversal.
+                val keepLens = !SystemUiScope.nativeSliderChild(it)
+                if (keepLens) SystemUiGlass.surface(it, secondary = true)
+                SystemUiGlass.nativeSdfMorph(it, true, keepLens = keepLens)
             }
             targets[animator] = next.map { WeakReference(it) }
         }
@@ -145,6 +149,7 @@ internal object SystemUiMotion {
         // dimensions on surfaces that already draw the module's material.
         handles.add(XposedBridge.hookMethod(sdfSize, object : XC_MethodHook() {
             override fun beforeHookedMethod(p: MethodHookParam) {
+                if (SystemUiGlass.config?.controlsShade != true) return
                 val view = p.args[0] as View
                 if (!usesPanelMaterial(view) || SystemUiGlass.drawsSecondaryMaterial(view))
                     p.result = null

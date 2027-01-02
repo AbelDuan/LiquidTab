@@ -49,10 +49,8 @@ internal object DouyinProfilePages {
                         roots[root] = !ownProfile
                         if (!statusWritten) {
                             statusWritten = true
-                            runCatching {
-                                java.io.File(root.context.getExternalFilesDir(null), "dy_profile_binding_status.txt")
-                                    .writeText("time=${System.currentTimeMillis()} fragment=$name root=${root.javaClass.name}\n")
-                            }
+                            writePageReport(root.context, "dy_profile_binding_status.txt",
+                                "time=${System.currentTimeMillis()} fragment=$name root=${root.javaClass.name}\n")
                         }
                     }
                 }
@@ -136,7 +134,7 @@ internal object DouyinProfilePages {
         return false
     }
 
-    fun isVisible(window: View?): Boolean {
+    fun isVisible(window: View?, entering: Boolean = false): Boolean {
         window ?: return false
         for (page in roots.keys) {
             if (roots[page] != true) continue
@@ -155,7 +153,8 @@ internal object DouyinProfilePages {
             if (wrapsOwnPage) continue
             if (page.rootView === window && page.isAttachedToWindow && page.isShown &&
                 page.alpha > .01f && page.getGlobalVisibleRect(visibleRect) &&
-                visibleRect.width() > window.width / 2 && visibleRect.height() > window.height / 2) return true
+                visibleRect.width() > (if (entering) 1 else window.width / 2) &&
+                visibleRect.height() > window.height / 2) return true
         }
         return false
     }

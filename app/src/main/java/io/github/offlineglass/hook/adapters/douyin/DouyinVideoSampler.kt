@@ -83,7 +83,12 @@ internal class DouyinVideoSampler(
     // Accessed only on the capture worker.
     private var captureApi: CaptureApi? = null
 
-    fun request(host: View, allowed: Boolean, samplingBlocked: Boolean) {
+    private var captureRise = 0
+    fun request(host: View, allowed: Boolean, samplingBlocked: Boolean, extraTop: Int = 0) {
+        if (extraTop != captureRise) {
+            captureRise = extraTop
+            lastDouyinVideoScanAt = 0L
+        }
         DouyinPlayerTextureHooks.drainDiagnostics(log)
         currentHost = host
         pageAllowed = allowed
@@ -191,7 +196,7 @@ internal class DouyinVideoSampler(
                     val loc = IntArray(2).also(surface::getLocationInWindow)
                     overlapsDouyinHost(
                         loc[0], loc[1], loc[0] + surface.width, loc[1] + surface.height,
-                        hostLeft[0], hostLeft[1], hostRight, hostBottom,
+                        hostLeft[0], hostLeft[1] - captureRise, hostRight, hostBottom,
                     )
                 }.thenByDescending { it.width.toLong() * it.height.toLong() },
             )
@@ -484,7 +489,7 @@ internal class DouyinVideoSampler(
         val padding = kotlin.math.ceil(NativeBackdropBlur.padding(radius, 24f * density)).toInt() + 2
         val crop = Rect(
             maxOf(0, hostLocation[0] - padding - location[0]),
-            maxOf(0, hostLocation[1] - padding - location[1]),
+            maxOf(0, hostLocation[1] - captureRise - padding - location[1]),
             minOf(sourceWidth, hostLocation[0] + host.width + padding - location[0]),
             minOf(sourceHeight, hostLocation[1] + host.height + padding - location[1]),
         )

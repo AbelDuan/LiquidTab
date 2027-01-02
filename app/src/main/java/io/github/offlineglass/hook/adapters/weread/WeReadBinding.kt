@@ -48,8 +48,11 @@ internal class WeReadBinding private constructor(
         row.parent === bar && bar.childCount == 1 && row.childCount == tabs.size &&
         tabs.indices.all { tabs[it].valid(row, it) }
 
-    fun active(): Boolean {
-        if (!valid() || !bar.isShown || !pager.isShown || page.alpha <= 0f || bar.width <= 0) return false
+    fun active() = valid() && visiblePage()
+
+    // Called directly only after revalidating the binding or binding the current tree.
+    fun visiblePage(): Boolean {
+        if (!bar.isShown || !pager.isShown || page.alpha <= 0f || bar.width <= 0) return false
         // A detail fragment can cover the home fragment in the same Activity.
         for (i in stack.childCount - 1 downTo 0) {
             val sibling = stack.getChildAt(i)
@@ -103,8 +106,10 @@ internal class WeReadBinding private constructor(
             val roles = mutableSetOf<String>()
             for (i in 0 until row.childCount) {
                 val tab = row.getChildAt(i) as? ViewGroup ?: return null
-                val role = tab.entry()?.removePrefix("home_tab_") ?: return null
-                if (tab.entry() != "home_tab_$role" || !roles.add(role)) return null
+                val entry = tab.entry() ?: return null
+                if (!entry.startsWith("home_tab_")) return null
+                val role = entry.removePrefix("home_tab_")
+                if (!roles.add(role)) return null
                 when (role) {
                     "shelf" -> if (!tab.isFocusable && !tab.hasOnClickListeners()) return null
                     "discover", "personal", "timeline" -> if (!tab.hasOnClickListeners()) return null
@@ -112,12 +117,35 @@ internal class WeReadBinding private constructor(
                 }
                 val tag = tab.tag as? Enum<*> ?: return null
                 if (tabs.any { it.tag === tag || it.tag?.javaClass != tag.javaClass }) return null
-                val icon = tab.uniqueChild<ImageView> { it.entry() == "home_tab_icon_$role" } ?: return null
+                // Resolve each child resource only once. Required roles must be
+                // unique, while ambiguous optional badges remain unbound.
+                val iconName = "home_tab_icon_$role"
                 val countName = "home_tab_${role}_unread_count"
-                val title = tab.uniqueChild<TextView> { it.entry() != countName } ?: return null
-                val dot = tab.uniqueChild<View> { it.entry() == "home_tab_${role}_unread_point" }
-                val count = tab.uniqueChild<TextView> { it.entry() == countName }
-                tabs += WeReadTab(role, tab, icon, title, dot, count)
+                val dotName = "home_tab_${role}_unread_point"
+                var icon: ImageView? = null
+                var title: TextView? = null
+                var dot: View? = null
+                var count: TextView? = null
+                var dots = 0
+                var counts = 0
+                for (j in 0 until tab.childCount) {
+                    val child = tab.getChildAt(j)
+                    val name = child.entry()
+                    if (name == dotName) { dot = child; dots++ }
+                    if (child is ImageView && name == iconName) {
+                        if (icon != null) return null
+                        icon = child
+                    }
+                    if (child is TextView) {
+                        if (name == countName) { count = child; counts++ }
+                        else {
+                            if (title != null) return null
+                            title = child
+                        }
+                    }
+                }
+                tabs += WeReadTab(role, tab, icon ?: return null, title ?: return null,
+                    if (dots == 1) dot else null, if (counts == 1) count else null)
             }
             if (!roles.containsAll(listOf("discover", "shelf")) ||
                 tabs.count { it.view.visibility == View.VISIBLE } < 2) return null

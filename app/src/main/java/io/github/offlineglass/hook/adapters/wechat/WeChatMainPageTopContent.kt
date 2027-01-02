@@ -96,14 +96,10 @@ internal object WeChatMainPageTopContent {
                 })
             }.onFailure { XposedBridge.log("[LiquidTab][WeChat] tab view observer unavailable: $it") }
         }
-        WeChatUiHooks.hookAllMethods(View::class.java, "setPadding", object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                if (writing) return
-                val state = pages[param.thisObject] ?: return
-                state.nativeTop = param.args[1] as Int
-                if (state.active) param.args[1] = 0
-            }
-        })
+        WeChatViewHooks.padding({ if (writing) null else pages[it] }) { _, state, args ->
+            state.nativeTop = args[1] as Int
+            if (state.active) args[1] = 0
+        }
     }
 
     private fun roleOf(fragment: Any?): FragmentRole? =

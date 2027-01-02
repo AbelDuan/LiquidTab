@@ -67,8 +67,10 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
     }
     private class Signal(val method: Method, val hook: XC_MethodHook.Unhook)
     private val headsUp = if (mode == SystemUiScope.Mode.OVERLAY) SystemUiHeadsUpCapture() else null
+    private val keyguardInput = mode == SystemUiScope.Mode.KEYGUARD || mode == SystemUiScope.Mode.LOCKSCREEN_NOTIFICATION
+    private val wakeCapture = if (keyguardInput) SystemUiKeyguardCapture() else null
     private var followDisplay = false
-    private val main = if (headsUp != null) Handler.createAsync(Looper.getMainLooper())
+    private val main = if (headsUp != null || keyguardInput) Handler.createAsync(Looper.getMainLooper())
         else Handler(Looper.getMainLooper())
     private val location = IntArray(2)
     private var cropUnsupported = false
@@ -93,6 +95,7 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
     private var capture: Capture? = null
     private var frame: Frame? = null
     private var retained: Frame? = null
+    private var wallpaper: Frame? = null
     private var pending = false
     private var busy = false
     private var dirty = false
@@ -101,7 +104,6 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
     private var nextCaptureAt = 0L
     private var reported = false
     private var wakeQueued = false
-    private var lastValidCapture = 0L
     private var committed: Runnable? = null
     private var commitObserver = WeakReference<ViewTreeObserver>(null)
     private val getRoot = View::class.java.getMethod("getViewRootImpl")
@@ -133,13 +135,13 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
         if (captureEnabled(previous) == captureEnabled(current) &&
             (mode != SystemUiScope.Mode.LOCKSCREEN_NOTIFICATION || previous?.lockBlurPx == current?.lockBlurPx) &&
             blurDp(mode, previous) == blurDp(mode, current) &&
-            (mode != SystemUiScope.Mode.POPUP || SystemUiBlur.fraction(previous) == SystemUiBlur.fraction(current))) return
+            (mode != SystemUiScope.Mode.POPUP || previous?.systemUiVolumeBlurFraction == current?.systemUiVolumeBlurFraction)) return
         // The retained frame may be displayed before a new capture is available.
         // Change its filter immediately, including on a sleeping keyguard.
         if (mode == SystemUiScope.Mode.LOCKSCREEN_NOTIFICATION && captureEnabled(current)) {
             clients.keys.firstOrNull()?.let { retained?.setBlur(blurPx(it, current)) }
         }
-        if (!captureEnabled(current)) retained = null
+        if (!captureEnabled(current)) { retained = null; wallpaper = null }
         clear()
     }
 
@@ -149,6 +151,8 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
 
     private fun resetPacing() {
         if (keyguardInput) {
+            wakeCapture?.reset()
+            main.removeCallbacks(commitTimeout)
             main.removeCallbacks(settleWallpaper)
             cancelFrameCommit()
         }
@@ -168,22 +172,76 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
         resetPacing()
         if (clients.isNotEmpty()) request()
     }
-    private val keyguardInput = mode == SystemUiScope.Mode.KEYGUARD || mode == SystemUiScope.Mode.LOCKSCREEN_NOTIFICATION
+    fun discardLockInput() {
+        if (!keyguardInput) return
+        generation++
+        frame = null
+        retained = null
+        wallpaper = null
+        resetPacing()
+        retryAt = 0L
+        clients.keys.toList().forEach { if (it.isAttachedToWindow) it.invalidate() }
+        if (SystemUiWake.ready && captureEnabled()) {
+            clients.keys.firstOrNull { it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode }?.let(::screenOn)
+        }
+    }
+    fun lockWallpaperTransition(revealed: Boolean) {
+        if (!keyguardInput || !captureEnabled()) return
+        generation++
+        frame = null
+        resetPacing()
+        if (SystemUiWake.wallpaperChanging) {
+            // A display sample can already include the first dark transaction.
+            // Prefer the clean, pre-scaled wallpaper until the end callback.
+            if (SystemUiWake.canReuseKeyguard) redrawRetainedLock()
+        } else if (SystemUiWake.ready) {
+            clients.keys.firstOrNull { it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode }
+                ?.let { screenOn(it, revealed) }
+        }
+    }
+
+    fun lockWallpaperReady() {
+        if (!keyguardInput || !captureEnabled() || !SystemUiWake.canReuseKeyguard) return
+        if (wakeCapture?.acceptPreview(SystemClock.uptimeMillis()) == true) {
+            generation++
+            frame = null
+            cancelFrameCommit()
+            main.removeCallbacks(commitTimeout)
+        }
+        if (frame == null) redrawRetainedLock()
+    }
+
+    fun redrawRetainedLock() {
+        if (!keyguardInput || !captureEnabled()) return
+        clients.keys.toList().forEach {
+            if (it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode) {
+                val input = retainedFrame(it) ?: return@forEach
+                input.ensureRecorded()
+                it.invalidate()
+            }
+        }
+    }
+
     fun wakeChanged(awake: Boolean) {
         generation++
         resetPacing()
         if (!awake) {
+            if (keyguardInput) frame = null
             // Preserve the last visible wallpaper; never replace it with an AOD
             // or screen-off transaction that completes after the next wake.
             cancelFrameCommit()
             return
         }
-        clients.keys.firstOrNull { it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode }?.let(::screenOn)
+        if (captureEnabled())
+            clients.keys.firstOrNull { it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode }?.let(::screenOn)
     }
     fun forget(view: View) {
         if (clients.remove(view) == null) return
         if (clients.isEmpty()) {
-            retained = null
+            // MiuiShortcutController removes both children before inserting
+            // the replacement pair. Only the same locked window may reuse
+            // this scene. Unlock, user and wallpaper changes discard it.
+            if (!keyguardInput || !captureEnabled() || !SystemUiScope.lockSessionActive()) retained = null
             clear(); signal?.hook?.unhook(); signal = null; producer.clear()
             cancelFrameCommit()
         }
@@ -207,7 +265,8 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
                 signal?.hook?.unhook()
                 val hook = XposedBridge.hookMethod(method, object : XC_MethodHook() {
                     override fun afterHookedMethod(p: MethodHookParam) {
-                        if (p.thisObject === producer.get() && SystemUiWake.ready && signalQueued.compareAndSet(false, true)) main.post {
+                        if (p.thisObject === producer.get() && SystemUiWake.ready && captureEnabled() &&
+                            signalQueued.compareAndSet(false, true)) main.post {
                             signalQueued.set(false)
                             backgroundChanged()
                         }
@@ -221,31 +280,44 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
             SystemUiGlass.diagnostic("MIUI frame contract: ${error.javaClass.simpleName}")
         }
     }
-    // The shade's frame commit does not guarantee that the independently
-    // composed wallpaper has finished fading in. Recover from a missed commit
-    // and refresh after the transition, unless fresh input has already arrived.
-    private val settleWallpaper = Runnable {
-        if (!SystemUiWake.ready || !captureEnabled() || clients.isEmpty()) return@Runnable
-        if (committed != null) cancelFrameCommit()
-        val view = clients.keys.firstOrNull(::visible) ?: return@Runnable
-        if (frame != null && SystemClock.uptimeMillis() - lastValidCapture < MIN_CAPTURE_INTERVAL_MS) return@Runnable
+    // A missed window commit and a late wallpaper transaction are distinct.
+    // Never cancel the latter on an early successful (but possibly dark) buffer.
+    private val commitTimeout = Runnable {
+        if (!SystemUiWake.ready || !captureEnabled() || busy || pending ||
+            wakeCapture?.needsFirstInput(SystemClock.uptimeMillis()) != true) return@Runnable
+        cancelFrameCommit()
+        val view = clients.keys.firstOrNull(::captureClient) ?: return@Runnable
         bindProducer(view)
         request()
     }
 
-    private fun screenOn(view: View) {
+    private val settleWallpaper = Runnable {
+        if (!SystemUiWake.ready || !captureEnabled() ||
+            wakeCapture?.takeSettlement(SystemClock.uptimeMillis()) != true) return@Runnable
+        cancelFrameCommit()
+        val view = clients.keys.firstOrNull(::captureClient) ?: return@Runnable
+        // A failed transition capture must not put this one correction behind
+        // the normal two-second backoff. request() coalesces any in-flight work.
+        retryAt = 0L
+        bindProducer(view)
+        request()
+    }
+
+    private fun screenOn(view: View, revealed: Boolean = false) {
         if (wakeQueued) return
         wakeQueued = true
         val reference = WeakReference(view)
-        main.post {
+        val arm = Runnable {
             wakeQueued = false
-            if (!SystemUiWake.ready || !captureEnabled() || clients.isEmpty()) return@post
+            if (!SystemUiWake.ready || !captureEnabled() || clients.isEmpty()) return@Runnable
             val current = reference.get()?.takeIf { clients.containsKey(it) && it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode }
-                ?: clients.keys.firstOrNull { it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode } ?: return@post
+                ?: clients.keys.firstOrNull { it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode } ?: return@Runnable
             bindProducer(current)
-            retained?.rebuild()
+            if (keyguardInput) retainedFrame(current)?.ensureRecorded() else retained?.rebuild()
             generation++; frame = null; retryAt = 0L
-            if (committed == null && current.isHardwareAccelerated) {
+            wakeCapture?.begin(SystemClock.uptimeMillis(), retainedFrame(current) != null, revealed)
+            val holding = wakeCapture?.holdsWallpaper() == true
+            if (!holding && committed == null && current.isHardwareAccelerated) {
                 val observer = current.viewTreeObserver
                 if (observer.isAlive) {
                     val callback = object : Runnable {
@@ -253,7 +325,7 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
                             main.post commit@{
                                 if (committed !== this) return@commit
                                 committed = null; commitObserver.clear()
-                                clients.keys.firstOrNull(::visible)?.let {
+                                clients.keys.firstOrNull(::captureClient)?.let {
                                     bindProducer(it)
                                     request()
                                 }
@@ -267,16 +339,26 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
             if (keyguardInput) {
                 // The native nodes may still have zero animation alpha. Invalidate
                 // the hosting root so the callback does not wait for a touch.
-                current.rootView.invalidate()
+                main.removeCallbacks(commitTimeout)
                 main.removeCallbacks(settleWallpaper)
-                main.postDelayed(settleWallpaper, 120L)
-                main.postDelayed(settleWallpaper, 420L)
+                if (!holding) {
+                    current.rootView.invalidate()
+                    main.postDelayed(commitTimeout, SystemUiKeyguardCapture.COMMIT_TIMEOUT_MS)
+                }
+                main.postDelayed(settleWallpaper, SystemUiKeyguardCapture.SETTLE_MS)
             }
-            clients.keys.toList().filter(::visible).forEach(View::invalidate)
+            clients.keys.toList().forEach {
+                if (if (keyguardInput) it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode else visible(it))
+                    it.invalidate()
+            }
             // A display capture before the first committed lockscreen frame
             // can retain the wake transition for the entire idle period.
             request()
         }
+        // Arm before the first traversal's commit instead of posting behind it.
+        // The capture itself still waits for a submitted frame and a clear fade.
+        if (keyguardInput && Looper.myLooper() === Looper.getMainLooper()) arm.run()
+        else main.post(arm)
     }
     fun frame(view: View): Frame? {
         if (!captureEnabled()) return null
@@ -288,35 +370,84 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
             else backgroundChanged()
         }
         val current = frame?.takeIf { it.display == view.display?.displayId && it.rotation == view.display?.rotation }
-        if (current == null && visible(view)) {
+        val cached = current ?: retainedFrame(view)
+        if (cached == null && wakeCapture?.holdsWallpaper() == true) {
+            // The old display/rotation no longer fits. Treat this as a cold input.
+            screenOn(view)
+        }
+        if (current == null && wakeCapture?.holdsWallpaper() != true && visible(view)) {
             if (headsUp != null && !pending && !busy) backgroundChanged() else request()
         }
         // Keep one shared input for a short reopen/handoff gap. Individual hidden
         // plates can then release their much larger private optical layers safely.
-        return current ?: retained?.takeIf { it.display == view.display?.displayId && it.rotation == view.display?.rotation }
+        return cached
     }
-    private fun visible(view: View): Boolean {
+    private fun retainedFrame(view: View): Frame? {
+        if (keyguardInput) {
+            val source = SystemUiKeyguardWallpaper.forView(view)
+            if (source != null) {
+                val input = wallpaper
+                val radius = blurPx(view, SystemUiGlass.config)
+                if (input != null && input.backdrop() === source.image) {
+                    input.setBlur(radius)
+                    return input
+                }
+                return Frame(view.display.displayId, source.rotation, mode).also {
+                    it.update(source.image, source.scale, radius)
+                    wallpaper = it
+                }
+            }
+        }
+        return retained?.takeIf { it.display == view.display?.displayId && it.rotation == view.display?.rotation }
+    }
+
+    private fun visible(view: View): Boolean = visible(view, false)
+
+    private fun captureClient(view: View): Boolean = visible(view,
+        wakeCapture?.needsFirstInput(SystemClock.uptimeMillis()) == true)
+
+    private fun visible(view: View, firstInput: Boolean): Boolean {
+        if (!view.isAttachedToWindow || view.windowVisibility != View.VISIBLE || !view.isShown) return false
         if (SystemUiScope.isIslandWindow(view)) return false
         if (SystemUiGlass.modeFor(view) != mode) return false
-        if (!view.isAttachedToWindow || !view.isShown || view.windowVisibility != View.VISIBLE) return false
+        // Alpha can be zero when the native frame commits, then change only on
+        // RenderThread. Warm the shared input once, never drive idle captures.
+        if (firstInput && SystemUiLockscreen.isShortcut(view)) return true
+        val observeRt = !SystemUiMaterial.livePopup
         var node: View? = view
         repeat(32) {
             val current = node ?: return true
-            if (SystemUiRtSampling.alpha(current) <= .005f) return false
+            val alpha = if (observeRt) SystemUiRtSampling.alpha(current) else current.alpha
+            if (alpha <= .005f) return false
             node = current.parent as? View
         }
         return false
     }
     fun backgroundChanged() {
         if (clients.isEmpty() || !SystemUiWake.ready) return
+        // Preserve the keyguard's pre-commit warm-up, including zero-alpha
+        // shortcuts. Other hidden windows cannot consume a queued capture.
+        if (!keyguardInput && !pending && !busy &&
+            clients.keys.none { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }) {
+            noVisibleClients()
+            return
+        }
         headsUp?.signal(SystemClock.uptimeMillis())
         request()
+    }
+
+    private fun noVisibleClients() {
+        frame = null
+        followDisplay = false
+        headsUp?.reset()
     }
 
     private fun request() {
         if (!SystemUiWake.ready) return
         if (!captureEnabled()) return
-        if (keyguardInput && waitingForFrameCommit()) return
+        // Do not let a commit timeout or a producer signal overwrite a valid
+        // wallpaper with the compositor's intermediate dim layer.
+        if (keyguardInput && (wakeCapture?.holdsWallpaper() == true || waitingForFrameCommit())) return
         if (busy) { dirty = true; return }
         val now = SystemClock.uptimeMillis()
         if (pending || now < retryAt) return
@@ -326,7 +457,7 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
             return
         }
         // Coalesce native updates into one capture of the latest scene.
-        val delay = (nextCaptureAt - now).coerceAtLeast(0L)
+        val delay = maxOf(nextCaptureAt - now, 0L)
         main.postDelayed(captureFrame, delay)
     }
 
@@ -335,12 +466,10 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
             try {
             if (!captureEnabled()) return@captureFrame
             if (!SystemUiWake.ready) return@captureFrame
-            if (keyguardInput && waitingForFrameCommit()) return@captureFrame
-            val active = clients.keys.toList().filter(::visible)
+            if (keyguardInput && (wakeCapture?.holdsWallpaper() == true || waitingForFrameCommit())) return@captureFrame
+            val active = clients.keys.toList().filter(::captureClient)
             val view = active.firstOrNull() ?: run {
-                frame = null
-                followDisplay = false
-                headsUp?.reset()
+                noVisibleClients()
                 return@captureFrame
             }
             val display = view.display ?: return@captureFrame
@@ -369,7 +498,8 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
                     busy = false
                     try {
                     val current = epoch == generation && SystemUiWake.ready && captureEnabled() &&
-                        (popup == null || display.rotation == rotation)
+                        (popup == null && !keyguardInput || display.rotation == rotation) &&
+                        (!keyguardInput || clients.keys.any { it.isAttachedToWindow && SystemUiGlass.modeFor(it) == mode })
                     val image = result.getOrNull()
                     if (!current) image?.recycle()
                     else if (height < size.y && (image == null || image.height != (height * scale).toInt())) {
@@ -383,7 +513,6 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
                             ?: Frame(display.displayId, rotation, mode).also { created -> retained = created }
                         val currentBlur = blurPx(view, SystemUiGlass.config)
                         input.update(it, scale, currentBlur)
-                        lastValidCapture = started
                         frame = input
                         if (!reported) { reported = true; SystemUiGlass.diagnostic("shared native scene ${it.width}x${it.height}, scope=$mode, sharedBlur=$currentBlur px, window=${names.joinToString()}") }
                         if (popup != null) {
@@ -391,11 +520,17 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
                             forEachVisibleClient { client -> client.invalidate() }
                             if (popup.requestNextFrame(SystemClock.uptimeMillis())) dirty = true
                         } else if (keyguardInput) {
-                            forEachVisibleClient { client -> client.invalidate() }
+                            val wake = checkNotNull(wakeCapture)
+                            clients.keys.toList().forEach { client -> if (captureClient(client)) client.invalidate() }
+                            wake.delivered(started)
                         } else clients.keys.toList().filter(::visible).forEach(View::postInvalidateOnAnimation)
                     }.onFailure {
                         frame = null
-                        retryAt = SystemClock.uptimeMillis() + 2000
+                        val now = SystemClock.uptimeMillis()
+                        if (wakeCapture?.retryMissingBuffer(now) == true) {
+                            nextCaptureAt = now + MIN_CAPTURE_INTERVAL_MS
+                            dirty = true
+                        } else retryAt = now + 2000
                         SystemUiGlass.diagnostic("MIUI scene input: ${it.javaClass.simpleName}")
                         clients.keys.toList().forEach(View::invalidate)
                     }
@@ -433,6 +568,7 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
     }
 
     private fun waitingForFrameCommit(): Boolean {
+        if (SystemUiWake.wallpaperChanging) return true
         if (committed != null && commitObserver.get()?.isAlive != true) cancelFrameCommit()
         return wakeQueued || committed != null
     }
@@ -518,7 +654,7 @@ internal class SystemUiScene(val mode: SystemUiScope.Mode) {
             (config?.lockBlurPx ?: 0).coerceIn(0, lockBlurLimit(maximum)).toFloat()
 
         fun blurDp(mode: SystemUiScope.Mode, config: GlassConfig?): Float = when {
-            mode == SystemUiScope.Mode.LOCKSCREEN_NOTIFICATION -> 0f // Dedicated physical-pixel filter.
+            mode == SystemUiScope.Mode.LOCKSCREEN_NOTIFICATION || mode == SystemUiScope.Mode.POPUP -> 0f // Dedicated pixel filters.
             mode.usesShadeSettings -> config?.systemUiShadeButtonBlur ?: 0f
             else -> config?.systemUiExtraBlurRadius ?: 0f
         }

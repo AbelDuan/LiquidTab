@@ -1,74 +1,124 @@
 package io.github.offlineglass.hook.adapters.apple_classical;
 
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.zip.ZipFile;
 
 /** Resolves Classical contracts from diagnostic strings used by the native implementations. */
 public final class ClassicalPaletteContract {
     private ClassicalPaletteContract() {}
 
+    private static final Pattern DEX_ENTRY = Pattern.compile("classes[0-9]*\\.dex");
+    private static Index cached;
+
     static String resolve(List<String> paths) throws IOException {
-        return resolve(paths, 4, 12, false, false, "Unexpected form of a provided value");
+        return index(paths).palette.unique("Palette");
     }
 
     static String resolveConstraintScope(List<String> paths) throws IOException {
-        return resolve(paths, 3, 8, false, false, "no object found for key <");
+        return index(paths).scope.unique("Constraint scope");
     }
 
     static String resolvePlayerContent(List<String> paths) throws IOException {
-        return resolve(paths, 0, 8, true, true, "miniPlayerTitle", "miniPlayerSubtitle", "miniPlayerPlay", "miniPlayerNext");
+        return index(paths).player.unique("Player content");
     }
 
     static Set<String> resolvePlayerPadding(List<String> paths) throws IOException {
-        return candidates(paths, 4, 4, true, false, "Padding must be non-negative");
-    }
-
-    private static String resolve(List<String> paths, int minFields, int maxFields, boolean directMethods,
-                                  boolean includeMethod, String... anchors) throws IOException {
-        var matches = candidates(paths, minFields, maxFields, directMethods, includeMethod, anchors);
-        if (matches.size() != 1) throw new IOException("Native contract candidates: " + matches.size());
-        return matches.iterator().next();
+        return index(paths).padding.matches();
     }
 
     static record Scaffold(String measure, Set<String> padding) {}
 
     static Scaffold resolveScaffold(List<String> paths) throws IOException {
-        var measures = new LinkedHashSet<String>();
-        var padding = new LinkedHashSet<String>();
-        forEachDex(paths, dex -> {
-            var slots = new LinkedHashSet<String>();
-            dex.findOwner(slots, 0, 1, true, false, "TopBar", "MainContent", "Snackbar", "Fab", "BottomBar");
-            if (slots.size() == 1) dex.findScaffoldMeasure(slots.iterator().next(), measures);
-            dex.findOwner(padding, 4, 4, true, false, "Padding must be non-negative");
-        });
-        if (measures.size() != 1) throw new IOException("Scaffold measure candidates: " + measures.size());
-        return new Scaffold(measures.iterator().next(), padding);
+        var result = index(paths);
+        return new Scaffold(result.measures.unique("Scaffold measure"), result.padding.matches());
     }
 
-    private interface ReadDex { void accept(Dex dex) throws IOException; }
+    private record Apk(String path, long length, long modified) {}
 
-    private static Set<String> candidates(List<String> paths, int minFields, int maxFields, boolean directMethods,
-                                          boolean includeMethod, String... anchors) throws IOException {
-        Set<String> matches = new LinkedHashSet<>();
-        forEachDex(paths, dex -> dex.findOwner(matches, minFields, maxFields, directMethods, includeMethod, anchors));
-        return matches;
+    // Both attach and configuration callbacks need the same installed APK set.
+    // Cache just one result, including absent/ambiguous roles, never DEX data or a loader.
+    private static synchronized Index index(List<String> paths) throws IOException {
+        var identity = new ArrayList<Apk>(paths.size());
+        for (String path : paths) {
+            File file = new File(path);
+            identity.add(new Apk(path, file.length(), file.lastModified()));
+        }
+        if (cached == null || !cached.identity.equals(identity)) {
+            Index next = new Index(identity);
+            forEachDex(paths, next);
+            cached = next;
+        }
+        return cached;
     }
 
-    private static void forEachDex(List<String> paths, ReadDex read) throws IOException {
+    private interface Search { void run(Set<String> matches) throws IOException; }
+
+    private static final class Candidates {
+        private final Set<String> values = new LinkedHashSet<>();
+        private IOException failure;
+
+        void collect(Search search) {
+            if (failure != null) return;
+            try {
+                search.run(values);
+            } catch (IOException | RuntimeException error) {
+                failure = new IOException("Classical contract scan failed", error);
+            }
+        }
+
+        Set<String> matches() throws IOException {
+            if (failure != null) throw failure;
+            return Collections.unmodifiableSet(values);
+        }
+
+        String unique(String role) throws IOException {
+            var matches = matches();
+            if (matches.size() != 1) throw new IOException(role + " candidates: " + matches.size());
+            return matches.iterator().next();
+        }
+    }
+
+    private static final class Index {
+        final List<Apk> identity;
+        final Candidates palette = new Candidates(), scope = new Candidates(), player = new Candidates();
+        final Candidates padding = new Candidates(), measures = new Candidates();
+
+        Index(List<Apk> identity) { this.identity = identity; }
+
+        void read(Dex dex) {
+            palette.collect(out -> dex.findOwner(out, 4, 12, false, false, "Unexpected form of a provided value"));
+            scope.collect(out -> dex.findOwner(out, 3, 8, false, false, "no object found for key <"));
+            player.collect(out -> dex.findOwner(out, 0, 8, true, true,
+                    "miniPlayerTitle", "miniPlayerSubtitle", "miniPlayerPlay", "miniPlayerNext"));
+            // Each consumer still verifies its own superclass and constructor.
+            padding.collect(out -> dex.findOwner(out, 4, 4, true, false, "Padding must be non-negative"));
+            measures.collect(out -> {
+                var slots = new LinkedHashSet<String>();
+                dex.findOwner(slots, 0, 1, true, false, "TopBar", "MainContent", "Snackbar", "Fab", "BottomBar");
+                if (slots.size() == 1) dex.findScaffoldMeasure(slots.iterator().next(), out);
+            });
+        }
+    }
+
+    private static void forEachDex(List<String> paths, Index index) throws IOException {
         for (String path : paths) {
             try (ZipFile zip = new ZipFile(path)) {
                 var entries = zip.entries();
                 int dexCount = 0;
                 while (entries.hasMoreElements()) {
                     var entry = entries.nextElement();
-                    if (!entry.getName().matches("classes[0-9]*\\.dex")) continue;
+                    if (!DEX_ENTRY.matcher(entry.getName()).matches()) continue;
                     if (++dexCount > 64 || entry.getSize() < 112 || entry.getSize() > 64L * 1024 * 1024) {
                         throw new IOException("Unexpected palette DEX size/count");
                     }
@@ -76,7 +126,7 @@ public final class ClassicalPaletteContract {
                     try (DataInputStream stream = new DataInputStream(zip.getInputStream(entry))) {
                         stream.readFully(bytes);
                     }
-                    read.accept(new Dex(bytes));
+                    index.read(new Dex(bytes));
                 }
             }
         }
@@ -108,13 +158,19 @@ public final class ClassicalPaletteContract {
         }
 
         private int findString(String wanted) {
-            int count = getInt(56);
-            for (int i = 0; i < count; i++) {
-                int offset = stringData(i);
-                if (offset + wanted.length() >= bytes.length || bytes[offset + wanted.length()] != 0) continue;
+            // DEX string IDs are sorted by UTF-16. The diagnostic anchors are ASCII.
+            int low = 0, high = getInt(56);
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                int offset = stringData(mid);
                 int j = 0;
                 while (j < wanted.length() && bytes[offset + j] == wanted.charAt(j)) j++;
-                if (j == wanted.length()) return i;
+                int actual = Byte.toUnsignedInt(bytes[offset + j]);
+                if (actual == 0 && j == wanted.length()) return mid;
+                // The encoded NUL code unit sorts before printable ASCII.
+                boolean nul = actual == 0xc0 && bytes[offset + j + 1] == (byte) 0x80;
+                if (j < wanted.length() && (nul || actual < wanted.charAt(j))) low = mid + 1;
+                else high = mid;
             }
             return -1;
         }

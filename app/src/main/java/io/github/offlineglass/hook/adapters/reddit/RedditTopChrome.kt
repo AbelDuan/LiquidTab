@@ -12,6 +12,8 @@ import android.view.WindowInsets
 import android.widget.FrameLayout
 import io.github.offlineglass.config.GlassConfig
 import io.github.offlineglass.hook.GlassHostLayout
+import io.github.offlineglass.hook.glasmio.TopGradientView
+import io.github.offlineglass.hook.adapters.home_glass.HomeEdgeColorGradient
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.TargetAdapter
@@ -23,25 +25,58 @@ import java.lang.reflect.Method
 internal class RedditTopChrome {
     private var overlay: FrameLayout? = null
     private var controls = emptyList<Control>()
+    private var channels = emptyList<Control>()
+    private var channelRow: Any? = null
+    private var gradient: TopGradientView? = null
+    private val tint = HomeEdgeColorGradient(top = true, topAlpha = 160)
+    private var hasStrip = false
+    val awaitingStrip get() = channels.isNotEmpty() && !hasStrip
+    var channelStatus = "waiting"; private set
     private var owner: View? = null
+    private var measuredWidth = 0
     private var config: GlassConfig? = null
     private var rejected = emptyList<Any>()
     private val ownerPosition = IntArray(2)
     private val overlayPosition = IntArray(2)
     var status = "waiting for home controls"; private set
     val ownsVisuals get() = controls.size == 2
+    fun matches(native: List<RedditSemantics.TopControl>) = ownsVisuals && native.size == 2 &&
+        controls.indices.all { controls[it].layout === native[it].entry.layout }
 
     fun bind(
         native: List<RedditSemantics.TopControl>, renderer: RedditSemantics.Binding?,
-        drawer: RedditDrawer?, config: GlassConfig,
+        drawer: RedditDrawer?, config: GlassConfig, strip: RedditSemantics.Channels?,
     ) {
         if (this.config != config) {
             this.config = config
             controls.forEach { it.host.refreshAdapterDerivedConfig() }
+            channels.forEach { it.host.refreshAdapterDerivedConfig() }
         }
         if (native.size != 2 || renderer == null || drawer == null || drawer.showing) return
         val layouts = native.map { it.entry.layout }
-        if (controls.map { it.layout } == layouts) {
+        // Home is frequently recomposed underneath a departing shared search
+        // element. Accessibility bounds are clipped or missing at this point.
+        // Transfer native ownership to the new nodes before the first draw and
+        // reuse the already measured hosts and foreground at this window size.
+        if (ownsVisuals && owner === renderer.owner && layouts != rejected && !matches(native) &&
+            measuredWidth == renderer.owner.width && controls.all { it.host.isAttachedToWindow }) {
+            runCatching {
+                layouts.forEach { check(RedditNativeLayer.bind(it, renderer.root.javaClass, renderer.draw.parameterTypes)) }
+                controls.forEachIndexed { i, control ->
+                    if (control.layout !== layouts[i]) {
+                        RedditNativeLayer.retire(control.layout)
+                        control.layout = layouts[i]
+                        control.revision = null
+                    }
+                }
+                renderer.invalidateLayers.invoke(null, renderer.root)
+                renderer.owner.invalidate()
+            }.onFailure {
+                layouts.filter { layout -> controls.none { it.layout === layout } }.forEach(RedditNativeLayer::clear)
+            }
+        }
+        if (matches(native) && measuredWidth == renderer.owner.width) {
+            bindChannels(strip, renderer)
             controls.zip(native).forEach { (control, item) ->
                 if (control.revision != item.revision && control.host.visibility == View.VISIBLE) {
                     runCatching { control.capture(renderer, item.revision) }
@@ -56,6 +91,7 @@ internal class RedditTopChrome {
         runCatching {
             val scene = renderer.owner
             val manager = scene.javaClass.getMethod("getRectManager").invoke(scene)
+                ?: error("home control position manager unavailable")
             val position = RedditReflection.method(manager.javaClass) {
                 it.returnType == Long::class.javaPrimitiveType &&
                     it.parameterTypes.contentEquals(arrayOf(renderer.root.javaClass))
@@ -95,7 +131,9 @@ internal class RedditTopChrome {
             }
             controls = next
             owner = scene
+            measuredWidth = scene.width
             status = "glass search and drawer button bound"
+            bindChannels(strip, renderer)
             renderer.invalidateLayers.invoke(null, renderer.root)
             renderer.owner.invalidate()
         }.onFailure { error ->
@@ -108,7 +146,101 @@ internal class RedditTopChrome {
         }
     }
 
-    fun frame(drawer: RedditDrawer?, homeVisible: Boolean) {
+    private fun bindChannels(strip: RedditSemantics.Channels?, renderer: RedditSemantics.Binding) {
+        val container = overlay ?: return
+        val basis = controls.firstOrNull() ?: return
+        if (owner !== renderer.owner) return
+        hasStrip = strip != null
+        if (strip == null) {
+            channelStatus = "absent"
+            return
+        }
+        if (channelRow === strip.row && channels.size == strip.tabs.size &&
+            channels.indices.all { channels[it].layout === strip.tabs[it].entry.layout }) {
+            channels.forEachIndexed { i, control -> control.updateChannel(strip.tabs[i]) }
+            channelStatus = "bound"
+            return
+        }
+        val next = mutableListOf<Control>()
+        val scene = renderer.owner
+        val density = scene.resources.displayMetrics.density
+        val gap = kotlin.math.round(3f * density).toInt()
+        scene.getLocationOnScreen(ownerPosition)
+        runCatching {
+            if (channels.size == strip.tabs.size && channels.indices.all { i ->
+                    channels[i].width == strip.tabs[i].bounds.width() - 2 * gap && channels[i].host.isAttachedToWindow
+                }) {
+                check(RedditNativeLayer.bind(strip.row, renderer.root.javaClass, renderer.draw.parameterTypes))
+                channelRow?.takeUnless { it === strip.row }?.let(RedditNativeLayer::retire)
+                channelRow = strip.row
+                channels.forEachIndexed { i, control ->
+                    control.layout = strip.tabs[i].entry.layout
+                    control.updateChannel(strip.tabs[i])
+                }
+                renderer.invalidateLayers.invoke(null, renderer.root)
+                scene.invalidate()
+                channelStatus = "bound"
+                return
+            }
+            for (tab in strip.tabs) {
+                val rect = Rect(tab.bounds)
+                if (rect.height() < 28 * density || rect.width() <= gap * 2) return
+                val packed = basis.position.invoke(basis.manager, tab.entry.layout) as Long
+                if (packed == UNPLACED) return
+                val dx = rect.left - x(packed) - ownerPosition[0]
+                val dy = rect.top - y(packed) - ownerPosition[1]
+                if (kotlin.math.abs(dx) > 12 * density || kotlin.math.abs(dy) > 12 * density) return
+                // Compose expands the accessibility target to 48dp. Inset only
+                // the glass face, keeping the native hit area and its centre.
+                val insetY = ((rect.height() - kotlin.math.round(32f * density).toInt()) / 2)
+                    .coerceAtLeast(0)
+                rect.inset(gap, insetY)
+                next += Control(tab.entry.layout, rect, scene, basis.manager, basis.position,
+                    dx + gap, dy + insetY, false, tab)
+            }
+            // The strip owns the native underline as well as both titles. Keep its
+            // original pointer handlers and semantics, including the sort menu.
+            check(RedditNativeLayer.bind(strip.row, renderer.root.javaClass, renderer.draw.parameterTypes))
+            next.forEach { container.addView(it.host, FrameLayout.LayoutParams(it.width, it.height)) }
+            channelRow?.takeUnless { it === strip.row }?.let(RedditNativeLayer::retire)
+            channels.forEach { it.close() }
+            channels = next
+            channelRow = strip.row
+            channelStatus = "bound"
+            renderer.invalidateLayers.invoke(null, renderer.root)
+            scene.invalidate()
+        }.onFailure { failure ->
+            if (channels !== next) {
+                next.forEach { it.close() }
+                if (channelRow !== strip.row) RedditNativeLayer.clear(strip.row)
+            }
+            channelStatus = "unavailable: ${failure.javaClass.simpleName}"
+        }
+    }
+
+    private fun updateGradient(container: FrameLayout, scene: View, height: Int, visible: Boolean) {
+        if (!visible || height <= 0) {
+            gradient?.let { it.visibility = View.INVISIBLE; it.updateBlur(false, null) }
+            return
+        }
+        val layer = gradient ?: TopGradientView(scene.context).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            background = tint
+            container.addView(this, 0, FrameLayout.LayoutParams(-1, height))
+            gradient = this
+        }
+        val params = layer.layoutParams
+        if (params.height != height) {
+            params.height = height
+            layer.layoutParams = params
+        }
+        layer.visibility = View.VISIBLE
+        val blur = config?.topGradientBlurEnabled == true
+        if (!blur) tint.setDark(controls.first().host.isDarkGlass())
+        layer.updateBlur(blur, scene)
+    }
+
+    fun frame(drawer: RedditDrawer?, homeVisible: Boolean, revealFraction: Float, sharedSearch: Boolean) {
         val container = overlay ?: return
         val scene = owner ?: return
         val drawerAlpha = drawer?.chromeFraction ?: 1f
@@ -119,6 +251,7 @@ internal class RedditTopChrome {
             container.getLocationOnScreen(overlayPosition)
         }
         val rowTop = top - overlayPosition[1]
+        updateGradient(container, scene, rowTop, visible && scene.hasWindowFocus())
         val search = controls.lastOrNull()
         val searchPosition = if (visible && search != null) search.position() else UNPLACED
         val scrollAlpha = if (search == null || searchPosition == UNPLACED) 0f else {
@@ -127,13 +260,29 @@ internal class RedditTopChrome {
             val travel = (search.restingTop + search.height - rowTop).coerceAtLeast(1)
             (1f - (search.restingTop - y).coerceAtLeast(0).toFloat() / travel).coerceIn(0f, 1f)
         }
-        val alpha = scrollAlpha * drawerAlpha
+        val alpha = scrollAlpha * drawerAlpha * revealFraction
+        channels.forEach { control ->
+            val packed = if (alpha > 0f && hasStrip) control.position() else UNPLACED
+            val host = control.host
+            if (packed == UNPLACED) {
+                host.visibility = View.INVISIBLE
+            } else {
+                val base = y(packed) + ownerPosition[1] - overlayPosition[1] + control.offsetY
+                val searchBottom = y(searchPosition) + ownerPosition[1] - overlayPosition[1] +
+                    (search?.offsetY ?: 0) + (search?.height ?: 0)
+                val reveal = ((base + control.height - searchBottom) / control.height.toFloat()).coerceIn(0f, 1f)
+                host.visibility = if (reveal > 0f) View.VISIBLE else View.INVISIBLE
+                host.translationX = (x(packed) + ownerPosition[0] - overlayPosition[0] + control.offsetX).toFloat()
+                host.translationY = maxOf(base, searchBottom, rowTop).toFloat()
+                host.alpha = alpha * reveal
+            }
+        }
         controls.forEach { control ->
             val packed = if (alpha <= 0f) UNPLACED else if (control === search) searchPosition else control.position()
             val left = x(packed) + ownerPosition[0] - overlayPosition[0] + control.offsetX + control.centerInset
             val base = y(packed) + ownerPosition[1] - overlayPosition[1] + control.offsetY
             val shifted = (base - (control.height * .18f) * (1f - drawerAlpha)).coerceAtLeast(rowTop.toFloat())
-            val show = packed != UNPLACED
+            val show = packed != UNPLACED && !(control === search && sharedSearch)
             val host = control.host
             if (host.visibility != if (show) View.VISIBLE else View.INVISIBLE) {
                 host.visibility = if (show) View.VISIBLE else View.INVISIBLE
@@ -146,6 +295,13 @@ internal class RedditTopChrome {
     }
 
     fun clear() {
+        channelRow?.let(RedditNativeLayer::clear)
+        channelRow = null
+        channels.forEach { it.close() }
+        channels = emptyList()
+        gradient?.updateBlur(false, null)
+        gradient = null
+        channelStatus = "waiting"
         controls.forEach {
             RedditNativeLayer.clear(it.layout)
             it.close()
@@ -159,9 +315,14 @@ internal class RedditTopChrome {
     }
 
     private inner class Control(
-        val layout: Any, bounds: Rect, scene: View, val manager: Any, val position: Method,
+        var layout: Any, bounds: Rect, scene: View, val manager: Any, val position: Method,
         val offsetX: Int, val offsetY: Int, menu: Boolean,
+        channel: RedditSemantics.Channel? = null,
     ) {
+        private var title = channel?.title
+        private var selected = channel?.selected == true
+        private val titlePaint = if (channel != null)
+            io.github.offlineglass.hook.navigation.TextNavigationStyle.labelPaint() else null
         val height = bounds.height()
         val width = if (menu) height else bounds.width()
         val centerInset = (bounds.width() - width) / 2
@@ -175,13 +336,33 @@ internal class RedditTopChrome {
         private var artwork: Bitmap? = null
         private val pending = RenderNode("reddit-top-control-pending")
         private val material = TopBarMaterialPolicy(
-            if (menu) TopBarRole.MENU else TopBarRole.SEARCH,
+            if (channel != null) TopBarRole.CHANNELS else if (menu) TopBarRole.MENU else TopBarRole.SEARCH,
             heightDp = height / scene.resources.displayMetrics.density,
-            cornerRadiusPercent = 50f, iconOnly = menu, selectedAccent = false,
+            cornerRadiusPercent = 50f, iconOnly = menu, selectedAccent = channel != null,
         )
         private val state = object : AppNavigationState {
             override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
                 if (!canvas.isHardwareAccelerated) return
+                val text = title
+                val paint = titlePaint
+                if (text != null && paint != null) {
+                    val accent = config?.takeIf { it.customAccentEnabled }?.customAccentColor
+                        ?: if (frame.darkGlass) 0xffff895b.toInt() else 0xffc53800.toInt()
+                    if (selected) {
+                        paint.color = accent
+                        paint.alpha = if (frame.darkGlass) 38 else 28
+                        val radius = height * .5f
+                        canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, paint)
+                    }
+                    paint.color = if (selected) accent else if (frame.darkGlass) 0xffeeeeee.toInt() else 0xff272727.toInt()
+                    paint.alpha = 255
+                    paint.textSize = minOf(14f * frame.scaledDensity, height * .55f)
+                    val available = (width - 12f * frame.density).coerceAtLeast(1f)
+                    val measured = paint.measureText(text)
+                    if (measured > available) paint.textSize *= available / measured
+                    canvas.drawText(text, width * .5f, (height - paint.ascent() - paint.descent()) * .5f, paint)
+                    return
+                }
                 artwork?.let { canvas.drawBitmap(it, -centerInset.toFloat(), 0f, null) }
             }
             override fun resolveBackdropScene(host: View): View = scene
@@ -191,7 +372,7 @@ internal class RedditTopChrome {
             override fun pageAllowsNavigation(root: View?) = true
         }
         private val adapter = object : TargetAdapter {
-            override val key = if (menu) "reddit-menu" else "reddit-search"
+            override val key = if (channel != null) "reddit-channel" else if (menu) "reddit-menu" else "reddit-search"
             override val ownsHostLayout = true
             override val ownsNavigationDrawing = true
             override val skipNavigationSnapshot = true
@@ -207,6 +388,13 @@ internal class RedditTopChrome {
             visibility = View.INVISIBLE
             clipChildren = false
             clipToPadding = false
+        }
+
+        fun updateChannel(tab: RedditSemantics.Channel) {
+            if (title == tab.title && selected == tab.selected) return
+            title = tab.title
+            selected = tab.selected
+            host.invalidate()
         }
 
         fun capture(renderer: RedditSemantics.Binding, revision: Int) {

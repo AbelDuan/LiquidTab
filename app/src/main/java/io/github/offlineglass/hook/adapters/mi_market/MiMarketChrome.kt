@@ -660,6 +660,12 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
             forceHasOverlappingRendering(false)
         }
         panels[role] = panel
+        if (role == 0 || role == 2) {
+            panels[0]?.channelDrag?.apply {
+                externalMenu = panels[2]
+                onExternalMenu = { tap(2, 0) }
+            }
+        }
         overlay!!.addView(panel, FrameLayout.LayoutParams(1, 1))
         return panel
     }

@@ -10,7 +10,6 @@ import android.os.Build
 import android.os.SystemClock
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
-import io.github.offlineglass.hook.compat.XposedHelpers
 import java.util.WeakHashMap
 import io.github.offlineglass.hook.NavigationCandidate
 import io.github.offlineglass.hook.adapters.AdapterNavigationSearch
@@ -19,6 +18,7 @@ import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AdapterBarLayout
 import io.github.offlineglass.hook.adapters.bilibili.BilibiliHomeFeedEdges
 import io.github.offlineglass.hook.adapters.bilibili.BilibiliSearchFeedback
+import io.github.offlineglass.hook.adapters.bilibili.BilibiliSearchPage
 import io.github.offlineglass.hook.adapters.bilibili.twoTabCompoundWidth
 import io.github.offlineglass.targets.TargetSpec
 import io.github.offlineglass.config.GlassConfig
@@ -27,28 +27,25 @@ import java.lang.ref.WeakReference
 /** International Bilibili's tab_host is Compose-backed, not a row of child Views. */
 internal object BilibiliInAdapter : TargetAdapter {
     override val key = "bilibili_in"
+    override val handlesNavigationBack = true
     override val glasmioTabLabels get() = targetSpec.entryLabels
     override val staticGlasmioArtwork = true
-    override val homeOnlyNavigation: Boolean get() = io.github.offlineglass.BuildConfig.BETA_BUILD
     override fun installHooks(lpparam: io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage.LoadPackageParam, spec: TargetSpec) {
         if (lpparam.processName == "$PACKAGE_NAME:web") {
-            if (!io.github.offlineglass.BuildConfig.BETA_BUILD) {
-                io.github.offlineglass.hook.adapters.bilibili.BilibiliWebInsetsHooks.install(packageName = PACKAGE_NAME)
-            }
+            io.github.offlineglass.hook.adapters.bilibili.BilibiliWebInsetsHooks.install(packageName = PACKAGE_NAME)
             return
         }
         runCatching { BilibiliInSplashHooks.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international splash: $it") }
-        if (!io.github.offlineglass.BuildConfig.BETA_BUILD) {
-            runCatching { io.github.offlineglass.hook.adapters.bilibili.BilibiliPlaylistGlassHooks.install(PACKAGE_NAME) }
-                .onFailure { XposedBridge.log("LiquidTab international playlist glass: $it") }
-            runCatching { io.github.offlineglass.hook.adapters.bilibili.BilibiliWebInsetsHooks.install(authorSpace = true, packageName = PACKAGE_NAME) }
-                .onFailure { XposedBridge.log("LiquidTab international author space: $it") }
-            runCatching { BilibiliInVideoAmbient.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international video ambient: $it") }
-            runCatching { BilibiliInCommentHooks.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international comments: $it") }
-            runCatching { BilibiliInHomeLayoutHooks.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international home install: $it") }
-            runCatching { BilibiliHomeFeedEdges.install(lpparam.classLoader, PACKAGE_NAME) }.onFailure { XposedBridge.log("LiquidTab international home feed edges: $it") }
-            runCatching { BilibiliInSpeedHaptics.install() }.onFailure { XposedBridge.log("LiquidTab international speed haptics: $it") }
-        }
+        runCatching { io.github.offlineglass.hook.adapters.bilibili.BilibiliPlaylistGlassHooks.install(PACKAGE_NAME) }
+            .onFailure { XposedBridge.log("LiquidTab international playlist glass: $it") }
+        runCatching { io.github.offlineglass.hook.adapters.bilibili.BilibiliWebInsetsHooks.install(authorSpace = true, packageName = PACKAGE_NAME) }
+            .onFailure { XposedBridge.log("LiquidTab international author space: $it") }
+        runCatching { BilibiliInVideoAmbient.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international video ambient: $it") }
+        runCatching { BilibiliInCommentHooks.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international comments: $it") }
+        runCatching { BilibiliInHomeLayoutHooks.install(lpparam.classLoader) }.onFailure { XposedBridge.log("LiquidTab international home install: $it") }
+        runCatching { BilibiliHomeFeedEdges.install(lpparam.classLoader, PACKAGE_NAME) }.onFailure { XposedBridge.log("LiquidTab international home feed edges: $it") }
+        runCatching { BilibiliSearchPage.install(PACKAGE_NAME) }.onFailure { XposedBridge.log("LiquidTab international search page: $it") }
+        runCatching { BilibiliInSpeedHaptics.install() }.onFailure { XposedBridge.log("LiquidTab international speed haptics: $it") }
     }
     override val ownsNavigationFinding = true
     override val nativeSelectionReliable: Boolean = false
@@ -66,6 +63,7 @@ internal object BilibiliInAdapter : TargetAdapter {
     override fun acceptPushedConfig(config: GlassConfig): Boolean {
         latestPushedConfig = config.normalized()
         BilibiliHomeFeedEdges.configChanged(PACKAGE_NAME, config)
+        BilibiliSearchPage.configChanged(PACKAGE_NAME, config)
         return true
     }
     override val foregroundNavigationOverSelection = true
@@ -106,7 +104,48 @@ internal object BilibiliInAdapter : TargetAdapter {
                     host.height, host.resources.displayMetrics.density, glass.adapterSlotCount) != null)
                 return null
             }
-            override fun onHostDetached() = searchFeedback.reset()
+            // The theme can install its own bottom image outside the Compose tab host.
+            private var themeOwner: ViewGroup? = null
+            private var themeImage: View? = null
+            private var savedAlpha = 1f
+            private fun restoreTheme() {
+                themeImage?.let { if (it.alpha == 0f) it.alpha = savedAlpha }
+                themeImage = null
+                themeOwner = null
+            }
+            override fun onHostPreDraw(host: View, source: ViewGroup?, selected: () -> Int,
+                enabled: Boolean, density: Float, barHeightPx: Int, surfaceColor: () -> Int) {
+                if (!enabled || source == null || !source.isAttachedToWindow) {
+                    restoreTheme()
+                    return
+                }
+                if (themeOwner !== source || themeImage?.isAttachedToWindow == false) {
+                    restoreTheme()
+                    themeOwner = source
+                    val id = source.resources.getIdentifier("home_garb_navigation_background", "id", PACKAGE_NAME)
+                    if (id == 0) return
+                    val image = source.rootView.findViewById<View>(id) as? android.widget.ImageView ?: return
+                    val parent = image.parent as? android.widget.FrameLayout ?: return
+                    val params = image.layoutParams as? android.widget.FrameLayout.LayoutParams ?: return
+                    if ((params.gravity and android.view.Gravity.VERTICAL_GRAVITY_MASK) != android.view.Gravity.BOTTOM ||
+                        params.width != ViewGroup.LayoutParams.MATCH_PARENT) return
+                    var branch: View? = source
+                    var depth = 0
+                    while (branch != null && branch !== parent && depth++ < 32) branch = branch.parent as? View
+                    if (branch !== parent) return
+                    themeImage = image
+                    savedAlpha = image.alpha
+                }
+                val image = themeImage ?: return
+                if (image.alpha != 0f) {
+                    savedAlpha = image.alpha
+                    image.alpha = 0f
+                }
+            }
+            override fun onHostDetached() {
+                restoreTheme()
+                searchFeedback.reset()
+            }
             override fun onHostWindowFocusChanged(hasFocus: Boolean) { if (!hasFocus) searchFeedback.reset() }
             override fun drawPanelEdgeGlow(canvas: Canvas, path: android.graphics.Path, density: Float) =
                 searchFeedback.drawLight(canvas, path)
@@ -166,9 +205,7 @@ internal object BilibiliInAdapter : TargetAdapter {
     /** No publish/shop tab: the universal veil is eligible on all four pages. */
     fun allowsUniversalVeil(): Boolean = true
 
-    override fun immersionWasReset(immersiveStub: Any?): Boolean = immersiveStub != null &&
-        runCatching { XposedHelpers.callMethod(immersiveStub, "isForceImmersive") as? Boolean }
-            .getOrNull() == false
+    override val monitorsImmersionReset = true
 
     private val edgeToEdgeWindows = WeakHashMap<View, Boolean>()
     private var insetsHookInstalled = false

@@ -35,12 +35,15 @@ internal class BilibiliVideoAmbientEngine(private val targetPackage: String, pri
                     when (event) {
                         "onPostResume" -> {
                             foreground[activity] = true
-                            HookConfigReader.readFreshAsync(activity, activity.packageName) { config ->
-                                if (foreground[activity] != true || activity.isDestroyed) return@readFreshAsync
-                                if (config?.enabled == true && isEnabled(config)) {
+                            fun applyCurrent() {
+                                if (foreground[activity] != true || activity.isDestroyed) return
+                                val config = HookConfigReader.startupSnapshot(targetPackage) ?: return
+                                if (config.enabled && isEnabled(config)) {
                                     sessions.getOrPut(activity) { Session(activity, layer, diagnosticFile) }.resume()
                                 } else sessions.remove(activity)?.dispose()
                             }
+                            applyCurrent()
+                            HookConfigReader.readFreshAsync(activity, targetPackage) { applyCurrent() }
                         }
                         "onPause" -> { foreground[activity] = false; sessions[activity]?.pause() }
                         else -> { foreground.remove(activity); sessions.remove(activity)?.dispose() }
@@ -57,6 +60,7 @@ internal class BilibiliVideoAmbientEngine(private val targetPackage: String, pri
         private var disposed = false
         private var listening = false
         private var lastBind = -1000L
+        private var pendingLayout = false
         private var colorOwned = false
         private var originalColor = 0
         private var originalContrast = false
@@ -256,11 +260,16 @@ internal class BilibiliVideoAmbientEngine(private val targetPackage: String, pri
             if (textureReady || resized) strip.invalidate()
         }
         private fun bindSource() {
+            if (videoContainerId == 0 || decor.width <= 0 || decor.height <= 0) return
             val now = SystemClock.uptimeMillis()
-            if (now - lastBind < 500L) return
+            if (!pendingLayout && now - lastBind < 500L) return
+            pendingLayout = false
+            val container = decor.findViewById<View>(videoContainerId) ?: run { lastBind = now; return }
+            if (container.width <= 0 || container.height <= 0) {
+                pendingLayout = true
+                return
+            }
             lastBind = now
-            if (videoContainerId == 0) return
-            val container = decor.findViewById<View>(videoContainerId) ?: return
             val candidates = ArrayList<View>()
             var remaining = 512
             fun walk(view: View) {
@@ -288,7 +297,11 @@ internal class BilibiliVideoAmbientEngine(private val targetPackage: String, pri
         private fun report(value: String) {
             if (diagnostic == value) return
             diagnostic = value
-            runCatching { java.io.File(activity.getExternalFilesDir(null), diagnosticFile).writeText(value) }
+            val app = activity.applicationContext ?: return
+            val fileName = diagnosticFile
+            HookConfigReader.onStartupWorker {
+                app.getExternalFilesDir(null)?.resolve(fileName)?.writeText(value)
+            }
         }
         private fun releaseColor() {
             if (!colorOwned) return
@@ -308,6 +321,7 @@ internal class BilibiliVideoAmbientEngine(private val targetPackage: String, pri
             (source as? SurfaceView)?.holder?.removeCallback(surfaceCallback)
             source = null
             lastBind = -1000L
+            pendingLayout = false
         }
         fun dispose() { pause(); disposed = true }
     }

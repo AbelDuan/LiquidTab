@@ -63,13 +63,16 @@ internal fun HomeNativeParameters(config: GlassConfig, actions: UiActions, miuix
 @Composable
 internal fun RestoreShadeMaterialAction(pkg: String, settings: ManagerSettings, actions: UiActions) {
     val config = settings.appConfigs[pkg] ?: settings.glass
-    val maximum = io.github.offlineglass.hook.adapters.systemui.rememberSystemUiNativeBlurMaximum()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val restore = {
+        val maximum = io.github.offlineglass.hook.adapters.systemui.SystemUiBlur.nativeMaximum(context)
         val limit = maximum.takeIf { it > 0 } ?: 130
         actions.setAppConfig(pkg, config.copy(
+            systemUiNotificationCornerPercent = 120f,
             systemUiBlurFraction = io.github.offlineglass.hook.adapters.systemui.systemUiBlurFractionAtRadius(30f, limit),
             systemUiShadeBackgroundScalePercent = 15,
             systemUiShadeBackgroundBlendPercent = 100,
+            systemUiShadeHighlight = io.github.offlineglass.config.GlassConfig.DEFAULT_SHADE_HIGHLIGHT,
             systemUiShadeGlassStrength = 3f,
             systemUiShadeRefractionRange = 1.7f,
         ))

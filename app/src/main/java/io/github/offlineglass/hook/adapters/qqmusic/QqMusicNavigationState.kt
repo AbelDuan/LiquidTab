@@ -5,7 +5,6 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
-import io.github.offlineglass.hook.compat.XposedHelpers
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AppNavigationState
@@ -28,18 +27,38 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
      */
     private val isPlayer get() = host.adapterNavigationSource == null &&
         QqMusicBinding.isPlayerRoot(host)
+    private val idleLabel = intArrayOf(android.R.attr.state_enabled, -android.R.attr.state_selected)
+    private val selectedLabel = intArrayOf(android.R.attr.state_enabled, android.R.attr.state_selected)
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val labelBounds = Rect()
     private val holders = HashMap<View, QqMusicBinding.Artwork>()
     private val nativeIcons = HashMap<View, QqMusicBinding.NativeIconPair>()
     private var artworkStamp = 0
     private var lastCells: List<View> = emptyList()
+    private var boundKeys = IntArray(0)
+    private var observedCells: List<View> = emptyList()
+    private fun currentCells(source: ViewGroup): List<View> {
+        if (!QqMusicBinding.isNavigation(source)) return emptyList()
+        var count = 0
+        for (i in 0 until source.childCount) {
+            val cell = source.getChildAt(i)
+            if (cell.tag !is Int || cell.visibility != View.VISIBLE) continue
+            if (observedCells.getOrNull(count++) !== cell) return cells(source).also { observedCells = it }
+        }
+        if (count != observedCells.size) observedCells = cells(source)
+        return observedCells
+    }
     private val contentInsets = QqMusicContentInsets()
     private val sceneLocation = IntArray(2)
     private val hostLocation = IntArray(2)
     private var recordedScene: java.lang.ref.WeakReference<View>? = null
     private var recordedGeometry = Long.MIN_VALUE
     private var recordedPage = -1
+    private var samplingScene: View? = null
+    private var samplingSources: QqMusicBackdropSources.Sources? = null
+    private val hostVisibleBounds = Rect()
+    private val independentBounds = Rect()
+    private var independentCoversHost = false
     private var videoScrollHideActive = false
 
     private fun sceneGeometry(scene: View): Long {
@@ -57,11 +76,61 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
 
     // Retain the GPU scene reference, never a bitmap. Android updates its child
     // display lists normally; scrolling pixels stay live without a second sweep.
+    override fun canReuseLiveBackdrop(selectedIndex: Int): Boolean {
+        val scene = samplingScene ?: return false
+        if (samplingSources?.descendants != null) return false
+        return recordedPage == selectedIndex && recordedScene?.get() === scene &&
+            recordedGeometry == sceneGeometry(scene)
+    }
+
     override fun retainHomeBackdrop(selectedIndex: Int): Boolean {
         val scene = resolveBackdropScene(host) ?: return false
         return recordedPage == selectedIndex && recordedScene?.get() === scene &&
             recordedGeometry == sceneGeometry(scene)
     }
+
+    override fun skipLiveBackdrop(selectedIndex: Int): Boolean {
+        val scene = resolveBackdropScene(host)
+        val sources = scene?.let(QqMusicBackdropSources::forScene)
+        val covered = sources?.independent?.let { independent ->
+            independent.isNotEmpty() && host.getGlobalVisibleRect(hostVisibleBounds) && independent.any {
+                it.isShown && it.alpha > 0.001f && it.getGlobalVisibleRect(independentBounds) &&
+                    independentBounds.contains(hostVisibleBounds)
+            }
+        } == true
+        if (scene !== samplingScene || sources !== samplingSources || covered != independentCoversHost) {
+            samplingScene = scene
+            samplingSources = sources
+            independentCoversHost = covered
+            host.invalidateOpticalSceneForAdapter()
+        }
+        // Under a full-coverage compositor view, native siblings behind that
+        // view are not the visible backdrop. Let the real page show through.
+        return covered || scene == null || sources?.descendants?.isEmpty() == true
+    }
+
+    override val backdropSceneViewsAreDescendants = true
+
+    // The scene recorder consumes the list synchronously before the next host pass.
+    private val visibleLayers = ArrayList<View>()
+    override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View>? {
+        visibleLayers.clear()
+        return samplingSources?.descendants?.filterTo(visibleLayers) { candidate ->
+            if (candidate.width <= 0 || candidate.height <= 0) return@filterTo false
+            var current: View? = candidate
+            while (current != null && current !== content) {
+                if (current.visibility != View.VISIBLE || current.alpha <= 0.001f) return@filterTo false
+                current = current.parent as? View
+            }
+            current === content
+        }
+    }
+
+    override fun backdropSceneBaseColor(scene: View, fallback: Int): Int =
+        // Excluded compositor content is still drawn beneath us by QQMusic. A
+        // backing colour here would cover it with an opaque white/black strip.
+        if (samplingSources?.descendants != null) android.graphics.Color.TRANSPARENT
+        else (scene.background as? android.graphics.drawable.ColorDrawable)?.color ?: fallback
 
     override fun onLiveBackdropRecorded(selectedIndex: Int) {
         val scene = resolveBackdropScene(host) ?: return
@@ -99,12 +168,8 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     override fun resolveSelectedIndex(source: ViewGroup?, slotCount: Int): Int? {
         if (isPlayer) return 0
         source ?: return null
-        return runCatching {
-            val selected = XposedHelpers.callMethod(source, "getSelectedItem") ?: return@runCatching null
-            cells(source).indexOfFirst { cell ->
-                XposedHelpers.callMethod(source, "getItem", cell.tag as Int) === selected
-            }.takeIf { it in 0 until slotCount }
-        }.getOrNull()
+        return QqMusicSelection.index(source, currentCells(source)) { it.tag as? Int }
+            ?.takeIf { it in 0 until slotCount }
     }
 
     /**
@@ -121,9 +186,11 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         val stamp = holders.values.fold(host.resources.configuration.hashCode()) { hash, art ->
             art.icons.fold(hash) { value, icon -> 31 * value + System.identityHashCode(icon.drawable) }
         }
-        if (current == lastCells && stamp == artworkStamp) return
+        if (current == lastCells && stamp == artworkStamp &&
+            current.indices.all { current[it].tag == boundKeys[it] }) return
         holders.clear()
         lastCells = current
+        boundKeys = IntArray(current.size) { current[it].tag as Int }
         nativeIcons.clear()
         for (cell in current) {
             holders[cell] = runCatching { QqMusicBinding.extractArtwork(cell) }
@@ -159,6 +226,14 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         density: Float, barHeightPx: Int,
         surfaceColor: () -> Int,
     ) {
+        if (!enabled) {
+            if (videoScrollHideActive) {
+                videoScrollHideActive = false
+                this.host.adapterCancelScrollStopHide()
+            }
+            contentInsets.restore()
+            return
+        }
         if (isPlayer) {
             QqMusicPlayerGlass.updateGeometry(this.host)
             return
@@ -169,25 +244,28 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         QqMusicPlayerGlass.attach(shell)
         // Hidden native cells remain controller endpoints, but must not receive real
         // touches outside the floating glass panel. performClick still invokes listeners.
-        source.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        source.isClickable = false
-        cells(source).forEach { it.isClickable = false }
-        val count = cells(source).size
-        val selected = resolveSelectedIndex(source, count)
-        val videoPage = enabled && selected == 1 && QqMusicNativeChrome.navigationPageVisible(source)
+        if (source.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS)
+            source.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        if (source.isClickable) source.isClickable = false
+        val cells = currentCells(source)
+        cells.forEach { if (it.isClickable) it.isClickable = false }
+        val count = cells.size
+        val nativeSelection = QqMusicSelection.index(source, cells) { it.tag as? Int }
+        val pageVisible = QqMusicNativeChrome.navigationPageVisible(source)
+        val videoPage = pageVisible && nativeSelection == 1
         if (videoPage != videoScrollHideActive) {
             videoScrollHideActive = videoPage
             if (videoPage) this.host.adapterOnScrollStopHidePageEntered(1_500L)
             else this.host.adapterCancelScrollStopHide()
         }
-        contentInsets.update(source, selected.takeIf {
-            enabled && QqMusicNativeChrome.navigationPageVisible(source) && it in 0..4
+        contentInsets.update(source, (nativeSelection ?: selected()).takeIf {
+            pageVisible && it in 0..4
         })
         if (count in 2..7) this.host.updateAdapterSlotCount(count, resolveSelectedIndex(source, count) ?: 0)
     }
 
     override fun onHostFrame(host: View) {
-        if (isPlayer) QqMusicPlayerGlass.updateGeometry(this.host)
+        if (this.host.config.enabled && isPlayer) QqMusicPlayerGlass.updateGeometry(this.host)
     }
 
     override fun setNativeBarTouchable(view: View?, touchable: Boolean) = true
@@ -196,7 +274,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         host: GlassHostLayout, source: ViewGroup?, index: Int, slotCount: Int,
     ): Boolean {
         if (isPlayer || source == null) return false
-        return cells(source).getOrNull(index)?.performClick() == true
+        return currentCells(source).getOrNull(index)?.performClick() == true
     }
 
     override fun resolveBackdropScene(host: View) = this.host.adapterNavigationSource?.let(QqMusicNativeChrome::scene)
@@ -214,7 +292,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         val source = host.adapterNavigationSource ?: return false
         return source.isAttachedToWindow && source.isShown && source.width > 0 && source.height > 0 &&
             (if (isPlayer) source.alpha > 0.001f && QqMusicPlayerGlass.hasVisibleNativeContent(source)
-            else cells(source).size >= 2 && QqMusicNativeChrome.navigationPageVisible(source))
+            else currentCells(source).size >= 2 && QqMusicNativeChrome.navigationPageVisible(source))
     }
 
     override fun handleSystemBack(host: View): Boolean {
@@ -259,12 +337,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
             val save = frame.beginFeedArtwork(canvas, visual, index, center)
             if (save < 0) continue
             canvas.scale(frame.extraScale, frame.extraScale, center, frame.height / 2f)
-            val image = art.icons.singleOrNull {
-                io.github.offlineglass.hook.adapters.AdapterNavigationSearch.resourceEntryName(it) ==
-                    "main_desk_bottom_navigate_item_img"
-            } ?: art.icons.firstOrNull {
-                it.visibility == View.VISIBLE && it.imageAlpha > 0 && it.drawable != null
-            } ?: art.icons.firstOrNull { it.visibility == View.VISIBLE && it.drawable != null }
+            val image = art.primary ?: art.icons.firstOrNull { it.visibility == View.VISIBLE && it.drawable != null }
                 ?: art.icons.firstOrNull { it.drawable != null }
             val pair = nativeIcons[cell]
             // The selected drawable can be empty on this app (measured 0x0), and
@@ -304,8 +377,7 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
                 }
             }
             if (hasLabel) art.label?.let { label ->
-                labelPaint.color = label.textColors.getColorForState(intArrayOf(android.R.attr.state_enabled,
-                    if (foregroundIdle) -android.R.attr.state_selected else android.R.attr.state_selected),
+                labelPaint.color = label.textColors.getColorForState(if (foregroundIdle) idleLabel else selectedLabel,
                     label.currentTextColor)
                 labelPaint.typeface = label.typeface
                 labelPaint.textSize = textSize
@@ -330,6 +402,9 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
     }
 
     override fun dispose() {
+        samplingScene = null
+        samplingSources = null
+        visibleLayers.clear()
         host.adapterCancelScrollStopHide()
         videoScrollHideActive = false
         recordedScene = null
@@ -338,14 +413,20 @@ internal class QqMusicNavigationState(private val host: GlassHostLayout) : AppNa
         holders.clear()
         nativeIcons.clear()
         lastCells = emptyList()
+        boundKeys = IntArray(0)
+        observedCells = emptyList()
     }
 
     companion object {
         fun cells(source: ViewGroup): List<View> {
             if (!QqMusicNativeChrome.isNavigation(source)) return emptyList()
             // natively generated item roots are tagged with controller keys, in display order.
-            return (0 until source.childCount).map { source.getChildAt(it) }
-                .filter { it.tag is Int && it.visibility == View.VISIBLE }
+            val result = ArrayList<View>(source.childCount.coerceAtMost(7))
+            for (index in 0 until source.childCount) {
+                val cell = source.getChildAt(index)
+                if (cell.tag is Int && cell.visibility == View.VISIBLE) result.add(cell)
+            }
+            return result
         }
     }
 }

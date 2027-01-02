@@ -9,7 +9,7 @@ data class GlasmioFace(
     val diffusionFill: Float = GlassConfig.DEFAULT_GLASMIO_STRENGTH,
     val blendWeight: Float = GlassConfig.DEFAULT_GLASMIO_STRENGTH,
     val darkRollOff: Float = GlassConfig.DEFAULT_GLASMIO_STRENGTH,
-    val blurRadius: Float = 0f,
+    val blurRadius: Float = GlassConfig.DEFAULT_GLASMIO_BLUR_RADIUS,
 )
 
 /** Locally persisted appearance and behavior settings for the glass navigation bar. */
@@ -18,7 +18,7 @@ data class GlassConfig(
     val themeMode: Int = THEME_SYSTEM,
     val tabWidth: Float = 76f,
     val bottomPadding: Float = 12f,
-    val blurRadius: Float = 0f,
+    val blurRadius: Float = 2f,
     /** SystemUI window blur ceiling, relative to its native maximum; other targets never consume it. */
     val systemUiBlurFraction: Float = 1f,
     /** SystemUI refraction only; 1 preserves the previous material, independent of native blur. */
@@ -29,20 +29,24 @@ data class GlassConfig(
     val systemUiShadeBackgroundBlendPercent: Int = 100,
     val systemUiGlassEnabled: Boolean = true,
     val systemUiShadeSoftGlass: Boolean = false,
-    val systemUiGlasmioCurve: Boolean = true,
+    val systemUiShadeHighlight: Int = DEFAULT_SHADE_HIGHLIGHT,
     val systemUiShadeCornerPercent: Float = 100f,
     val systemUiControlRadii: String = "",
     val systemUiControlArrangement: String = "",
     val systemUiFusionPreviewCount: Int = DEFAULT_FUSION_PREVIEW_COUNT,
     val systemUiNotificationCornerPercent: Float = 120f,
     val systemUiShadeEnabled: Boolean = systemUiGlassEnabled,
+    /** Feature ownership is independent of the saved glass/native material. */
+    val systemUiControlCenterEnabled: Boolean = true,
+    val systemUiVolumeEnabled: Boolean = true,
+    val systemUiVolumeBlurFraction: Float = 1f,
     val systemUiShadeButtonBlur: Float = 0f,
     val systemUiIslandEnabled: Boolean = true,
     val systemUiIslandAudio: Boolean = false,
     val systemUiIslandContinuousCorners: Boolean = false,
     val systemUiIslandAlwaysStroke: Boolean = false,
     val gestureHint: Boolean = false,
-    val gestureHintAutoHide: Boolean = false,
+    val gestureHintMode: GestureHintMode = GestureHintMode.SHOWN,
     val gestureHintFollowWindow: Boolean = true,
     val lockShortcut: LockShortcut = LockShortcut(),
     val lockMaterial: LockScreenMaterial = LockScreenMaterial.GLASMIO,
@@ -51,10 +55,10 @@ data class GlassConfig(
     /** SystemUI card blur only, in dp. Legacy configurations inherit their effective bar blur. */
     val systemUiExtraBlurRadius: Float = blurRadius,
     /** Desktop long-press scene blur only, in logical dp; independent of bar optics. */
-    val homeShortcutBlurRadius: Float = 10.132158f,
-    val homeShortcutGlassBlurRadius: Float = 1.8f,
-    val homeMenuTintOpacity: Float = 49.614464f,
-    val homeMenuDimAmount: Float = 49.975254f,
+    val homeShortcutBlurRadius: Float = 0f,
+    val homeShortcutGlassBlurRadius: Float = 0f,
+    val homeMenuTintOpacity: Float = 8f,
+    val homeMenuDimAmount: Float = 0f,
     val homeLiquidGlassEnabled: Boolean = true,
     // Compatibility field for older peers. The desktop lens is always the classic one.
     val homeGlasmioEnabled: Boolean = false,
@@ -63,18 +67,18 @@ data class GlassConfig(
     val homeNativeDockBlur: Float = 100f,
     val homeNativeFolderBlur: Float = 100f,
     val homeNativeWidgetBlur: Float = 100f,
-    val homeWidgetTintStrength: Float = 0f,
+    val homeWidgetTintStrength: Float = 100f,
     val sidebarLegacyHighlightPercent: Float = 100f,
-    val homeGlassTintOpacity: Float = 10.35244f,
+    val homeGlassTintOpacity: Float = 8f,
     val homeGlassBlurRadius: Float = 0f,
     /** Dock outer margins only: 0 touches the screen edge, 100 preserves the native maximum. */
-    val homeDockMarginPercent: Float = 50.51414f,
+    val homeDockMarginPercent: Float = 100f,
     /** Native Dock height; changes layout and input together. */
-    val homeDockHeightPercent: Float = 115.953224f,
-    val homeDockRadiusPercent: Float = 150.17126f,
-    val homeLargeFolderRadiusPercent: Float = 125.55059f,
+    val homeDockHeightPercent: Float = 100f,
+    val homeDockRadiusPercent: Float = 100f,
+    val homeLargeFolderRadiusPercent: Float = 100f,
     /** Folder, Dock and menu refraction; 100 preserves the previous material, 300 triples its displacement. */
-    val homeGlassRefractionPercent: Float = 352.14737f,
+    val homeGlassRefractionPercent: Float = 100f,
     /** Corner radius as a percentage of the current bar/indicator height. */
     val cornerRadiusPercent: Float = 50f,
     val cornerSmoothing: Float = -1f,
@@ -85,11 +89,11 @@ data class GlassConfig(
     val glasmioBlendWeight: Float = DEFAULT_GLASMIO_STRENGTH,
     val glasmioDarkRollOff: Float = DEFAULT_GLASMIO_STRENGTH,
     val glasmioBlurRadius: Float = DEFAULT_GLASMIO_BLUR_RADIUS,
-    val lightAlpha: Float = 0.80f,
-    val darkAlpha: Float = 0.80f,
+    val lightAlpha: Float = 0.40f,
+    val darkAlpha: Float = 0.40f,
     /** Multiplier for the outer bar bloom stroke in dark mode only. */
-    val darkBarHighlightStrength: Float = 0.60010695f,
-    val highlightTransparency: Float = 0.45689443f,
+    val darkBarHighlightStrength: Float = 0.5f,
+    val highlightTransparency: Float = 0f,
     val iconScale: Float = 1.0f,
     val textSize: Float = 11f,
     val iconOnly: Boolean = false,
@@ -109,8 +113,9 @@ data class GlassConfig(
     val douyinDetachedSearch: Boolean = false,
     val tiktokDetachedSearch: Boolean = false,
     val xhsScrollCollapse: Boolean = false,
-    val feedScrollCollapse: Boolean = true,
+    val feedScrollCollapse: Boolean = false,
     val douyinAutoCollapse: Boolean = true,
+    val horizontalFeedActions: Boolean = false,
     val douyinCollapseSeconds: Int = 30,
     val xhsDetachedSearch: Boolean = false,
     val weiboHomeTopBar: Boolean = true,
@@ -119,7 +124,7 @@ data class GlassConfig(
     val managerEnglishNavigationLabels: Boolean = false,
     val tiktokPinnedTabs: String = io.github.offlineglass.config.TikTokTopChannels.DEFAULT_PINS,
     val douyinPinnedTabs: String = DouyinTopChannels.DEFAULT_PINS,
-    val tiktokTallVideoFill: Boolean = false,
+    val tallVideoFill: Boolean = false,
     val showPostButton: Boolean = true,
     val customAccentEnabled: Boolean = false,
     val customAccentColor: Int = DEFAULT_ACCENT,
@@ -132,7 +137,7 @@ data class GlassConfig(
     val spotifyBarOpacity: Float = 1f,
     val shortVideoBarOpacity: Float = 1f,
     val shortVideoBarCustom: Boolean = false,
-    val wechatDetachedFoldButton: Boolean = false,
+    val wechatShortcut: Int = WeChatShortcut.NONE,
     val wechatRebuildMenu: Boolean = false,
     val appleMusicClassicAccent: Boolean = false,
     /** X-only：信息流滚动时是否自动隐藏底栏（帖子详情页始终隐藏）。 */
@@ -149,18 +154,18 @@ data class GlassConfig(
     val bottomGradientBlurEnabled: Boolean = false,
     val solidBarEnabled: Boolean = false,
     val outlineEnabled: Boolean = true,
-    val postureEffectsEnabled: Boolean = false,
+    val postureEffectsEnabled: Boolean = true,
     val indicatorInteractionLightEnabled: Boolean = true,
     val simplifyTabSwitch: Boolean = true,
     /** Shared liquid motion: low values rebound, high values resist flow. */
     val liquidViscosity: Float = 25f,
-    val refractionStrength: Float = 100.937164f,
+    val refractionStrength: Float = 100f,
     val flowHorizontalStrength: Float = 100f,
     val flowVerticalStrength: Float = 100f,
     val classicNavigation: Boolean = false,
     val fullBarSideMarginPercent: Float = 100f,
     val bottomBarMarginPercent: Float = 100f,
-    val bottomBarIconOnly: Boolean = true,
+    val bottomBarIconOnly: Boolean = false,
     val topGradientBlurEnabled: Boolean = false,
     /** Live device dark state, stamped by the module-side provider. */
     val systemDark: Boolean = false,
@@ -227,10 +232,14 @@ data class GlassConfig(
     )
 
     val usesShadeLiquidGlass: Boolean get() = systemUiShadeEnabled && !systemUiShadeSoftGlass
+    val controlsShade: Boolean get() = enabled && systemUiControlCenterEnabled
+    val controlsVolume: Boolean get() = enabled && systemUiVolumeEnabled
+    val rendersShadeGlass: Boolean get() = controlsShade && usesShadeLiquidGlass
     val usesLockGlass: Boolean get() = lockEnabled && lockMaterial != LockScreenMaterial.NATIVE
     val usesLockShortcutGlass: Boolean get() = lockShortcut.glass && usesLockGlass
 
     fun normalized(packageName: String = ""): GlassConfig = copy(
+        wechatShortcut = WeChatShortcut.validated(wechatShortcut),
         // Resolve only after the renderer is selected. Keep the stored legacy preference intact.
         outlineEnabled = outlineEnabled || (packageName.isNotEmpty() && activeGlasmioFace != null &&
             !GlassMaterialMode.usesIndependentSettings(packageName)),
@@ -256,8 +265,16 @@ data class GlassConfig(
             (packageName != "com.taobao.idlefish" || hiddenMask and (1 shl 2) == 0) &&
             (packageName != "tv.danmaku.bili" ||
                 (hiddenMask and (1 shl 2) == 0 && !(bilibiliDetachedSearch && hiddenMask and 31 != 0))),
-        tiktokPinnedTabs = io.github.offlineglass.config.TikTokTopChannels.pins(tiktokPinnedTabs).joinToString("\n"),
-        douyinPinnedTabs = DouyinTopChannels.pins(douyinPinnedTabs).joinToString("\n"),
+        // Every app carries both channel settings. Empty and canonical defaults
+        // already have the exact wire format and need no sequence/iterator setup.
+        tiktokPinnedTabs = when (tiktokPinnedTabs) {
+            "", TikTokTopChannels.DEFAULT_PINS -> tiktokPinnedTabs
+            else -> TikTokTopChannels.pins(tiktokPinnedTabs).joinToString("\n")
+        },
+        douyinPinnedTabs = when (douyinPinnedTabs) {
+            "", DouyinTopChannels.DEFAULT_PINS -> douyinPinnedTabs
+            else -> DouyinTopChannels.pins(douyinPinnedTabs).joinToString("\n")
+        },
         themeMode = themeMode.coerceIn(THEME_SYSTEM, THEME_DARK),
         tabWidth = tabWidth.coerceIn(64f, 92f),
         bottomPadding = bottomPadding.coerceIn(4f, 28f),
@@ -267,8 +284,10 @@ data class GlassConfig(
         systemUiShadeButtonBlur = if (systemUiShadeButtonBlur.isFinite())
             systemUiShadeButtonBlur.coerceIn(0f, 10000f) else 0f,
         systemUiBlurFraction = if (systemUiBlurFraction.isFinite()) systemUiBlurFraction.coerceIn(0f, 1f) else 1f,
+        systemUiVolumeBlurFraction = if (systemUiVolumeBlurFraction.isFinite()) systemUiVolumeBlurFraction.coerceIn(0f, 1f) else 1f,
         systemUiGlassStrength = if (systemUiGlassStrength.isFinite()) systemUiGlassStrength.coerceIn(0f, 3f) else 1f,
         systemUiShadeGlassStrength = if (systemUiShadeGlassStrength.isFinite()) systemUiShadeGlassStrength.coerceIn(0f, MAX_SHADE_STRENGTH) else 1f,
+        systemUiShadeHighlight = systemUiShadeHighlight.coerceIn(0, 100),
         systemUiShadeRefractionRange = if (systemUiShadeRefractionRange.isFinite()) systemUiShadeRefractionRange.coerceIn(0f, MAX_SHADE_RANGE) else 1f,
         systemUiShadeBackgroundScalePercent = systemUiShadeBackgroundScalePercent.coerceIn(0, 100),
         systemUiFusionPreviewCount = systemUiFusionPreviewCount.coerceIn(0, 4),
@@ -344,7 +363,7 @@ data class GlassConfig(
         putInt(ConfigContract.KEY_SYSTEM_UI_SHADE_BACKGROUND_BLEND, value.systemUiShadeBackgroundBlendPercent)
         putFloat(ConfigContract.KEY_SYSTEM_UI_EXTRA_BLUR_RADIUS, value.systemUiExtraBlurRadius)
         putBoolean(ConfigContract.KEY_SYSTEM_UI_SHADE_SOFT_GLASS, value.systemUiShadeSoftGlass)
-        putBoolean(ConfigContract.KEY_SYSTEM_UI_GLASMIO_CURVE, value.systemUiGlasmioCurve)
+        putInt(ConfigContract.KEY_SYSTEM_UI_SHADE_HIGHLIGHT, value.systemUiShadeHighlight)
         putFloat(ConfigContract.KEY_SYSTEM_UI_SHADE_CORNER_PERCENT, value.systemUiShadeCornerPercent)
         putString(ConfigContract.KEY_SYSTEM_UI_CONTROL_RADII, value.systemUiControlRadii)
         putString(ConfigContract.KEY_SYSTEM_UI_CONTROL_ARRANGEMENT, value.systemUiControlArrangement)
@@ -352,6 +371,9 @@ data class GlassConfig(
         putFloat(ConfigContract.KEY_SYSTEM_UI_NOTIFICATION_CORNER_PERCENT, value.systemUiNotificationCornerPercent)
         putBoolean(ConfigContract.KEY_SYSTEM_UI_SHADE_CONTINUOUS_CORNERS, value.systemUiShadeContinuousCorners)
         putBoolean(ConfigContract.KEY_SYSTEM_UI_SHADE_ENABLED, value.systemUiShadeEnabled)
+        putBoolean(ConfigContract.KEY_SYSTEM_UI_CONTROL_CENTER_ENABLED, value.systemUiControlCenterEnabled)
+        putBoolean(ConfigContract.KEY_VOLUME_ENABLED, value.systemUiVolumeEnabled)
+        putFloat(ConfigContract.KEY_VOLUME_BLUR, value.systemUiVolumeBlurFraction)
         putFloat(ConfigContract.KEY_SYSTEM_UI_SHADE_BUTTON_BLUR, value.systemUiShadeButtonBlur)
         putBoolean(ConfigContract.KEY_SYSTEM_UI_GLASS_ENABLED, value.systemUiGlassEnabled)
         putBoolean(ConfigContract.KEY_SYSTEM_UI_ISLAND_ENABLED, value.systemUiIslandEnabled)
@@ -359,13 +381,15 @@ data class GlassConfig(
         putBoolean(ConfigContract.KEY_SYSTEM_UI_ISLAND_CONTINUOUS_CORNERS, value.systemUiIslandContinuousCorners)
         putBoolean(ConfigContract.KEY_SYSTEM_UI_ISLAND_ALWAYS_STROKE, value.systemUiIslandAlwaysStroke)
         putBoolean(ConfigContract.KEY_GESTURE_HINT, value.gestureHint)
-        putBoolean(ConfigContract.KEY_GESTURE_HINT_AUTO_HIDE, value.gestureHintAutoHide)
+        putString(ConfigContract.KEY_GESTURE_HINT_MODE, value.gestureHintMode.key)
+        putBoolean(ConfigContract.KEY_GESTURE_HINT_AUTO_HIDE, value.gestureHintMode == GestureHintMode.AUTO)
         putBoolean(ConfigContract.KEY_GESTURE_HINT_FOLLOW_WINDOW, value.gestureHintFollowWindow)
         // A running SystemUI may still consume the previous two-sided protocol.
         putBoolean(ConfigContract.KEY_LOCK_LEFT_GLASS, value.lockShortcut.glass)
         putInt(ConfigContract.KEY_LOCK_LEFT_DP, value.lockShortcut.diameterDp)
         putBoolean(ConfigContract.KEY_LOCK_RIGHT_GLASS, value.lockShortcut.glass)
         putInt(ConfigContract.KEY_LOCK_RIGHT_DP, value.lockShortcut.diameterDp)
+        putInt(ConfigContract.KEY_LOCK_SHORTCUT_REFRACTION, value.lockShortcut.refractionPercent)
         putString(ConfigContract.KEY_LOCK_MATERIAL, value.lockMaterial.key)
         putBoolean(ConfigContract.KEY_LOCK_ENABLED, value.lockEnabled)
         putInt(ConfigContract.KEY_LOCK_BLUR_PX, value.lockBlurPx)
@@ -422,6 +446,7 @@ data class GlassConfig(
         putBoolean(ConfigContract.KEY_XHS_SCROLL_COLLAPSE, value.xhsScrollCollapse)
         putBoolean(ConfigContract.KEY_FEED_SCROLL_COLLAPSE, value.feedScrollCollapse)
         putBoolean(ConfigContract.KEY_DOUYIN_AUTO_COLLAPSE, value.douyinAutoCollapse)
+        putBoolean(ConfigContract.KEY_HORIZONTAL_FEED_ACTIONS, value.horizontalFeedActions)
         putInt(ConfigContract.KEY_DOUYIN_COLLAPSE_SECONDS, value.douyinCollapseSeconds)
         putBoolean(ConfigContract.KEY_XHS_DETACHED_SEARCH, value.xhsDetachedSearch)
         putBoolean(ConfigContract.KEY_WEIBO_HOME_TOP_BAR, value.weiboHomeTopBar)
@@ -429,7 +454,7 @@ data class GlassConfig(
         putBoolean(ConfigContract.KEY_MANAGER_ENGLISH_LABELS, value.managerEnglishNavigationLabels)
         putString(ConfigContract.KEY_TIKTOK_PINNED_TABS, value.tiktokPinnedTabs)
         putString(ConfigContract.KEY_DOUYIN_PINNED_TABS, value.douyinPinnedTabs)
-        putBoolean(ConfigContract.KEY_TIKTOK_TALL_VIDEO_FILL, value.tiktokTallVideoFill)
+        putBoolean(ConfigContract.KEY_TALL_VIDEO_FILL, value.tallVideoFill)
         putBoolean(ConfigContract.KEY_SHOW_POST, value.showPostButton)
         putBoolean(ConfigContract.KEY_CUSTOM_ACCENT_ENABLED, value.customAccentEnabled)
         putInt(ConfigContract.KEY_CUSTOM_ACCENT_COLOR, value.customAccentColor)
@@ -441,7 +466,8 @@ data class GlassConfig(
         putFloat(ConfigContract.KEY_SHORT_VIDEO_BAR_OPACITY, value.shortVideoBarOpacity)
         putBoolean(ConfigContract.KEY_SHORT_VIDEO_BAR_CUSTOM, value.shortVideoBarCustom)
         putBoolean(ConfigContract.KEY_SPOTIFY_PROGRESS_FILL, value.spotifyProgressFill)
-        putBoolean(ConfigContract.KEY_WECHAT_DETACHED_FOLD_BUTTON, value.wechatDetachedFoldButton)
+        putInt(ConfigContract.KEY_WECHAT_SHORTCUT, value.wechatShortcut)
+        putBoolean(ConfigContract.KEY_WECHAT_DETACHED_FOLD_BUTTON, value.wechatShortcut == WeChatShortcut.FOLD)
         putBoolean(ConfigContract.KEY_WECHAT_REBUILD_MENU, value.wechatRebuildMenu)
         putBoolean(ConfigContract.KEY_WECHAT_SECONDARY_UI, value.wechatSecondaryUi)
         putBoolean(ConfigContract.KEY_APPLE_MUSIC_CLASSIC_ACCENT, value.appleMusicClassicAccent)
@@ -471,6 +497,7 @@ data class GlassConfig(
     }
 
     companion object {
+        const val DEFAULT_SHADE_HIGHLIGHT = 50
         // Exposing the test slider must not add simulated devices until the user selects a count.
         const val DEFAULT_FUSION_PREVIEW_COUNT = 0
         const val MAX_SHADE_STRENGTH = 5f
@@ -494,7 +521,8 @@ data class GlassConfig(
         fun fromBundle(bundle: Bundle?): GlassConfig {
             if (bundle == null) return GlassConfig()
             return GlassConfig(
-                enabled = bundle.getBoolean(ConfigContract.KEY_ENABLED, true),
+                enabled = bundle.getBoolean(ConfigContract.KEY_ENABLED,
+                    ConfigContract.defaultAppEnabled(bundle.getString(ConfigContract.KEY_PACKAGE).orEmpty())),
                 themeMode = bundle.getInt(ConfigContract.KEY_THEME_MODE, THEME_SYSTEM),
                 tabWidth = bundle.getFloat(ConfigContract.KEY_TAB_WIDTH, 76f),
                 bottomPadding = bundle.getFloat(ConfigContract.KEY_BOTTOM_PADDING, 12f),
@@ -517,12 +545,17 @@ data class GlassConfig(
                 systemUiShadeBackgroundBlendPercent = bundle.getInt(ConfigContract.KEY_SYSTEM_UI_SHADE_BACKGROUND_BLEND, 100),
                 systemUiGlassEnabled = bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_GLASS_ENABLED, true),
                 systemUiShadeSoftGlass = bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_SHADE_SOFT_GLASS, false),
-                systemUiGlasmioCurve = bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_GLASMIO_CURVE, true),
+                systemUiShadeHighlight = bundle.getInt(ConfigContract.KEY_SYSTEM_UI_SHADE_HIGHLIGHT, DEFAULT_SHADE_HIGHLIGHT),
                 systemUiControlRadii = bundle.getString(ConfigContract.KEY_SYSTEM_UI_CONTROL_RADII).orEmpty(),
                 systemUiControlArrangement = bundle.getString(ConfigContract.KEY_SYSTEM_UI_CONTROL_ARRANGEMENT).orEmpty(),
                 systemUiFusionPreviewCount = bundle.getInt(ConfigContract.KEY_SYSTEM_UI_FUSION_PREVIEW_COUNT, DEFAULT_FUSION_PREVIEW_COUNT),
                 systemUiShadeCornerPercent = bundle.getFloat(ConfigContract.KEY_SYSTEM_UI_SHADE_CORNER_PERCENT, 100f),
                 systemUiNotificationCornerPercent = bundle.getFloat(ConfigContract.KEY_SYSTEM_UI_NOTIFICATION_CORNER_PERCENT, 120f),
+                systemUiControlCenterEnabled = bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_CONTROL_CENTER_ENABLED, true),
+                systemUiVolumeEnabled = bundle.getBoolean(ConfigContract.KEY_VOLUME_ENABLED,
+                    bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_CONTROL_CENTER_ENABLED, true)),
+                systemUiVolumeBlurFraction = bundle.getFloat(ConfigContract.KEY_VOLUME_BLUR,
+                    bundle.getFloat(ConfigContract.KEY_SYSTEM_UI_BLUR_FRACTION, 1f)),
                 systemUiShadeEnabled = bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_SHADE_ENABLED,
                     bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_GLASS_ENABLED, true)),
                 systemUiShadeButtonBlur = bundle.getFloat(ConfigContract.KEY_SYSTEM_UI_SHADE_BUTTON_BLUR, 0f),
@@ -531,12 +564,14 @@ data class GlassConfig(
                 systemUiIslandContinuousCorners = bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_ISLAND_CONTINUOUS_CORNERS, false),
                 systemUiIslandAlwaysStroke = bundle.getBoolean(ConfigContract.KEY_SYSTEM_UI_ISLAND_ALWAYS_STROKE, false),
                 gestureHint = bundle.getBoolean(ConfigContract.KEY_GESTURE_HINT),
-                gestureHintAutoHide = bundle.getBoolean(ConfigContract.KEY_GESTURE_HINT_AUTO_HIDE),
+                gestureHintMode = GestureHintMode.decode(bundle.getString(ConfigContract.KEY_GESTURE_HINT_MODE),
+                    bundle.getBoolean(ConfigContract.KEY_GESTURE_HINT_AUTO_HIDE)),
                 gestureHintFollowWindow = bundle.getBoolean(ConfigContract.KEY_GESTURE_HINT_FOLLOW_WINDOW, true),
                 lockShortcut = LockShortcut.shared(bundle.getBoolean(ConfigContract.KEY_LOCK_LEFT_GLASS),
                     bundle.getInt(ConfigContract.KEY_LOCK_LEFT_DP, LockShortcut().diameterDp),
                     bundle.getBoolean(ConfigContract.KEY_LOCK_RIGHT_GLASS),
-                    bundle.getInt(ConfigContract.KEY_LOCK_RIGHT_DP, LockShortcut().diameterDp)),
+                    bundle.getInt(ConfigContract.KEY_LOCK_RIGHT_DP, LockShortcut().diameterDp),
+                    bundle.getInt(ConfigContract.KEY_LOCK_SHORTCUT_REFRACTION, LockShortcut.DEFAULT_REFRACTION)),
                 lockMaterial = LockScreenMaterial.decode(bundle.getString(ConfigContract.KEY_LOCK_MATERIAL)),
                 lockEnabled = bundle.getBoolean(ConfigContract.KEY_LOCK_ENABLED, true),
                 lockBlurPx = bundle.getInt(ConfigContract.KEY_LOCK_BLUR_PX, 0),
@@ -594,6 +629,7 @@ data class GlassConfig(
                 xhsScrollCollapse = bundle.getBoolean(ConfigContract.KEY_XHS_SCROLL_COLLAPSE),
                 feedScrollCollapse = bundle.getBoolean(ConfigContract.KEY_FEED_SCROLL_COLLAPSE),
                 douyinAutoCollapse = bundle.getBoolean(ConfigContract.KEY_DOUYIN_AUTO_COLLAPSE, true),
+                horizontalFeedActions = bundle.getBoolean(ConfigContract.KEY_HORIZONTAL_FEED_ACTIONS, false),
                 douyinCollapseSeconds = bundle.getInt(ConfigContract.KEY_DOUYIN_COLLAPSE_SECONDS, 30),
                 xhsDetachedSearch = bundle.getBoolean(ConfigContract.KEY_XHS_DETACHED_SEARCH),
                 weiboHomeTopBar = bundle.getBoolean(ConfigContract.KEY_WEIBO_HOME_TOP_BAR, true),
@@ -602,7 +638,7 @@ data class GlassConfig(
                 tiktokPinnedTabs = bundle.getString(ConfigContract.KEY_TIKTOK_PINNED_TABS,
                     io.github.offlineglass.config.TikTokTopChannels.DEFAULT_PINS).orEmpty(),
                 douyinPinnedTabs = bundle.getString(ConfigContract.KEY_DOUYIN_PINNED_TABS, DouyinTopChannels.DEFAULT_PINS).orEmpty(),
-                tiktokTallVideoFill = bundle.getBoolean(ConfigContract.KEY_TIKTOK_TALL_VIDEO_FILL, false),
+                tallVideoFill = bundle.getBoolean(ConfigContract.KEY_TALL_VIDEO_FILL, false),
                 showPostButton = bundle.getBoolean(ConfigContract.KEY_SHOW_POST, true),
                 customAccentEnabled = bundle.getBoolean(ConfigContract.KEY_CUSTOM_ACCENT_ENABLED, false),
                 customAccentColor = bundle.getInt(ConfigContract.KEY_CUSTOM_ACCENT_COLOR, DEFAULT_ACCENT),
@@ -614,7 +650,8 @@ data class GlassConfig(
                 shortVideoBarOpacity = bundle.getFloat(ConfigContract.KEY_SHORT_VIDEO_BAR_OPACITY, 1f),
                 shortVideoBarCustom = bundle.getBoolean(ConfigContract.KEY_SHORT_VIDEO_BAR_CUSTOM, false),
                 spotifyProgressFill = bundle.getBoolean(ConfigContract.KEY_SPOTIFY_PROGRESS_FILL, true),
-                wechatDetachedFoldButton = bundle.getBoolean(ConfigContract.KEY_WECHAT_DETACHED_FOLD_BUTTON, false),
+                wechatShortcut = bundle.getInt(ConfigContract.KEY_WECHAT_SHORTCUT,
+                    if (bundle.getBoolean(ConfigContract.KEY_WECHAT_DETACHED_FOLD_BUTTON, false)) WeChatShortcut.RETURN_TOP else WeChatShortcut.NONE),
                 wechatRebuildMenu = bundle.getBoolean(ConfigContract.KEY_WECHAT_REBUILD_MENU, false),
                 wechatSecondaryUi = bundle.getBoolean(ConfigContract.KEY_WECHAT_SECONDARY_UI, false),
                 appleMusicClassicAccent = bundle.getBoolean(ConfigContract.KEY_APPLE_MUSIC_CLASSIC_ACCENT),
@@ -645,4 +682,13 @@ data class GlassConfig(
             ).normalized(bundle.getString(ConfigContract.KEY_PACKAGE).orEmpty())
         }
     }
+}
+
+internal object WeChatShortcut {
+    const val NONE = 0
+    const val FOLD = 1
+    const val SEARCH = 2
+    const val MORE = 3
+    const val RETURN_TOP = 4
+    fun validated(value: Int) = if (value in NONE..RETURN_TOP) value else NONE
 }

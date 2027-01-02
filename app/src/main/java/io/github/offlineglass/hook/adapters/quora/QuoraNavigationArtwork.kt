@@ -18,23 +18,50 @@ internal class QuoraNavigationArtwork {
     private var icons = emptyList<Icon>()
     private var badges = emptyList<View>()
     private var nextProbe = 0L
+    private class Branch(val group: ViewGroup) {
+        private val children = Array(group.childCount, group::getChildAt)
+        private val ids = IntArray(children.size) { children[it].id }
+        fun current(): Boolean {
+            if (group.childCount != children.size) return false
+            for (i in children.indices) if (group.getChildAt(i) !== children[i] || children[i].id != ids[i]) return false
+            return true
+        }
+    }
+    private val branches = ArrayList<Branch>()
     var gestureActive=false
     private val handoffPaint=android.graphics.Paint().apply { blendMode=android.graphics.BlendMode.PLUS }
-    private class DrawRects { val icon=Rect();val badge=Rect() }
+    private class DrawRects {
+        val icon = Rect()
+        val badges = ArrayList<Rect>()
+    }
     private val drawRects=ThreadLocal.withInitial { DrawRects() }
-    val ready: Boolean get() = source != null && icons.size == source?.childCount
+    val ready: Boolean get() = icons.isNotEmpty() && icons.size == source?.childCount
 
     fun prepare(row: ViewGroup?) {
-        if (source === row) return
+        if (source === row) {
+            if (!ready) refresh()
+            return
+        }
+        branches.clear()
         source = row; icons = emptyList(); badges = emptyList(); nextProbe = 0
         refresh()
     }
 
     private fun refresh() {
         val row = source ?: return
+        if (!row.isAttachedToWindow || row.width <= 0 || row.height <= 0 || row.childCount !in 3..6) {
+            nextProbe = 0L
+            return
+        }
         val now = SystemClock.uptimeMillis()
-        if (now < nextProbe) return
+        val currentIcons = ready && icons.indices.all {
+            val icon = icons[it]
+            icon.view.isAttachedToWindow && icon.view.drawable === icon.original && icon.view.imageTintList == icon.tint
+        }
+        if (now < nextProbe && (currentIcons || icons.isEmpty())) return
         nextProbe = now + 200
+        if (currentIcons && branches.isNotEmpty() && branches.indices.all { branches[it].current() }) return
+        branches.clear()
         val found = ArrayList<ImageView>()
         val decorations = ArrayList<View>()
         val queue = java.util.ArrayDeque<Pair<View, Int>>()
@@ -47,6 +74,8 @@ internal class QuoraNavigationArtwork {
                 "badge", "badge_dot" -> decorations.add(view)
             }
             if (view is ViewGroup && depth < 6) {
+                if (view.childCount > budget - queue.size) { icons = emptyList(); badges = emptyList(); return }
+                branches.add(Branch(view))
                 for (i in 0 until view.childCount) queue.add(view.getChildAt(i) to depth + 1)
             }
         }
@@ -92,7 +121,19 @@ internal class QuoraNavigationArtwork {
         val nativeSlot = row.width.toFloat() / frame.slotCount
         val scale = minOf(frame.slotWidth / nativeSlot, frame.height.toFloat() / row.height)
         val h = row.height.toFloat()
-        val scratch=drawRects.get()
+        val scratch = checkNotNull(drawRects.get())
+        // Resolve each badge once per pass. Keep native order and draw under its own slot transform.
+        for (i in badges.indices) {
+            val badge = badges[i]
+            if (scratch.badges.size <= i) scratch.badges.add(Rect())
+            val box = scratch.badges[i]
+            if (!badge.isShown || badge.width <= 0) {
+                box.setEmpty()
+                continue
+            }
+            box.set(0, 0, badge.width, badge.height)
+            row.offsetDescendantRectToMyCoords(badge, box)
+        }
         frame.enabledIndices.forEachIndexed { visual, index ->
             val icon = icons.getOrNull(index) ?: return@forEachIndexed
             val selected = QuoraNavigationContract.selectedArtwork(frame.navigationOpticalMix,
@@ -118,11 +159,10 @@ internal class QuoraNavigationArtwork {
             drawable.draw(canvas)
             canvas.restoreToCount(imageSave)
             // Badges retain their own native colors and visibility in both roles.
-            for (badge in badges) {
-                if (!badge.isShown || badge.width <= 0) continue
-                val b = scratch.badge.apply { set(0, 0, badge.width, badge.height) }
-                row.offsetDescendantRectToMyCoords(badge, b)
-                if ((b.exactCenterX() / nativeSlot).toInt() != index) continue
+            for (i in badges.indices) {
+                val b = scratch.badges[i]
+                if (b.isEmpty || (b.exactCenterX() / nativeSlot).toInt() != index) continue
+                val badge = badges[i]
                 val bs = canvas.save(); canvas.translate(b.left.toFloat(), b.top.toFloat())
                 badge.draw(canvas); canvas.restoreToCount(bs)
             }

@@ -21,6 +21,7 @@ internal class DouyinFastForwardHint {
     private val visible = Rect()
     private val position = IntArray(2)
     private var binding: Binding? = null
+    val active: Boolean get() = binding?.footer?.isShown == true
 
     fun match(view: View, root: View): ViewGroup? {
         val footer = view as? ViewGroup ?: return null

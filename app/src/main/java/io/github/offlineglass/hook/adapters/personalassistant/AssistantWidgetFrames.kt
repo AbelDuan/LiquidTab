@@ -17,13 +17,14 @@ internal class AssistantWidgetFrames(private val once: Boolean = false, private 
 
         override fun onPreDraw(): Boolean {
             val batch = members
+            val observer = tree.get()
             if (once) {
                 unregister(this)
                 for (ref in batch) ref.get()?.let { if (observed[it] === this) observed.remove(it) }
             }
             for (ref in batch) {
                 val view = ref.get() ?: continue
-                if (!view.isAttachedToWindow || view.viewTreeObserver !== tree.get()) continue
+                if (!view.isAttachedToWindow || view.viewTreeObserver !== observer) continue
                 if (once || view.windowVisibility == View.VISIBLE && (includeHidden || view.isShown)) update(view)
             }
             return true
@@ -32,8 +33,10 @@ internal class AssistantWidgetFrames(private val once: Boolean = false, private 
 
     fun add(view: View): Boolean {
         val observer = view.viewTreeObserver
-        if (!observer.isAlive || observed[view]?.tree?.get() === observer) return false
-        remove(view)
+        if (!observer.isAlive) return false
+        val previous = observed[view]
+        if (previous?.tree?.get() === observer) return false
+        if (previous != null) remove(view)
         val group = groups.getOrPut(observer) { Group(observer).also(observer::addOnPreDrawListener) }
         group.members += WeakReference(view)
         observed[view] = group
@@ -42,8 +45,21 @@ internal class AssistantWidgetFrames(private val once: Boolean = false, private 
 
     fun remove(view: View) {
         val group = observed.remove(view) ?: return
-        group.members = group.members.filter { it.get()?.let { member -> member !== view } == true }.toTypedArray()
-        if (group.members.isEmpty()) unregister(group)
+        val previous = group.members
+        if (previous.size == 1) {
+            group.members = emptyArray()
+            unregister(group)
+            return
+        }
+        // A draw in progress may still be iterating the previous array. Keep
+        // snapshot semantics and size the temporary list once for bulk removal.
+        val retained = ArrayList<WeakReference<View>>(previous.size - 1)
+        for (ref in previous) {
+            val member = ref.get() ?: continue
+            if (member !== view) retained.add(ref)
+        }
+        group.members = retained.toTypedArray()
+        if (retained.isEmpty()) unregister(group)
     }
 
     private fun unregister(group: Group) {

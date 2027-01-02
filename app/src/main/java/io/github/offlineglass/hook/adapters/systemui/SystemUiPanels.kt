@@ -23,7 +23,7 @@ internal object SystemUiPanels {
     private val ringerFades = WeakHashMap<ViewGroup, Boolean>()
     private val directFades = WeakHashMap<ViewGroup, Boolean>()
     private fun updateFade(view: ViewGroup, original: Boolean) {
-        val direct = SystemUiGlass.enabled(SystemUiScope.Mode.SHADE)
+        val direct = SystemUiGlass.enabled(SystemUiGlass.modeFor(view)) && !SystemUiScope.nativeSliderChild(view)
         if (direct && directFades.put(view, true) == null) {
             view.forceHasOverlappingRendering(false)
             view.invalidate()
@@ -37,11 +37,13 @@ internal object SystemUiPanels {
     }
     fun configChanged() { ringerFades.forEach { (view, original) -> updateFade(view, original) } }
     fun forget(loader: ClassLoader) {
+        SystemUiSliderReturn.clear(loader)
         columns.keys.removeAll { it.classLoader === loader }
         volumeClips.keys.removeAll { it.javaClass.classLoader === loader }
     }
 
-    private fun column(owner: Any, embedded: Boolean? = null, colors: SystemUiPanelPalette.Colors? = null) {
+    private fun column(owner: Any, embedded: Boolean? = null, colors: SystemUiPanelPalette.Colors? = null,
+        inflationParent: ViewGroup? = null) {
         val binding = columns.getOrPut(owner.javaClass) { runCatching {
             Column(SystemUiMemberContract.unique(owner.javaClass, "getSlider", SeekBar::class.java),
                 SystemUiMemberContract.unique(owner.javaClass, "getRadius", Int::class.javaPrimitiveType),
@@ -53,9 +55,10 @@ internal object SystemUiPanels {
         val root = view.parent as ViewGroup
         id(root, "volume_column_icon")?.takeIf { it is ImageView && it.parent === root }
             ?.let(SystemUiControlBlend::preserveIndicator)
-        val scope = SystemUiWindowBlur.scope(root)
-        val grouped = embedded == true || scope == SystemUiScope.Mode.SHADE ||
-            SystemUiMaterial.livePopup && (embedded == false || scope == SystemUiScope.Mode.POPUP)
+        // App streams can be added after showVolumePanelH. initColumn inflates with
+        // attachToRoot=false, so only the supplied parent belongs to the panel yet.
+        val scope = SystemUiWindowBlur.scope(root) ?: inflationParent?.let { SystemUiWindowBlur.scope(it) }
+        val grouped = embedded != null || scope == SystemUiScope.Mode.SHADE || scope == SystemUiScope.Mode.POPUP
         if (grouped) {
             if (scope == SystemUiScope.Mode.POPUP) bindFade(root)
             SystemUiVolumeContour.bind(root, view, root, view)
@@ -68,12 +71,19 @@ internal object SystemUiPanels {
                 if (grouped) SystemUiVolumeContour.bind(root, view, it)
             }
         }
-        if (embedded == true && backings.size == 2) SystemUiVolumeContour.shareSliderBackdrop(root, view, backings)
+        if (embedded == true && backings.size == 2 && !SystemUiScope.nativeSliderChild(view))
+            SystemUiVolumeContour.shareSliderBackdrop(root, view, backings)
         (binding.progress.invoke(owner) as? View)?.let { fill ->
-            SystemUiGlass.fill(fill, view, "miui_volume_color_accent")
             val group = fill.parent as? ViewGroup
             if (group != null && group.parent === root && id(root, "volume_column_view") === group &&
-                volumeClips[group]?.host?.get() !== view) volumeClips[group] = SystemUiFillClip(view)
+                panelPair(group, view)) {
+                if (volumeClips[group]?.host?.get() !== view) {
+                    volumeClips[group] = SystemUiFillClip(view)
+                    group.invalidate()
+                }
+                if (grouped) SystemUiVolumeContour.bindProgress(root, view, group)
+            }
+            SystemUiGlass.fill(fill, view, "miui_volume_color_accent")
         }
     }
 
@@ -103,7 +113,7 @@ internal object SystemUiPanels {
             id(button, "timer_seekbar")?.takeIf { it is SeekBar }?.let { timer ->
                 SystemUiGlass.surface(timer, secondary = embedded, controlColors = colors)
                 val group = timer.parent as? ViewGroup
-                if (group != null && (embedded == true || embedded == false && SystemUiMaterial.livePopup)) {
+                if (group != null && embedded != null) {
                     // The standalone animator fades and scales this exact layout. A
                     // translucent offscreen layer starves its lens of the window below.
                     if (embedded == false && id(button, "timer_layout") === group) bindFade(group)
@@ -125,6 +135,68 @@ internal object SystemUiPanels {
         val identifier = root.resources.getIdentifier(name, "id", "miui.systemui.plugin")
         return if (identifier != 0) root.findViewById(identifier) else null
     }
+    // Both XMLs have a single card background beside the interactive content.
+    // Reject lookalike nested tracks and duplicate ids on a rebuilt theme.
+    private fun panelPair(background: View, content: View?): Boolean {
+        val parent = background.parent as? ViewGroup ?: return false
+        if (content == null || content.parent !== parent || content.id == background.id ||
+            content.id == View.NO_ID || background.id == View.NO_ID || parent.childCount !in 2..16) return false
+        for (index in 0 until parent.childCount) {
+            val child = parent.getChildAt(index)
+            if (child.id == background.id && child !== background || child.id == content.id && child !== content)
+                return false
+        }
+        return true
+    }
+
+    private fun brightnessPanel(background: View): Boolean {
+        val root = background.parent as? ViewGroup ?: return false
+        if (id(root, "brightness_panel_bg") !== background) return false
+        if (!panelPair(background, id(root, "toggle_slider"))) {
+            SystemUiGlass.diagnostic("brightness panel: ambiguous background or slider")
+            return false
+        }
+        SystemUiWindowBlur.anchor(root, SystemUiScope.Mode.SHADE, background)
+        return true
+    }
+
+    /** Debug probe using unrelated, anonymous view types and generated ids. */
+    fun verifySliderPanels(context: Context): Int {
+        val panel = object : android.widget.FrameLayout(context) {}
+        val content = object : android.widget.FrameLayout(context) { init { id = View.generateViewId() } }
+        val background = object : View(context) { init { id = View.generateViewId() } }
+        val track = View(context)
+        content.addView(track)
+        panel.addView(background)
+        panel.addView(content)
+        check(panelPair(background, content))
+        check(!panelPair(background, track))
+        val duplicate = View(context).also { it.id = background.id }
+        panel.addView(duplicate)
+        check(!panelPair(background, content))
+        panel.removeView(duplicate)
+        // A normal shade scope (e.g. a brightness window) has no detail owner.
+        SystemUiWindowBlur.anchor(panel, SystemUiScope.Mode.SHADE)
+        check(!SystemUiScope.nativeSliderChild(track))
+        SystemUiWindowBlur.anchor(panel, SystemUiScope.Mode.SHADE, background)
+        check(!SystemUiScope.nativeSliderChild(background))
+        check(SystemUiScope.nativeSliderChild(track))
+        background.visibility = View.GONE
+        check(SystemUiScope.nativeSliderChild(track))
+        SystemUiWindowBlur.anchor(panel, SystemUiScope.Mode.POPUP, background)
+        check(!SystemUiScope.nativeSliderChild(track))
+        background.visibility = View.VISIBLE
+        check(SystemUiScope.nativeSliderChild(track))
+        check(!SystemUiScope.nativeSliderChild(background))
+        panel.removeView(background)
+        panel.addView(duplicate)
+        SystemUiWindowBlur.anchor(panel, SystemUiScope.Mode.SHADE, duplicate)
+        check(!SystemUiScope.nativeSliderChild(duplicate))
+        check(SystemUiScope.nativeSliderChild(track))
+        content.removeView(track)
+        check(!SystemUiScope.nativeSliderChild(track))
+        return 13
+    }
     private fun install(label: String, block: () -> Unit) {
         runCatching(block).onSuccess { SystemUiGlass.diagnostic("$label surface contracts installed") }
             .onFailure { SystemUiGlass.diagnostic("$label surface contract: ${it.javaClass.simpleName}: ${it.message}") }
@@ -142,6 +214,18 @@ internal object SystemUiPanels {
                     SystemUiMemberContract.unique(contract, "getContent", ViewGroup::class.java))
             }.onFailure { SystemUiGlass.diagnostic("expanded media geometry contract: ${it.message}") }.getOrNull()
             val background = SystemUiMemberContract.unique(type, "getContentBg", View::class.java)
+            install("brightness detail owner") {
+                val controller = loader.loadClass("miui.systemui.controlcenter.panel.secondary.brightness.BrightnessPanelController")
+                require(type.isAssignableFrom(controller))
+                val create = SystemUiMemberContract.unique(controller, "onCreate", Void.TYPE)
+                handles.add(XposedBridge.hookMethod(create, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        // Bind before child controllers can publish their initial
+                        // icon, blend palette, progress and transition states.
+                        (background.invoke(p.thisObject) as? View)?.let { brightnessPanel(it) }
+                    }
+                }))
+            }
             val corner = SystemUiMemberContract.unique(type, "getContentBgRadius", Float::class.javaPrimitiveType)
             val update = SystemUiMemberContract.unique(type, "updateContentBg", Void.TYPE, Boolean::class.javaPrimitiveType)
                 .apply { isAccessible = true }
@@ -151,8 +235,7 @@ internal object SystemUiPanels {
                     if (p.hasThrowable()) return
                     val view = background.invoke(p.thisObject) as? View ?: return
                     val group = view.parent as? ViewGroup
-                    val isBrightness = group != null && id(group, "brightness_panel_bg") === view &&
-                        id(group, "toggle_slider")?.parent === group
+                    val isBrightness = brightnessPanel(view)
                     // The full player animates its own background radius from the source card
                     // to the native detail-panel radius. Keep the entire transition unscaled.
                     val isMedia = media != null && group != null && media.type.isInstance(p.thisObject) &&
@@ -192,7 +275,10 @@ internal object SystemUiPanels {
             fun bindScope(owner: Any) {
                 val view = panel.get(owner) as? View ?: return
                 val mode = if (embedded.getBoolean(owner)) SystemUiScope.Mode.SHADE else SystemUiScope.Mode.POPUP
-                SystemUiWindowBlur.anchor(view, mode)
+                val frame = id(view, "blur_frame")
+                val valid = mode == SystemUiScope.Mode.POPUP || frame != null && panelPair(frame, id(view, "volume_dialog"))
+                if (!valid) SystemUiGlass.diagnostic("volume detail: ambiguous background or dialog")
+                SystemUiWindowBlur.anchor(view, mode, frame.takeIf { valid })
             }
             val resources = Class.forName("com.android.systemui.miui.volume.MiuiVolumeDialogRes", false, loader)
             val corner = SystemUiMemberContract.unique(resources, "getBgRadius", Int::class.javaPrimitiveType, Context::class.java)
@@ -206,7 +292,7 @@ internal object SystemUiPanels {
                 // The transparent three-dot image is inside the column, not a surface.
                 for (name in listOf("blur_frame", "miui_super_volume_collapsed_bg")) {
                     id(view, name)?.let { target ->
-                        if (name == "blur_frame" && (inCenter || SystemUiMaterial.livePopup)) {
+                        if (name == "blur_frame") {
                             val frame = target.parent as? ViewGroup
                             if (frame != null && id(frame, "volume_dialog")?.parent === frame)
                                 SystemUiVolumeContour.bind(frame, target, target)
@@ -221,7 +307,7 @@ internal object SystemUiPanels {
                 // o3_miui_volume_ringer_bg_blur is transparent; it must stay transparent.
                 val models = getColumns.invoke(owner) as? List<*> ?: return
                 require(models.size <= 16) { "Native volume column bound exceeded" }
-                val colors = if (inCenter) panelColors.current() else null
+                val colors = if (inCenter && !SystemUiScope.nativeSliderChild(view)) panelColors.current() else null
                 models.filterNotNull().forEach { require(temp.type.isInstance(it)); column(it, inCenter, colors) }
                 temp.get(owner)?.let { column(it, inCenter, colors) }
                 ringer(view, inCenter, colors)
@@ -244,7 +330,18 @@ internal object SystemUiPanels {
                 Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
             handles.add(XposedBridge.hookMethod(update, object : XC_MethodHook() {
                 override fun afterHookedMethod(p: MethodHookParam) {
-                    if (!embedded.getBoolean(p.thisObject) && !SystemUiMaterial.livePopup) SystemUiGlass.nativeAnimationFrame()
+                    if (p.hasThrowable() || embedded.getBoolean(p.thisObject)) return
+                    configChanged()
+                    // The pager can retain a hidden page and reuse its old native
+                    // display lists when expanded, even at unchanged volume.
+                    volumeClips.forEach { (group, clip) ->
+                        val track = clip.host.get()
+                        if (track != null && group.parent === track.parent && group.isAttachedToWindow &&
+                            SystemUiWindowBlur.scope(group) == SystemUiScope.Mode.POPUP) group.invalidate()
+                    }
+                    SystemUiSliderColor.refreshVolume()
+                    if (!SystemUiMaterial.livePopup && SystemUiGlass.config?.controlsVolume == true)
+                        SystemUiGlass.nativeAnimationFrame()
                 }
             }))
         }
@@ -261,9 +358,9 @@ internal object SystemUiPanels {
                 val normal = ordinary.invoke(owner) as? View ?: return
                 require(layer !== normal && layer.parent === normal.parent && layer.parent is ViewGroup)
                 require(layer.resources.getResourceEntryName(layer.id) == "bionics_progress_bg")
-                // Keep both native animation targets, with one module material
-                // while they cover the same part of the slider.
-                val colors = panelColors.current()
+                // Keep both native animation targets for the radius spring.
+                val native = SystemUiScope.nativeSliderChild(normal)
+                val colors = if (native) null else panelColors.current()
                 SystemUiGlass.slider(layer, radius = radius(owner, corner), nativeDecoration = true, secondary = true,
                     controlColors = colors)
                 SystemUiGlass.slider(normal, radius = radius(owner, corner), secondary = true, controlColors = colors)
@@ -274,11 +371,11 @@ internal object SystemUiPanels {
                 SystemUiGlass.preferControllerRadius(normal)
                 SystemUiGlass.bindSliderContainer(normal, group)
                 SystemUiVolumeContour.bind(group, normal, normal, layer)
-                SystemUiGlass.fill(fill, normal, "toggle_slider_detail_progress_color")
+                SystemUiGlass.fill(fill, normal, if (native) null else "toggle_slider_detail_progress_color")
                 (icon.invoke(owner) as? ImageView)?.takeIf { it.parent === group }
                     ?.let(SystemUiControlBlend::preserveIndicator)
-                SystemUiGlass.bindBrightnessFill(normal, fill, true)
-                SystemUiVolumeContour.shareSliderBackdrop(group, normal, listOf(layer), drawBefore = fill)
+                SystemUiGlass.bindBrightnessFill(normal, fill, !native)
+                if (!native) SystemUiVolumeContour.shareSliderBackdrop(group, normal, listOf(layer), drawBefore = fill)
             }
             for (semantic in listOf("applyMaterialBackground", "updateTransitionLayer", "updateBlendBlur")) {
                 val method = if (semantic == "applyMaterialBackground") SystemUiMemberContract.unique(type, semantic, Void.TYPE)
@@ -302,6 +399,10 @@ internal object SystemUiPanels {
                     if (p.hasThrowable()) return
                     val owner = p.args[0] as? ViewGroup ?: return
                     val image = target.invoke(owner) as? ImageView ?: return
+                    if (SystemUiScope.nativeSliderChild(image)) {
+                        SystemUiGlass.surface(image)
+                        return
+                    }
                     val current = getState.invoke(p.args[1]) ?: return
                     SystemUiGlass.detailButton(image, panelColors.current(), state.getInt(current) == 2, tileIcon = true)
                 }
@@ -322,9 +423,9 @@ internal object SystemUiPanels {
                 // Record the fill boundary inside this group's own display list.
                 // A parent canvas clip is not a reliable boundary for reordered Z children.
                 val grouped = track != null && SystemUiVolumeContour.hostOf(track) != null
-                if (clip == null || track == null || group.parent !== track.parent || config?.enabled != true ||
-                    (!grouped && (SystemUiGlass.isNativeSdfMorph(track) ||
-                    !config.systemUiGlasmioCurve && SystemUiGlass.cornerSmoothing(track, config) != SystemUiGlass.SLIDER_CURVE))) return@intercept chain.proceed()
+                if (clip == null || track == null || group.parent !== track.parent || config == null ||
+                    !SystemUiGlass.controls(SystemUiGlass.modeFor(track), config) ||
+                    (!grouped && SystemUiGlass.isNativeSdfMorph(track))) return@intercept chain.proceed()
                 val canvas = chain.args[0] as Canvas
                 val original = getRadius.invoke(group) as Int
                 val save = canvas.save()
@@ -357,7 +458,7 @@ internal object SystemUiPanels {
                 Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
             handles.add(XposedBridge.hookMethod(initialize, object : XC_MethodHook() {
                 override fun afterHookedMethod(p: MethodHookParam) {
-                    column(p.thisObject)
+                    if (!p.hasThrowable()) column(p.thisObject, inflationParent = p.args[1] as? ViewGroup)
                 }
             }))
         }

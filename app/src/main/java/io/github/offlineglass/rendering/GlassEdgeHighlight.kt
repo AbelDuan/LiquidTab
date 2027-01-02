@@ -171,7 +171,7 @@ internal class NativeGlassEdge(private val animatedContour: Boolean = false) {
         }.getOrNull()?.apply {
             setColorUniform("strokeColor", Color.WHITE)
             setFloatUniform("strokeAlphaMul", .12f)
-            setFloatUniform("lightDir1", -.7071068f, -.7071068f, -.05f)
+            setFloatUniform("lightDir1", 0f, -1f, -.05f)
             setFloatUniform("lightDir2", 0f, .19611613f, -.9805807f)
             for (suffix in listOf("1", "2")) setColorUniform("lightColor$suffix", Color.WHITE)
             setFloatUniform("lightIntensity1", 1f)

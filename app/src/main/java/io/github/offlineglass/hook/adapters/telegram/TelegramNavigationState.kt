@@ -24,6 +24,8 @@ internal class TelegramNavigationState(private val host: GlassHostLayout) : AppN
     override fun resolveAutoDarkMode(host: View): Boolean? =
         navigationColors?.let { android.graphics.Color.luminance(it.panel) < .4f }
     private var nextProbe = 0L
+    private var probeRow = java.lang.ref.WeakReference<ViewGroup>(null)
+    private var probeBackground = java.lang.ref.WeakReference<android.graphics.drawable.Drawable>(null)
     override val glasmioTabLabels get() = lastLabels
     private var lastLabels = emptyList<String>()
     private var waitingFor = -1
@@ -39,8 +41,16 @@ internal class TelegramNavigationState(private val host: GlassHostLayout) : AppN
             if (it.binding.current(source) && it.palette.current()) return it.binding
             release()
         }
+        val row = source.getChildAt(0) as? ViewGroup
+        if (source.width <= 0 || source.height <= 0 || !source.isShown ||
+            row == null || row.width <= 0 || row.height <= 0 || row.childCount !in 4..6) {
+            nextProbe = 0L
+            return null
+        }
         val now = SystemClock.uptimeMillis()
-        if (now < nextProbe) return null
+        if (now < nextProbe && probeRow.get() === row && probeBackground.get() === row.background) return null
+        if (probeRow.get() !== row) probeRow = java.lang.ref.WeakReference(row)
+        if (probeBackground.get() !== row.background) probeBackground = java.lang.ref.WeakReference(row.background)
         nextProbe = now + 250L
         val binding = TelegramTabs.resolve(source) ?: return null
         val palette = TelegramPalette.bind(binding.row)
@@ -126,6 +136,7 @@ internal class TelegramNavigationState(private val host: GlassHostLayout) : AppN
     }
 
     private fun cancelHold() {
+        if (held == null) return
         host.removeCallbacks(longPress)
         held = null
     }

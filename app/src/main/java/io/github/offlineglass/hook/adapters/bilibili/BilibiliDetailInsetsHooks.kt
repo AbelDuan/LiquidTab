@@ -86,6 +86,26 @@ internal object BilibiliDetailInsetsHooks {
     }
 
     private fun windowed(root: View): Boolean = owners[root]?.get()?.let(BilibiliDetailWindowMode::windowed) == true
+    // A comment editor owns a separate input window. Focus can return to
+    // the video before the editor's last IME inset has been withdrawn.
+    private val editorHandoffs = WeakHashMap<View, Long>()
+    private fun detailInsets(root: View, incoming: WindowInsets): WindowInsets {
+        val previous = focusedInsets[root]
+        if (!root.hasWindowFocus()) return previous ?: withoutOverlayIme(incoming)
+        val ime = WindowInsets.Type.ime()
+        val deadline = editorHandoffs[root]
+        if (deadline != null) {
+            if (android.os.SystemClock.uptimeMillis() < deadline && previous != null &&
+                !previous.isVisible(ime) && (incoming.isVisible(ime) || incoming.getInsets(ime).bottom > 0) &&
+                root.findFocus()?.onCheckIsTextEditor() != true) {
+                return withoutOverlayIme(incoming)
+            }
+            editorHandoffs.remove(root)
+        }
+        focusedInsets[root] = incoming
+        return incoming
+    }
+
     private fun validateInsets(root: View): Boolean {
         val config = root.resources.configuration
         val key = insetGeometry.getOrPut(root) { Geometry(root) }
@@ -152,8 +172,7 @@ internal object BilibiliDetailInsetsHooks {
                         param.args[0] = withoutNavigationBottom(incoming)
                         return
                     }
-                    if (root.hasWindowFocus()) focusedInsets[root] = incoming
-                    else param.args[0] = focusedInsets[root] ?: withoutOverlayIme(incoming)
+                    param.args[0] = detailInsets(root, incoming)
                 }
             })
         }
@@ -166,10 +185,7 @@ internal object BilibiliDetailInsetsHooks {
                 val original = param.result as? WindowInsets ?: return
                 val root = view.rootView
                 if (!validateInsets(root)) return
-                val stable = if (root.hasWindowFocus()) {
-                    focusedInsets[root] = original
-                    original
-                } else focusedInsets[root] ?: withoutOverlayIme(original)
+                val stable = detailInsets(root, original)
                 param.result = if (nativeCommentViewport?.invoke(view) == true || isCommentViewport(view))
                     withoutNavigationBottom(stable) else stable
             }
@@ -211,6 +227,10 @@ internal object BilibiliDetailInsetsHooks {
                     "com.bilibili.ship.theseus.detail.UnitedBizDetailsActivity") return
                 if (param.args.firstOrNull() == false) return
                 val decor = activity.window.decorView
+                if (targetPackage == "tv.danmaku.bili" && param.args.firstOrNull() == true &&
+                    focusedInsets[decor]?.isVisible(WindowInsets.Type.ime()) == false) {
+                    editorHandoffs[decor] = android.os.SystemClock.uptimeMillis() + 320L
+                }
                 owners[decor] = WeakReference(activity)
                 BilibiliDetailWindowMode.invalidate(activity)
                 val first = detailWindows.put(decor, true) != true

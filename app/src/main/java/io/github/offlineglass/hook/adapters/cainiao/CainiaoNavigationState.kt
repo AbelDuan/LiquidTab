@@ -11,7 +11,18 @@ import java.util.WeakHashMap
 internal class CainiaoNavigationState(private val glassHost: GlassHostLayout) : AppNavigationState {
     private val removedPadding = WeakHashMap<View, Int>()
     private var heights: Set<Int>? = null
-    private var pageContainer: java.lang.ref.WeakReference<ViewGroup>? = null
+    private class WindowChild(val name: String) {
+        var view: View? = null
+        var missing = false
+    }
+    private val pageContainer = WindowChild("above_tab_container")
+    private val tabDivider = WindowChild("navigation_tab_view_divider")
+    private var window: View? = null
+    private var observer: android.view.ViewTreeObserver? = null
+    private val layoutChanged = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+        pageContainer.missing = false
+        tabDivider.missing = false
+    }
     private var lastSurfaceMode: Boolean? = null
     @Volatile private var motionUntil = 0L
     private var lastUiAnimating = false
@@ -87,11 +98,36 @@ internal class CainiaoNavigationState(private val glassHost: GlassHostLayout) : 
 
     override fun resolveBackdropScene(host: View): View? = contentContainer(host)
 
-    private fun contentContainer(host: View): ViewGroup? =
-        pageContainer?.get()?.takeIf { it.isAttachedToWindow && it.rootView === host.rootView }
-            ?: (host.rootView.findNamedView("above_tab_container") as? ViewGroup)?.also {
-                pageContainer = java.lang.ref.WeakReference(it)
-            }
+    private fun contentContainer(host: View): ViewGroup? = child(host.rootView, pageContainer) as? ViewGroup
+
+    fun divider(root: View): View? = child(root, tabDivider)
+
+    private fun child(root: View, slot: WindowChild): View? {
+        if (window !== root || observer?.isAlive != true) {
+            releaseWindow()
+            window = root
+            observer = root.viewTreeObserver.also { it.addOnGlobalLayoutListener(layoutChanged) }
+        }
+        slot.view?.let { if (it.isAttachedToWindow && it.rootView === root) return it }
+        // A missing divider is a legitimate layout. Retry on layout, never on an idle frame.
+        if (slot.missing) return null
+        val found = root.findNamedView(slot.name)
+        slot.view = found
+        slot.missing = found == null
+        return found
+    }
+
+    private fun releaseWindow() {
+        observer?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(layoutChanged)
+        observer = null
+        window = null
+        pageContainer.view = null
+        tabDivider.view = null
+        pageContainer.missing = false
+        tabDivider.missing = false
+    }
+
+    override fun onHostDetached() = releaseWindow()
 
     override fun onHostFrame(host: View) {
         updateBackdropRendererMode(glassHost)
@@ -121,7 +157,7 @@ internal class CainiaoNavigationState(private val glassHost: GlassHostLayout) : 
         }
         removedPadding.clear()
         heights = null
-        pageContainer = null
+        releaseWindow()
         lastSurfaceMode = null
         motionUntil = 0L
         lastUiAnimating = false

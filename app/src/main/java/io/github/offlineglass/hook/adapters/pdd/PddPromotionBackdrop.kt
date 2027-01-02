@@ -41,9 +41,10 @@ internal class PddPromotionBackdrop {
             nextProbeAt = 0L
         }
         val current = source
-        if (current?.let { it.isAttachedToWindow && it.isShown &&
+        if (current?.let { it.isAttachedToWindow && it.isShown && belongsTo(it, content) &&
                 it.layerType == View.LAYER_TYPE_HARDWARE } == true
         ) return
+        if (current != null) nextProbeAt = 0L
         releaseSource()
         val now = SystemClock.uptimeMillis()
         if (now < nextProbeAt) return
@@ -53,6 +54,7 @@ internal class PddPromotionBackdrop {
             if (!reportedMissingSource && content.width > 0 && content.height > 0) {
                 reportedMissingSource = true
                 Log.w("LiquidTabPdd", "Promotion content has no unique full-size WebView")
+                host.postInvalidateDelayed(250L)
             }
             return
         }
@@ -63,11 +65,16 @@ internal class PddPromotionBackdrop {
         source = web
         ownsLayer = web.layerType == View.LAYER_TYPE_NONE
         if (ownsLayer) web.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        val callback = Runnable {
+        lateinit var callback: Runnable
+        callback = Runnable {
             host.post {
-                if (source !== web || observer !== tree) return@post
+                if (commit !== callback || source !== web || observer !== tree) return@post
                 observer = null
                 commit = null
+                if (!web.isShown || !belongsTo(web, content)) {
+                    releaseSource()
+                    return@post
+                }
                 if (!web.isAttachedToWindow || web.layerType != View.LAYER_TYPE_HARDWARE ||
                     host.retainedBackdropNodeForAdapter(web) == null
                 ) {
@@ -78,6 +85,7 @@ internal class PddPromotionBackdrop {
                 }
                 ready = true
                 host.restoreOpticalSceneForAdapter()
+                host.onGlasmioTextureFrame()
                 Log.i("LiquidTabPdd", "Promotion hardware layer ready: ${web.width}x${web.height}, liquid=${host.config.liquidGlassEnabled}")
             }
         }
@@ -109,6 +117,16 @@ internal class PddPromotionBackdrop {
         releaseSource(sceneReplaced)
         host = null
         content = null
+        reportedMissingSource = false
+    }
+
+    private fun belongsTo(web: View, content: View): Boolean {
+        var view = web
+        repeat(48) {
+            if (view === content) return true
+            view = view.parent as? View ?: return false
+        }
+        return false
     }
 
     private fun releaseSource(sceneReplaced: Boolean = false) {

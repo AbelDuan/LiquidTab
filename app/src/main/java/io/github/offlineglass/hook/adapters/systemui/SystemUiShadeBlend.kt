@@ -25,7 +25,7 @@ internal object SystemUiShadeBlend {
     private var replaying = false
 
     fun percent(config: GlassConfig?) =
-        config?.takeIf { it.enabled && it.usesShadeLiquidGlass }?.systemUiShadeBackgroundBlendPercent ?: 100
+        config?.takeIf { it.rendersShadeGlass }?.systemUiShadeBackgroundBlendPercent ?: 100
 
     fun strength(native: Float, percent: Int) = if (percent == 100) native else native * (percent / 100f)
 

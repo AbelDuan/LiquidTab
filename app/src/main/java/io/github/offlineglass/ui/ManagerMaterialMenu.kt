@@ -17,6 +17,9 @@ import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import io.github.offlineglass.config.GestureHintMode
+import io.github.offlineglass.config.GlassConfig
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -69,21 +72,33 @@ internal fun managerMaterialShape(): BottomBarSquircleShape {
 }
 
 @Composable
+internal fun GestureHintModeRow(settings: ManagerSettings, config: GlassConfig, ink: Color,
+    save: (GlassConfig) -> Unit) {
+    val current = rememberUpdatedState(config)
+    val commit = rememberUpdatedState(save)
+    ManagerMaterialSettingsRow(settings, ink, selectMaterial = { index ->
+        commit.value(current.value.copy(gestureHintMode = GestureHintMode.entries[index]))
+    }, items = remember { GestureHintMode.entries.map { it.label } },
+        selected = config.gestureHintMode.ordinal, summary = config.gestureHintMode.label, title = "显示状态")
+}
+
+@Composable
 internal fun ManagerMaterialSettingsRow(
     settings: ManagerSettings, ink: Color, selectMaterial: (Int) -> Unit,
     items: List<String> = managerMaterialItems,
     selected: Int = settings.managerMaterialIndex,
     summary: String = "选择模块与适配应用的玻璃材质。",
+    title: String = "材质",
 ) {
     val choose: (Int) -> Unit = { if (it in items.indices && it != selected) selectMaterial(it) }
     if (LocalDemoScene.current != null) {
-        DemoChoice("材质", items, selected, choose)
+        DemoChoice(title, items, selected, choose)
         return
     }
     if (settings.solidBarEnabled || !settings.liquidGlassEnabled) {
         WindowDropdownPreference(
             modifier = Modifier.fillMaxWidth(),
-            title = managerText("材质"),
+            title = managerText(title),
             summary = managerText(summary),
             items = items.map { managerText(it) },
             selectedIndex = selected,
@@ -109,8 +124,8 @@ internal fun ManagerMaterialSettingsRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            ManagerMaterialText("材质", color = ink, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-            ManagerMaterialText(summary, color = ink.copy(alpha = .65f), fontSize = 13.sp)
+            ManagerMaterialText(title, color = ink, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+            if (summary != items.getOrNull(selected)) ManagerMaterialText(summary, color = ink.copy(alpha = .65f), fontSize = 13.sp)
         }
         ManagerMaterialText(
             items.getOrNull(selected) ?: "无模糊",
@@ -261,7 +276,7 @@ private enum class ShortcutOption(val label: String) {
     OFF("关闭"), SEARCH("搜索"), PUBLISH("发布"), CAMERA("拍照"), CREATE("创作"),
 }
 
-internal val shortcutMenuTargets = setOf("xianyu", "zhihu", "tieba", "youtube", "wechat")
+internal val shortcutMenuTargets = setOf("xianyu", "zhihu", "tieba", "youtube", "wechat", "reddit")
 
 @Composable
 internal fun ManagerShortcutMenu(
@@ -271,9 +286,28 @@ internal fun ManagerShortcutMenu(
     actions: UiActions,
     content: @Composable (selected: String, openMenu: () -> Unit) -> Unit,
 ) {
+    if (target.key == "reddit") {
+        val labels = entryLabels(target.key, settings)
+        val create = redditCreateIndex(labels)
+        val items = listOf("关闭", "创建")
+        val selected = if (config.detachedPublish && create != null &&
+            config.hiddenMask and (1 shl create) == 0) 1 else 0
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val unavailable = "请先打开 Reddit 首页以同步底栏页面"
+        ManagerAnchoredPopup(settings = settings, items = items, selectedIndex = selected,
+            choiceTitle = "独立快捷键", onSelect = { index ->
+                when {
+                    index == 0 -> actions.setAppConfig(target.packageName, config.copy(detachedPublish = false))
+                    create == null -> android.widget.Toast.makeText(context, unavailable, android.widget.Toast.LENGTH_SHORT).show()
+                    else -> actions.setAppConfig(target.packageName, config.copy(
+                        detachedPublish = true, hiddenMask = config.hiddenMask and (1 shl create).inv()))
+                }
+            }) { openMenu -> content(items[selected], openMenu) }
+        return
+    }
     if (target.key == "wechat") {
-        val items = listOf("无", "返回顶部")
-        val selected = if (config.wechatDetachedFoldButton) 1 else 0
+        val items = listOf("无", "折叠置顶聊天", "搜索", "更多功能按钮", "返回顶部")
+        val selected = io.github.offlineglass.config.WeChatShortcut.validated(config.wechatShortcut)
         ManagerAnchoredPopup(
             settings = settings,
             items = items,
@@ -281,7 +315,7 @@ internal fun ManagerShortcutMenu(
             choiceTitle = "独立快捷键",
             onSelect = { index ->
                 if (index != selected) {
-                    actions.setAppConfig(target.packageName, config.copy(wechatDetachedFoldButton = index == 1))
+                    actions.setAppConfig(target.packageName, config.copy(wechatShortcut = index))
                 }
             },
         ) { openMenu -> content(items[selected], openMenu) }
@@ -357,4 +391,20 @@ internal fun ManagerShortcutMenu(
             }
         },
     ) { openMenu -> content(selected.label, openMenu) }
+}
+
+private val shadeMaterials = listOf("液态玻璃", "原生材质")
+
+@Composable
+internal fun ShadeMaterialMenu(
+    settings: ManagerSettings,
+    config: io.github.offlineglass.config.GlassConfig,
+    save: (io.github.offlineglass.config.GlassConfig) -> Unit,
+    row: @Composable (String, () -> Unit) -> Unit,
+) {
+    val selected = if (config.usesShadeLiquidGlass) 0 else 1
+    ManagerAnchoredPopup(settings, shadeMaterials, selectedIndex = selected, choiceTitle = "材质",
+        onSelect = { index ->
+            if (index != selected) save(config.copy(systemUiShadeEnabled = index == 0, systemUiShadeSoftGlass = index != 0))
+        }) { open -> row(shadeMaterials[selected], open) }
 }

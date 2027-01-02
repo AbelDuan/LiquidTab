@@ -15,6 +15,7 @@ internal class MeituanMainSceneSelector(private val binding: MeituanMainBinding)
     private var scene: View? = null
     var samplingRoot: View? = null
         private set
+    private val pending = ArrayDeque<View>()
     private var structure = Long.MIN_VALUE
     private fun structureKey(container: ViewGroup): Long {
         var key = container.width.toLong() * 31 + container.height
@@ -74,24 +75,28 @@ internal class MeituanMainSceneSelector(private val binding: MeituanMainBinding)
             owner === candidateRoot && content.isShown && content.width > 0 && content.height > 0
         } ?: candidateRoot
         samplingRoot = root
-        val stack = ArrayDeque<View>()
+        val stack = pending
         stack += root
         var visited = 0
-        while (stack.isNotEmpty() && visited++ < 2000) {
-            val view = stack.removeLast()
-            if (view.visibility != View.VISIBLE || view.alpha <= .001f) continue
-            if (view is android.view.SurfaceView || view is android.view.TextureView || view is android.webkit.WebView) {
-                scene = null
-                return null
+        try {
+            while (stack.isNotEmpty() && visited++ < 2000) {
+                val view = stack.removeLast()
+                if (view.visibility != View.VISIBLE || view.alpha <= .001f) continue
+                if (view is android.view.SurfaceView || view is android.view.TextureView || view is android.webkit.WebView) {
+                    scene = null
+                    return null
+                }
+                if (view is ViewGroup) {
+                    // A larger subtree cannot finish within the original visit budget.
+                    if (view.childCount > 2000 - visited - stack.size) { scene = null; return null }
+                    for (i in 0 until view.childCount) stack += view.getChildAt(i)
+                }
             }
-            if (view is ViewGroup) for (i in 0 until view.childCount) stack += view.getChildAt(i)
+            scene = root.takeIf { stack.isEmpty() }
+            return scene
+        } finally {
+            stack.clear()
         }
-        scene = root.takeIf { stack.isEmpty() }
-        // Keep Android's existing child RenderNodes. A forced full-page
-        // hardware layer is invalidated by every destination/scroll update,
-        // rasterizing a screen-sized texture before sampling a narrow lens.
-        // Clip the live nodes directly instead; optics and resolution remain.
-        return scene
     }
 
     fun detach() {

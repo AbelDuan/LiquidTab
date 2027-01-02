@@ -25,17 +25,19 @@ fun ManagerRoot(settings: ManagerSettings, actions: UiActions) {
     androidx.compose.runtime.SideEffect {
         managerHighlightTransparency.floatValue = settings.glass.highlightTransparency
     }
-    androidx.compose.runtime.LaunchedEffect(settings.glass.liquidViscosity,
-        settings.glass.flowHorizontalStrength, settings.glass.flowVerticalStrength) {
-        io.github.offlineglass.rendering.LiquidMotion.configure(postureView,
-            settings.glass.flowHorizontalStrength, settings.glass.flowVerticalStrength)
-        io.github.offlineglass.rendering.PostureCompose.viscosity = settings.glass.liquidViscosity
-        io.github.offlineglass.rendering.PostureCompose.update()
-    }
-    androidx.compose.runtime.DisposableEffect(postureView, settings.liquidGlassEnabled, settings.solidBarEnabled, settings.glass.postureEffectsEnabled) {
-        io.github.offlineglass.rendering.PostureCompose.view = java.lang.ref.WeakReference(postureView)
-        io.github.offlineglass.rendering.PostureGlass.track(postureView, settings.liquidGlassEnabled && !settings.solidBarEnabled && settings.glass.postureEffectsEnabled)
-        onDispose { io.github.offlineglass.rendering.PostureGlass.track(postureView, false); io.github.offlineglass.rendering.PostureCompose.reset() }
+    if (settings.liquidGlassEnabled && !settings.solidBarEnabled && !settings.glass.glassmioEnabled && settings.glass.postureEffectsEnabled) {
+        androidx.compose.runtime.LaunchedEffect(settings.glass.liquidViscosity,
+            settings.glass.flowHorizontalStrength, settings.glass.flowVerticalStrength) {
+            io.github.offlineglass.rendering.LiquidMotion.configure(postureView,
+                settings.glass.flowHorizontalStrength, settings.glass.flowVerticalStrength)
+            io.github.offlineglass.rendering.PostureCompose.viscosity = settings.glass.liquidViscosity
+            io.github.offlineglass.rendering.PostureCompose.update()
+        }
+        androidx.compose.runtime.DisposableEffect(postureView, settings.liquidGlassEnabled, settings.solidBarEnabled, settings.glass.postureEffectsEnabled) {
+            io.github.offlineglass.rendering.PostureCompose.view = java.lang.ref.WeakReference(postureView)
+            io.github.offlineglass.rendering.PostureGlass.track(postureView, settings.liquidGlassEnabled && !settings.solidBarEnabled && settings.glass.postureEffectsEnabled)
+            onDispose { io.github.offlineglass.rendering.PostureGlass.track(postureView, false); io.github.offlineglass.rendering.PostureCompose.reset() }
+        }
     }
     WarmAppIcons(settings.installedPackages)
     var selectedPageName by rememberSaveable { mutableStateOf(ManagerPage.HOME.name) }
@@ -54,27 +56,22 @@ fun ManagerRoot(settings: ManagerSettings, actions: UiActions) {
         }
     } else null
     val sliderGestures = androidx.compose.runtime.remember { ManagerSliderGesture() }
-    val outlineToolbar = remember { mutableStateOf<OutlineToolbar?>(null) }
-    val controlCenterStackPage = remember { mutableStateOf<String?>(null) }
     CompositionLocalProvider(LocalManagerSliderGesture provides sliderGestures,
-        LocalControlCenterStackPage provides controlCenterStackPage,
-        LocalOutlineToolbar provides outlineToolbar,
         LocalManagerControlPrimary provides (if (settings.uiMode == UiMode.MATERIAL) androidx.compose.material3.MaterialTheme.colorScheme.primary
             else top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.primary),
         LocalManagerLanguage provides settings.language,
         LocalIosStyle provides settings.iosStyle,
         LocalIosAccentColor provides controlAccent,
         LocalIosDark provides dark, LocalIosSmoothing provides settings.glass.cornerSmoothing) {
-    val rootBackdrop = rememberLayerBackdrop()
-    val alertScene = rememberManagerGlasmioScene(Color.Transparent)
     var alertMounted by remember { mutableStateOf(false) }
     var popupMenu by androidx.compose.runtime.remember { mutableStateOf<ManagerPopupMenu?>(null) }
     var confirmation by remember { mutableStateOf<ManagerConfirmation?>(null) }
     var frostConfirmation by rememberSaveable { mutableStateOf(false) }
-    val settingsActions = actions.copy(setFrostedGlassEnabled = { enabled ->
-        if (enabled && settings.glass.blurRadius == 0f) frostConfirmation = true
+    val blurIsZero = settings.glass.blurRadius == 0f
+    val settingsActions = remember(actions, blurIsZero) { actions.copy(setFrostedGlassEnabled = { enabled ->
+        if (enabled && blurIsZero) frostConfirmation = true
         else actions.setFrostedGlassEnabled(enabled)
-    })
+    }) }
     val notice = rememberRootPermissionNotice()
     val alert = confirmation?.let { request ->
         ManagerAlert(request.title, request.body,
@@ -95,10 +92,12 @@ fun ManagerRoot(settings: ManagerSettings, actions: UiActions) {
                 }
             })
     } else notice.takeIf { popupMenu == null }
+    val rootBackdrop = if (popupMenu != null) rememberLayerBackdrop() else null
+    val alertScene = if (alert != null || alertMounted) rememberManagerGlasmioScene(Color.Transparent) else null
     Box(Modifier.fillMaxSize()) {
     Box(Modifier.fillMaxSize()
-        .then(if (alert != null || alertMounted) Modifier.managerGlasmioSource(alertScene) else Modifier)
-        .then(if (popupMenu != null && !settings.solidBarEnabled) Modifier.layerBackdrop(rootBackdrop) else Modifier)) {
+        .then(if (alertScene != null) Modifier.managerGlasmioSource(alertScene) else Modifier)
+        .then(if (rootBackdrop != null && !settings.solidBarEnabled) Modifier.layerBackdrop(rootBackdrop) else Modifier)) {
         CompositionLocalProvider(LocalOpenManagerPopupMenu provides { popupMenu = it }, LocalManagerConfirmation provides { confirmation = it }) {
             when (settings.uiMode) {
                 UiMode.MATERIAL -> MaterialManager(settings, selectedPage, onSelected, settingsActions)
@@ -106,10 +105,10 @@ fun ManagerRoot(settings: ManagerSettings, actions: UiActions) {
             }
         }
     }
-    popupMenu?.let { menu ->
+    if (rootBackdrop != null) popupMenu?.let { menu ->
         ManagerGlassPopupMenu(settings, rootBackdrop, menu, dark, onDismiss = { popupMenu = null })
     }
-    ManagerGlassDialog(alertScene, alert) { alertMounted = it }
+    if (alertScene != null) ManagerGlassDialog(alertScene, alert) { alertMounted = it }
     }
     }
 }

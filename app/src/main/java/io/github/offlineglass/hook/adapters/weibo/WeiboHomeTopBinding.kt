@@ -22,8 +22,17 @@ internal object WeiboHomeTopBinding {
         private set
     data class Binding(val row: ViewGroup, val tabs: List<TextView>, val left: View,
                        val reward: View, val publish: View) {
-        fun valid() = row.isAttachedToWindow && WeiboHomeTopPolicy.channels(tabs.map { it.text.toString().trim() }) && tabs.all { it.isAttachedToWindow } &&
-            listOf(left, reward, publish).all { it.isAttachedToWindow }
+        private val labels = mutableListOf("", "")
+        fun valid(): Boolean {
+            if (!row.isAttachedToWindow || tabs.size != 2 || !left.isAttachedToWindow ||
+                !reward.isAttachedToWindow || !publish.isAttachedToWindow) return false
+            for (i in tabs.indices) {
+                val tab = tabs[i]
+                if (!tab.isAttachedToWindow) return false
+                labels[i] = tab.text.toString().trim()
+            }
+            return WeiboHomeTopPolicy.channels(labels)
+        }
         fun selection(): Int {
             fun score(v: TextView): Float = (if (v.isSelected || v.isActivated || (v.parent as? View)?.isSelected == true) 1000f else 0f) +
                 (if (v.typeface?.isBold == true) 100f else 0f) + v.textSize

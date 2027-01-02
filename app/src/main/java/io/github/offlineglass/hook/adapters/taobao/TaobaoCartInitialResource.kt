@@ -174,9 +174,12 @@ internal object TaobaoCartInitialResource {
             runCatching{dispatch(root,"__publish","ready")}
     }
     fun owns(root:ViewGroup):Boolean=synchronized(roots){roots[root]?.active==true}
-    private fun record(root:ViewGroup,state:String){runCatching {
+    private fun record(root:ViewGroup,state:String) {
+        if (!android.util.Log.isLoggable("LiquidTabCart", android.util.Log.DEBUG)) return
+        runCatching {
         val folder=root.context.getExternalFilesDir(null)?:return
         java.io.File(folder,"liquidtab-cart-initial-resource.json").writeText(JSONObject().put("state",state)
             .put("pid",android.os.Process.myPid()).put("updatedAt",System.currentTimeMillis()).toString())
-    }}
+        }
+    }
 }

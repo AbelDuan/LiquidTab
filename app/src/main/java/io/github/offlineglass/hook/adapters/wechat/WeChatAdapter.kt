@@ -14,6 +14,10 @@ import io.github.offlineglass.targets.TargetSpec
 /** The navigation scanner and the page hooks share the live WeChat UI process. */
 internal object WeChatAdapter : TargetAdapter {
     override val key = "wechat"
+    override fun acceptPushedConfig(config: io.github.offlineglass.config.GlassConfig): Boolean {
+        WeChatSubscriptionBar.onMaterialChanged()
+        return false // HookConfigReader owns the committed snapshot.
+    }
     override val glasmioTabLabels get() = targetSpec.entryLabels
     override val supportsNativeEnglishLocale = true
     override val allowRenderNodeRefresh = true
@@ -30,7 +34,7 @@ internal object WeChatAdapter : TargetAdapter {
     override val sourceParentVisibilityOnly = true
     override val sourceSwapGraceMs = 1_200L
     override val nativeNavigationDrawsInSourceSpace = true
-    override val glasmioHostArtwork = true
+    override val glasmioAdapterArtwork = true
     override val foregroundNavigationOverSelection = true
     // Inset tap geometry is not compatible with this artwork pipeline yet.
     override val foregroundUsesRenderedSelectionOutline = true
@@ -122,6 +126,7 @@ internal object WeChatAdapter : TargetAdapter {
             "chat payment bubble corners" to { WeChatMessageBubbleCorners.installPayments(loader) },
             "chat tailed bubble corners" to { WeChatMessageBubbleCorners.installTailed(loader) },
             "status gradient" to { WeChatStatusGradientSurface.install(loader) },
+            "launcher action menu" to { WeChatLauncherActions.install(loader) },
             "chat toolbar gradient" to { WeChatChatToolbarGradient.install(loader) },
             "taskbar title" to { WeChatTaskbarTitleGuard.install(loader) },
             "moments top gradient" to { WeChatMomentsTopGradient.install(loader) },

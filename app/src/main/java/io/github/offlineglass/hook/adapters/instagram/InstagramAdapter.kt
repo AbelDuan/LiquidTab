@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.instagram
 
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.view.View
 import android.view.ViewGroup
 import io.github.offlineglass.hook.NavigationCandidate
@@ -57,9 +59,11 @@ internal object InstagramAdapter : TargetAdapter {
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastSelectionClearAt < 250L) return
         lastSelectionClearAt = now
-        val navigation = navigationRef?.get() ?: return
+        val requested = navigationRef ?: return
         host.postDelayed({
-            val current = navigationRef?.get() ?: return@postDelayed
+            if (navigationRef !== requested || !host.isAttachedToWindow) return@postDelayed
+            val current = requested.get() ?: return@postDelayed
+            if (!current.isAttachedToWindow || current.rootView !== host.rootView) return@postDelayed
             runCatching { suppressNativeBottomChrome(current) }
         }, 150L)
     }
@@ -94,26 +98,27 @@ internal object InstagramAdapter : TargetAdapter {
     }
 
     override fun suppressNativeBottomChrome(navigation: ViewGroup) {
-        navigationRef = java.lang.ref.WeakReference(navigation)
+        if (navigationRef?.get() !== navigation) navigationRef = java.lang.ref.WeakReference(navigation)
         // IG 的 UI 框架会在自身布局 pass 里把 tab_bar 的 alpha 恢复为 1，
         // 导致原生图标与玻璃行的投影图标同时显示；每次 suppress 都重新
         // 压制（美团 TitleIndicator 同款问题：install 时的 alpha=0 不会被
         // 再次断言，必须逐 pass enforce）。
         if (navigation.alpha != 0f) navigation.alpha = 0f
-        navigation.background = null
+        if (navigation.background != null) navigation.background = null
         clearTabSelectionSurfaces(navigation)
         val parent = navigation.parent as? ViewGroup ?: return
-        parent.background = null
+        if (parent.background != null) parent.background = null
         // tab_bar 的兄弟节点 tab_bar_shadow 是 1px 分隔线，位于玻璃底栏上沿
         // 之上，采样后会留下横条鬼影，需隐藏。
         for (index in 0 until parent.childCount) {
             val child = parent.getChildAt(index)
-            if (child === navigation) continue
+            if (child === navigation || child.id == View.NO_ID ||
+                (child.visibility == View.GONE && child.background == null)) continue
             val idName = runCatching { navigation.resources.getResourceEntryName(child.id) }
                 .getOrNull().orEmpty()
             if (idName.contains("shadow", ignoreCase = true)) {
-                child.visibility = View.GONE
-                child.background = null
+                if (child.visibility != View.GONE) child.visibility = View.GONE
+                if (child.background != null) child.background = null
             }
         }
         extendFeedUnderGlassBar(navigation)
@@ -193,24 +198,28 @@ internal object InstagramAdapter : TargetAdapter {
     private fun clearTabSelectionSurfaces(navigation: ViewGroup) {
         for (index in 0 until navigation.childCount) {
             val item = navigation.getChildAt(index)
-            val stack = ArrayDeque<Pair<View, Int>>()
-            stack += item to 0
-            while (stack.isNotEmpty()) {
-                val (view, depth) = stack.removeLast()
-                val isContainerSurface = view is ViewGroup ||
-                    (view !is android.widget.ImageView && view !is android.widget.TextView &&
-                        view.width >= item.width * 0.55f && view.height >= item.height * 0.45f)
-                if (isContainerSurface) {
-                    view.background = android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
-                    view.backgroundTintList = null
-                    view.foreground = null
-                    view.stateListAnimator = null
-                }
-                if (view is ViewGroup && depth < 5) {
-                    for (childIndex in 0 until view.childCount) {
-                        stack += view.getChildAt(childIndex) to (depth + 1)
-                    }
-                }
+            clearSlotSurface(item, item.width * 0.55f, item.height * 0.45f, 0)
+        }
+    }
+
+    private fun clearSlotSurface(view: View, minWidth: Float, minHeight: Float, depth: Int) {
+        if (view is ViewGroup ||
+            (view !is android.widget.ImageView && view !is android.widget.TextView &&
+                view.width >= minWidth && view.height >= minHeight)) {
+            // Replacing even a transparent drawable invalidates the native row.
+            // Custom subclasses can still draw ink, so only reuse a plain fill.
+            val fill = view.background
+            if (fill !is ColorDrawable || fill.javaClass !== ColorDrawable::class.java ||
+                fill.color != Color.TRANSPARENT || fill.colorFilter != null) {
+                view.background = ColorDrawable(Color.TRANSPARENT)
+            }
+            if (view.backgroundTintList != null) view.backgroundTintList = null
+            if (view.foreground != null) view.foreground = null
+            if (view.stateListAnimator != null) view.stateListAnimator = null
+        }
+        if (view is ViewGroup && depth < 5) {
+            for (index in view.childCount - 1 downTo 0) {
+                clearSlotSurface(view.getChildAt(index), minWidth, minHeight, depth + 1)
             }
         }
     }

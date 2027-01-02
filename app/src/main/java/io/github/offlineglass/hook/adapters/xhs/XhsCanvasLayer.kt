@@ -55,8 +55,25 @@ internal class XhsCanvasLayer(private val owner: ViewGroup) :
         return true
     }
 
+    private var refreshing = 0
+    private var notifiedChild: View? = null
+    private var notifiedTarget: View? = null
+    fun beginRefresh() { refreshing++ }
+    fun endRefresh() {
+        if (--refreshing == 0) {
+            notifiedChild = null
+            notifiedTarget = null
+        }
+    }
+
     override fun onDescendantInvalidated(child: View, target: View) {
-        // The display list belongs to the native plate, not to the overlay.
+        // Never coalesce across callbacks, layout passes, targets or paints.
+        // Descendant dirty flags below this boundary have already been set.
+        if (refreshing != 0 && mounted && !painting) {
+            if (notifiedChild === child && notifiedTarget === target) return
+            notifiedChild = child
+            notifiedTarget = target
+        }
         if (mounted && !painting) owner.invalidate()
         super.onDescendantInvalidated(child, target)
     }
@@ -64,7 +81,13 @@ internal class XhsCanvasLayer(private val owner: ViewGroup) :
     override fun dispatchDraw(canvas: Canvas) = Unit
 
     fun paintInto(canvas: Canvas) {
-        if (!mounted || painting || width == 0 || height == 0) return
+        if (!mounted || painting) return
+        // The owner can receive its first layout after mount, inside pre-draw.
+        // Only recover a missing initial size here. Resizes stay in onPreDraw.
+        if (width == 0 || height == 0) {
+            fitOwner()
+            if (width == 0 || height == 0) return
+        }
         val save = canvas.save()
         painting = true
         try {

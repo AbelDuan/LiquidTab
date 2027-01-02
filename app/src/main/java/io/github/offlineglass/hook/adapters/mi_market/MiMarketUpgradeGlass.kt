@@ -137,6 +137,14 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
     private val progressInk = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = progressShader }
     private var motionUntil = 0L
     private val views = HashMap<String, java.lang.ref.WeakReference<View>>()
+    private val ownerRef = java.lang.ref.WeakReference(this)
+    private val ids = HashMap<String, Int>()
+    private val missing = HashSet<String>()
+    private var retryMissingAt = 0L
+    private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+        missing.clear()
+        header.onNativeLayout()
+    }
     private var listRoot: View? = null
     private var feed: ViewGroup? = null
     private var safeFeed: View? = null
@@ -148,18 +156,25 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
     private var dirty = true
     private var disposing = false
     private var geometryEpoch = 0L
-    private var geometryKey = ""
+    private val geometry = Rect()
     private val copyBarrier = MiMarketFrameBarrier()
     private val handler = Handler(Looper.getMainLooper())
-    private fun id(name: String) = activity.resources.getIdentifier(name, "id", "com.xiaomi.market")
+    private fun id(name: String) = ids[name] ?: activity.resources.getIdentifier(name, "id", "com.xiaomi.market")
+        .also { if (it != 0) ids[name] = it }
     private fun find(name: String): View? {
         views[name]?.get()?.takeIf { it.isAttachedToWindow }?.let { return it }
+        if (name in missing) return null
         return id(name).takeIf { it != 0 }?.let { root.findViewById<View>(it) }?.also {
             views[name] = java.lang.ref.WeakReference(it)
+        } ?: run {
+            if (missing.isEmpty()) retryMissingAt = android.os.SystemClock.uptimeMillis() + 250L
+            missing.add(name)
+            null
         }
     }
     private fun attach() {
         root.viewTreeObserver.addOnPreDrawListener(this)
+        root.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
         root.viewTreeObserver.addOnScrollChangedListener(this)
         root.addOnAttachStateChangeListener(this)
     }
@@ -173,7 +188,7 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
     private fun clearBackground(view: View?) {
         view ?: return
         if (!backgrounds.containsKey(view)) backgrounds[view] = view.background
-        materialOwners[view] = java.lang.ref.WeakReference(this)
+        if (materialOwners[view] !== ownerRef) materialOwners[view] = ownerRef
         if (view.background != null) view.background = null
     }
 
@@ -190,6 +205,7 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
         val config = panel?.config ?: HookConfigReader.read(activity, "com.xiaomi.market")
         if (!config.enabled) { footerVisible = false; restore(); panel?.visibility = View.GONE; return true }
         if (root.width <= 0 || root.height <= 0) return true
+        if (missing.isNotEmpty() && android.os.SystemClock.uptimeMillis() >= retryMissingAt) missing.clear()
         val progress = find("update_all_progress")
         val button = find("update_all_button")
         // The controller owns update_all_panel (mNoUpdateHideView). Its outer
@@ -223,7 +239,8 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
         if (rebound) { ready = false; dirty = true }
         // One physical-screen inset on all three exposed sides. Translate the
         // native hit target as well, rather than leaving an invisible old button.
-        for (view in listOfNotNull(button, progress)) {
+        for (index in 0..1) {
+            val view = (if (index == 0) button else progress) ?: continue
             val params = view.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
             if (!oldParams.containsKey(view)) oldParams[view] = copyParams(params)
             val width = (root.width - gap*2).coerceAtLeast(1)
@@ -231,9 +248,7 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
                 if (params.height != buttonHeight && view is ProgressBar) {
                     // Market caches its text baseline after the first draw.
                     // Recompute it for the new native control height.
-                    runCatching { view.javaClass.getDeclaredField("normalTextY").apply {
-                        isAccessible = true
-                    }.setFloat(view, -1f) }
+                    runCatching { member(view, "normalTextY")?.setFloat(view, -1f) }
                 }
                 params.width = width; params.height = buttonHeight; params.leftMargin = 0; params.rightMargin = 0
                 view.layoutParams = params
@@ -260,9 +275,10 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
             clearFooterDecoration(footerShell)
         }
         clearBackground(button); clearBackground(progress)
-        for (view in listOfNotNull(button, progress)) {
+        for (index in 0..1) {
+            val view = (if (index == 0) button else progress) ?: continue
             if (!alphas.containsKey(view)) alphas[view] = view.alpha
-            sourceOwners[view] = java.lang.ref.WeakReference(this)
+            if (sourceOwners[view] !== ownerRef) sourceOwners[view] = ownerRef
             if (view.alpha != 0f) view.alpha = 0f
         }
         (progress as? ProgressBar)?.let {
@@ -281,9 +297,8 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
         val x = gap
         val y = root.height - gap - buttonHeight
         val width = (root.width - gap*2).coerceAtLeast(1)
-        val newGeometry = "$x:$y:$width:$buttonHeight"
-        if (geometryKey != newGeometry) {
-            geometryKey = newGeometry
+        if (geometry.left != x || geometry.top != y || geometry.width() != width || geometry.height() != buttonHeight) {
+            geometry.set(x, y, x + width, y + buttonHeight)
             geometryEpoch++
             copyBarrier.reset()
             dirty = true
@@ -323,7 +338,7 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
                 android.util.Log.w("LiquidTabMarketBinding", "Missing or ambiguous upgrade list child")
                 reportedListMismatch = true
             }
-            layoutOwners[frame] = java.lang.ref.WeakReference(this)
+            layoutOwners[frame] = ownerRef
         }
         val list = feed ?: return
         if (!frame.isShown) return
@@ -407,12 +422,15 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
         is android.widget.LinearLayout.LayoutParams -> android.widget.LinearLayout.LayoutParams(p)
         else -> ViewGroup.MarginLayoutParams(p)
     }
-    private val fields = HashMap<Pair<Class<*>, String>, java.lang.reflect.Field?>()
-    private fun field(view: View, name: String): Any? = runCatching {
-        fields.getOrPut(view.javaClass to name) {
-            runCatching { view.javaClass.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()
-        }?.get(view)
-    }.getOrNull()
+    private val fields = HashMap<Class<*>, MutableMap<String, java.lang.reflect.Field?>>()
+    private fun member(view: View, name: String): java.lang.reflect.Field? {
+        val type = view.javaClass
+        val members = fields.getOrPut(type) { HashMap() }
+        if (members.containsKey(name)) return members[name]
+        return runCatching { type.getDeclaredField(name).apply { isAccessible = true } }
+            .getOrNull().also { members[name] = it }
+    }
+    private fun field(view: View, name: String): Any? = runCatching { member(view, name)?.get(view) }.getOrNull()
     private fun nativeColor(view: View): Int {
         (field(view, "defaultColor") as? Int)?.let { return it }
         val original = backgrounds[view] ?: return 0xFF00A878.toInt()
@@ -603,6 +621,7 @@ internal class MiMarketUpgradeGlass private constructor(private val activity: Ac
     override fun onViewDetachedFromWindow(v: View) {
         disposing = true
         v.viewTreeObserver.removeOnPreDrawListener(this); v.removeOnAttachStateChangeListener(this)
+        v.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
         v.viewTreeObserver.removeOnScrollChangedListener(this)
         copyBarrier.reset()
         owners.remove(activity)

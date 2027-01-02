@@ -29,9 +29,9 @@ internal object DouyinAdapter : TargetAdapter {
         if (slots != 5 || height <= 0 || width <= height + 12f * density) return null
         if (!search && (!config.detachedPublish || config.hiddenMask and 4 != 0)) return null
         val action = if (search) DouyinTopBar.SEARCH_INDEX else 2
-        val indices = (0 until slots).filter { it != action && config.hiddenMask and (1 shl it) == 0 }
-        if (indices.isEmpty()) return null
         if (layoutWidth != width || layoutHeight != height || layoutDensity != density || layoutAction != action || layoutMask != config.hiddenMask || layoutCache == null) {
+            val indices = (0 until slots).filter { it != action && config.hiddenMask and (1 shl it) == 0 }
+            if (indices.isEmpty()) return null
             val gap = 12f * density
             val actionLeft = width - height.toFloat()
             layoutCache = io.github.offlineglass.hook.adapters.AdapterBarLayout(
@@ -63,9 +63,18 @@ internal object DouyinAdapter : TargetAdapter {
         DouyinPlayerTextureHooks.install(lpparam)
     }
     override val key = "douyin"
-    // The two artwork passes draw only bundled icons and paths. Badges and
-    // video are independent of the tab display lists.
-    override val staticGlasmioArtwork = true
+    override val observeWindowTouches = true
+    override fun onWindowTouch(host: View, event: android.view.MotionEvent) {
+        ((host as? io.github.offlineglass.hook.GlassHostLayout)?.appNavigationState as? DouyinNavigationState)
+            ?.observeSeek(event)
+    }
+    override fun beforeNavigationScan(activity: android.app.Activity) {
+        if (activity.javaClass.name.contains(".photos.detail.")) {
+            DouyinChatInsets.watch(activity)
+            DouyinPhotoPage.firstLayout(activity.window.decorView)
+        }
+    }
+    // Navigation state keys both artwork passes by the current native badges.
     override val glasmioTabLabels get() = targetSpec.entryLabels
     override fun pageFeedCollapseEnabled(config: io.github.offlineglass.config.GlassConfig) =
         config.feedScrollCollapse
@@ -81,10 +90,11 @@ internal object DouyinAdapter : TargetAdapter {
             }
         }
         val snapshot = io.github.offlineglass.hook.HookConfigReader.startupSnapshot(param.packageName) ?: return
-        runCatching {
-            java.io.File(context.getExternalFilesDir(null), "dy_startup_config_status.txt").writeText(
-                "time=${System.currentTimeMillis()} enabled=${snapshot.enabled} liquid=${snapshot.liquidGlassEnabled} " +
-                    "detached=${snapshot.detachedPublish} blur=${snapshot.blurRadius}\n")
+        val app = context.applicationContext ?: context
+        val report = "time=${System.currentTimeMillis()} enabled=${snapshot.enabled} liquid=${snapshot.liquidGlassEnabled} " +
+            "detached=${snapshot.detachedPublish} blur=${snapshot.blurRadius}\n"
+        io.github.offlineglass.hook.HookConfigReader.onStartupWorker {
+            app.getExternalFilesDir(null)?.resolve("dy_startup_config_status.txt")?.writeText(report)
         }
     }
     override val releaseOutlineClipping = true
@@ -117,13 +127,6 @@ internal object DouyinAdapter : TargetAdapter {
     override val sceneVisibilityAnimation = true
     override fun createNavigationState(context: android.content.Context): AppNavigationState =
         DouyinNavigationState(context)
-    override fun createNativeChromeController() = object : io.github.offlineglass.hook.adapters.AppNativeChromeController {
-        override fun update(host: View, source: ViewGroup?) {
-            source ?: return
-            suppressNativeBottomChrome(source)
-        }
-    }
-
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {
         val row = AdapterNavigationSearch.findFirst(root) { view ->
             AdapterNavigationSearch.resourceEntryName(view) == "root_view" &&

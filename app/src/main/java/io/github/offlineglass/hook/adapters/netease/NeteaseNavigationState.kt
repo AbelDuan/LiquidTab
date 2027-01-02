@@ -52,15 +52,18 @@ internal class NeteaseNavigationState(
     private var customWallpaperTheme = false
     private var wallpaperThemeGetter: java.lang.reflect.Method? = null
     private var wallpaperThemeInstance: Any? = null
+    private var checkedWallpaperAccess = false
 
     private fun hasCustomWallpaperTheme(): Boolean {
         val now = SystemClock.uptimeMillis()
         if (now - lastWallpaperThemeCheck < 480L) return customWallpaperTheme
         lastWallpaperThemeCheck = now
-        if (wallpaperThemeGetter == null) runCatching {
+        if (!checkedWallpaperAccess) runCatching {
+            checkedWallpaperAccess = true
             val router = Class.forName("com.netease.cloudmusic.theme.core.ResourceRouter", false, context.classLoader)
             wallpaperThemeInstance = router.getMethod("getInstance").invoke(null)
-            wallpaperThemeGetter = router.getMethod("isCustomBgTheme")
+            if (wallpaperThemeInstance == null) checkedWallpaperAccess = false
+            else wallpaperThemeGetter = router.getMethod("isCustomBgTheme")
         }
         customWallpaperTheme = runCatching {
             wallpaperThemeGetter?.invoke(wallpaperThemeInstance) == true
@@ -78,6 +81,10 @@ internal class NeteaseNavigationState(
         barHeightPx: Int,
         surfaceColor: () -> Int,
     ) {
+        if (!enabled) {
+            if (activeHost != null) onHostDetached()
+            return
+        }
         navigationHeightPx = barHeightPx
         (host as? GlassHostLayout)?.let {
             activeHost = it
@@ -85,7 +92,7 @@ internal class NeteaseNavigationState(
                 bind(source)
             }
             playerState.bind(it)
-            it.adjustNeteaseMiniPlayer()
+            it.adjustNeteaseMiniPlayer(source)
             it.suppressNativeNeteaseBottomChrome(source)
         }
     }
@@ -103,6 +110,7 @@ internal class NeteaseNavigationState(
 
     override fun beforeHostDraw(host: View, source: ViewGroup?): Boolean {
         val glassHost = host as? GlassHostLayout ?: return true
+        if (!glassHost.config.enabled) return false
         glassHost.suppressNativeNeteaseBottomChrome(source)
         return glassHost.neteaseRuntime.hasNavigationBar
     }
@@ -159,14 +167,10 @@ internal class NeteaseNavigationState(
 
     override fun resolveBackdropScene(host: View): View? {
         val glassHost = host as? GlassHostLayout ?: return null
+        val id = playerState.id(glassHost.resources, "mainActivityViewPager")
         glassHost.neteaseRuntime.miniPlayerScene?.takeIf {
-            it.isAttachedToWindow && it.isShown &&
-                runCatching { glassHost.resources.getResourceEntryName(it.id) }
-                    .getOrNull() == "mainActivityViewPager"
+            id != 0 && it.id == id && it.isAttachedToWindow && it.isShown && it.rootView === glassHost.rootView
         }?.let { return it }
-        val id = glassHost.resources.getIdentifier(
-            "mainActivityViewPager", "id", "com.netease.cloudmusic",
-        )
         return if (id != 0) glassHost.rootView.findViewById<View>(id)?.also {
             glassHost.neteaseRuntime.miniPlayerScene = it
         } else null
@@ -191,6 +195,11 @@ internal class NeteaseNavigationState(
         playerState.discLayout?.restore()
         playerState.discLayout = null
         activeHost?.removeCallbacks(playerState.homeIdleHideRunnable)
+        playerState.detach()
+        checkedWallpaperAccess = false
+        wallpaperThemeInstance = null
+        wallpaperThemeGetter = null
+        lastWallpaperThemeCheck = 0L
         activeHost = null
     }
 

@@ -175,6 +175,7 @@ internal object AssistantGlass {
             Class.forName("$PACKAGE.homepage.cell.view.DragLayer", false, loader)
                 .asSubclass(ViewGroup::class.java)
         }.getOrNull()
+        private var scrollerResources: WeakReference<Resources>? = null
         private var scrollerId = 0
         private val remoteSupports = remote.method("supportWidgetBackgroundBlur", Boolean::class.javaPrimitiveType!!)
         private val remoteNeeds = remote.method("needBackgroundBlur", Boolean::class.javaPrimitiveType!!)
@@ -193,7 +194,11 @@ internal object AssistantGlass {
 
         fun isSharedBackdrop(view: View): Boolean {
             if (sharedBackdrop?.isInstance(view) != true || !inOverlay(view)) return false
-            if (scrollerId == 0) scrollerId = view.resources.getIdentifier("scroller", "id", PACKAGE)
+            val resources = view.resources
+            if (scrollerResources?.get() !== resources) {
+                scrollerId = resources.getIdentifier("scroller", "id", PACKAGE)
+                scrollerResources = WeakReference(resources)
+            }
             return scrollerId != 0 && view.id == scrollerId
         }
 

@@ -7,7 +7,7 @@ inline bool decode_metadata(const home_engine::Elf& elf, std::vector<unsigned ch
  const auto* debug=elf.named(".gnu_debugdata");
  if(!debug||!elf.bytes(debug->offset,debug->size))return false;
  // XZ_SINGLE reuses the bounded output as history for large dictionaries.
- unpacked.resize(16*1024*1024);xz_crc32_init();xz_crc64_init();
+ unpacked.resize(16*1024*1024);init_xz();
  auto* decoder=xz_dec_init(XZ_SINGLE,0);if(!decoder)return false;
  xz_buf b{};b.in=elf.at(debug->offset);b.in_size=debug->size;b.out=unpacked.data();b.out_size=unpacked.size();
  const auto result=xz_dec_run(decoder,&b);xz_dec_end(decoder);
@@ -261,6 +261,10 @@ class Resolver {
   std::vector<unsigned char>unpacked;
   if(!decode_metadata(elf,unpacked))return reject("Dock semantic decode rejected");
   home_engine::Elf metadata;if(!metadata.open(unpacked))return reject("Dock semantic ELF rejected");
+  return prepare_image(elf,metadata);
+ }
+ bool prepare_image(const home_engine::Elf& elf,const home_engine::Elf& metadata){
+  contract={};error.clear();
   const char*height="GridController.hotSeatsHeight",*config="GridController.currentConfig",*background="HotseatLayerGetxController.backgroundLayout";
   const char*dock_height="HotSeatsConstants2.hotSeatsHeight",*dock_config="HotSeatsConstants2._dockGridConfig";
   const char*margin="GridController.hotSeatsMarginBottom",*indicator="GridController.workspaceIndicatorMarginBottom";

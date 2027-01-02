@@ -19,8 +19,9 @@ internal fun BackdropEffectScope.managerLens(
     chromaticAberration: Float = 0f,
     insetIndicator: ManagerInsetIndicatorShape? = null,
     postureBlend: Float = 1f,
+    refractionScale: Float = managerRefractionScale,
 ) {
-    val amount = refractionAmount * managerRefractionScale
+    val amount = refractionAmount * refractionScale
     if (!isRuntimeShaderSupported() || refractionHeight <= 0f || amount <= 0f) return
     val lensPadding = maxOf(refractionAmount, amount)
     if (padding < lensPadding) padding = lensPadding

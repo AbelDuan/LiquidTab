@@ -77,7 +77,7 @@ internal object SystemUiMediaCardArtwork {
             val onCreated = SystemUiMemberContract.unique(plugin, "onCreated", Void.TYPE)
             hooks += XposedBridge.hookMethod(setManager, object : XC_MethodHook() {
                 override fun afterHookedMethod(p: MethodHookParam) {
-                    if (!p.hasThrowable() && SystemUiGlass.config?.enabled == true) bind(p.args[0])
+                    if (!p.hasThrowable() && SystemUiGlass.config?.controlsShade == true) bind(p.args[0])
                 }
             })
             hooks += XposedBridge.hookMethod(onCreated, object : XC_MethodHook() {
@@ -97,7 +97,7 @@ internal object SystemUiMediaCardArtwork {
             // the getter keeps the original metadata and the two native animations intact.
             hooks += XposedBridge.hookMethod(getArt, object : XC_MethodHook() {
                 override fun afterHookedMethod(p: MethodHookParam) {
-                    if (p.hasThrowable() || SystemUiGlass.config?.enabled != true ||
+                    if (p.hasThrowable() || SystemUiGlass.config?.controlsShade != true ||
                         !Looper.getMainLooper().isCurrentThread || usable(p.result as? Bitmap)) return
                     runCatching { fallback(p.thisObject)?.let { p.result = it } }
                         .onFailure { SystemUiGlass.diagnostic("media artwork fallback: ${it.javaClass.simpleName}") }
@@ -117,7 +117,7 @@ internal object SystemUiMediaCardArtwork {
         }
 
         fun refresh() {
-            runCatching { bind(if (!destroyed && SystemUiGlass.config?.enabled == true) getManager.invoke(controllerInstance) else null) }
+            runCatching { bind(if (!destroyed && SystemUiGlass.config?.controlsShade == true) getManager.invoke(controllerInstance) else null) }
                 .onFailure { SystemUiGlass.diagnostic("media artwork manager: ${it.javaClass.simpleName}") }
         }
 
@@ -137,7 +137,7 @@ internal object SystemUiMediaCardArtwork {
                 val observer = Proxy.newProxyInstance(listenerType.classLoader, arrayOf(listenerType)) { proxy, method, args ->
                     when {
                         method == onArtLoaded -> {
-                            if (proxy === listener && SystemUiGlass.config?.enabled == true) {
+                            if (proxy === listener && SystemUiGlass.config?.controlsShade == true) {
                                 runCatching delivery@{
                                     val pkg = args?.get(0) as? String ?: return@delivery
                                     val drawable = args[1] as? Drawable

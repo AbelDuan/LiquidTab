@@ -1,5 +1,8 @@
 package io.github.offlineglass.hook.adapters.bilibili
 
+import io.github.offlineglass.hook.glasmio.CascadingPopup as BilibiliSearchMenu
+import io.github.offlineglass.hook.glasmio.CascadingPrograms as BilibiliMenuPrograms
+
 import android.app.Activity
 import android.graphics.*
 import android.graphics.drawable.Drawable
@@ -19,25 +22,24 @@ import io.github.offlineglass.hook.glasmio.statusStripHeight
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
-/** Domestic main search only. The app retains both text modes, IME, pager and tab strip. */
+/** Both editions share the main search layout. Each host owns its resources, settings and native actions. */
 internal object BilibiliSearchPage {
-    private const val PKG = "tv.danmaku.bili"
     private const val TAG = "LiquidTabSearch"
     private val sessions = WeakHashMap<Activity, Session>()
 
-    fun install() {
+    fun install(packageName: String) {
         for (name in listOf("onPostResume", "onStop", "onDestroy")) {
             XposedBridge.hookAllMethods(Activity::class.java, name, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val activity = param.thisObject as? Activity ?: return
-                    if (activity.packageName != PKG || !activity.javaClass.name.startsWith("com.bilibili.search")) return
+                    if (activity.packageName != packageName || !activity.javaClass.name.startsWith("com.bilibili.search")) return
                     when (name) {
                         "onDestroy" -> sessions.remove(activity)?.dispose()
                         "onStop" -> sessions[activity]?.stop()
                         else -> {
                             val session = sessions.getOrPut(activity) { Session(activity) }
-                            session.start(HookConfigReader.cachedSnapshot(PKG) ?: HookConfigReader.startupSnapshot(PKG))
-                            HookConfigReader.readFreshAsync(activity, PKG) {
+                            session.start(HookConfigReader.cachedSnapshot(packageName) ?: HookConfigReader.startupSnapshot(packageName))
+                            HookConfigReader.readFreshAsync(activity, packageName) {
                                 if (it != null && sessions[activity] === session) session.configure(it)
                             }
                         }
@@ -53,9 +55,9 @@ internal object BilibiliSearchPage {
         })
     }
 
-    fun configChanged(config: GlassConfig) {
+    fun configChanged(packageName: String, config: GlassConfig) {
         android.os.Handler(android.os.Looper.getMainLooper()).post {
-            sessions.values.toList().forEach { it.configure(config) }
+            sessions.values.toList().forEach { if (it.activity.packageName == packageName) it.configure(config) }
         }
     }
 
@@ -92,7 +94,7 @@ internal object BilibiliSearchPage {
         var dark = false
         private var failure = ""
         fun child(parent: ViewGroup, name: String): View? {
-            val id = ids.getOrPut(name) { host.resources.getIdentifier(name, "id", PKG) }
+            val id = ids.getOrPut(name) { host.resources.getIdentifier(name, "id", activity.packageName) }
             if (id == 0 || parent.childCount > 32) return null
             var match: View? = null
             for (i in 0 until parent.childCount) {
@@ -148,6 +150,7 @@ internal object BilibiliSearchPage {
         }
 
         override fun onPreDraw(): Boolean {
+            input?.ensureContrast()
             feed?.let {
                 if (it.prepare()) {
                     input?.redraw()
@@ -163,15 +166,18 @@ internal object BilibiliSearchPage {
                 val page = child(host, "ogv_layout") as? ViewGroup ?: return
                 val row = child(page, "search_input_layout") as? LinearLayout ?: return
                 val container = child(page, "content_container") as? ViewGroup ?: return
-                if (input?.row !== row) {
-                    val back = child(row, "iv_back_arrow") as? ImageView
-                    val bar = child(row, "search_bar_input") as? LinearLayout
-                    val action = child(row, "action_search") as? TextView
-                    val query = bar?.let { child(it, "search_bar") } as? ViewGroup
-                    val icon = bar?.let { child(it, "search_icon") } as? ImageView
+                // A reused header can get new native actions without replacing the row.
+                val back = child(row, "iv_back_arrow") as? ImageView
+                val bar = child(row, "search_bar_input") as? LinearLayout
+                val action = child(row, "action_search") as? TextView
+                val query = bar?.let { child(it, "search_bar") } as? ViewGroup
+                val icon = bar?.let { child(it, "search_icon") } as? ImageView
+                val bound = input
+                if (bound == null || bound.row !== row || bound.back !== back || bound.bar !== bar ||
+                    bound.action !== action || bound.query !== query || bound.icon !== icon) {
+                    if (bound != null) clear()
                     if (bar == null || back == null || action == null || query == null || icon == null ||
                         !back.isClickable || !action.isClickable) return missing("Incomplete search input actions")
-                    clear()
                     input = Input(this, row, back, bar, query, icon, action)
                     Log.i(TAG, "Input bound")
                 }
@@ -209,7 +215,9 @@ internal object BilibiliSearchPage {
                     Log.i(TAG, "Categories bound")
                 }
                 category?.update()
-                if (feed?.pager !== pager || feed?.top !== top) {
+                val current = feed
+                if (current == null || current.pager !== pager || current.top !== top ||
+                    current.container !== container || current.result !== result || current.layout !== layout) {
                     close()
                     feed?.restore()
                     feed = Feed(this, header.row, container, result, layout, top, pager)
@@ -232,7 +240,7 @@ internal object BilibiliSearchPage {
             }
             if (groups != null && page.parent === host) {
                 val shown = runCatching {
-                    val popup = BilibiliSearchMenu(host, source.trigger)
+                    val popup = BilibiliSearchMenu(host, source.trigger, "筛选")
                     menu = popup
                     val pager = current?.takeIf { it.ready }?.pager
                     popup.show(page, pager, source.programs, dark, groups) { if (menu === popup) close() }
@@ -293,22 +301,36 @@ internal object BilibiliSearchPage {
     }
 
     private class Input(s: Session, row: LinearLayout, val back: ImageView, val bar: LinearLayout,
-                        query: ViewGroup, val icon: ImageView, val action: TextView) : Skin(s, row) {
+                        val query: ViewGroup, val icon: ImageView, val action: TextView) : Skin(s, row) {
         private fun text(root: View, name: String): TextView? =
             root.findViewById<View>(root.resources.getIdentifier(name, "id", row.context.packageName)) as? TextView
         private val fake = text(query, "search_fake_text")
         private val editor = text(query, "search_src_text")
         private val side = s.dp(13)
         private val size = s.dp(44)
+        private val gap = s.dp(11)
+        private val lightStatus = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+        private var originalStatus: Int? = null
+        private var appliedStatus = -1
+        private var backTint: ColorFilter? = null
+        private var iconTint: ColorFilter? = null
+        private var actionTint = 0
         private var night: Boolean? = null
         init {
             val darkBack = back.colorFilter
             val color = icon.colorFilter
             val actionColor = action.textColors
             save { back.colorFilter = darkBack; icon.colorFilter = color; action.setTextColor(actionColor) }
+            save {
+                originalStatus?.let { original ->
+                    val controller = row.windowInsetsController
+                    if (controller != null && controller.systemBarsAppearance and lightStatus == appliedStatus)
+                        controller.setSystemBarsAppearance(original, lightStatus)
+                }
+            }
             plate.artwork(back, bar, action)
             background(bar, null)
-            dimensions(back, size, size, left = side, right = s.dp(11))
+            dimensions(back, size, size, left = side, right = gap)
             padding(back, s.dp(11), s.dp(11), s.dp(11), s.dp(11))
             dimensions(bar, height = size)
             dimensions(icon, s.dp(18), s.dp(18), left = s.dp(11), right = s.dp(4))
@@ -323,14 +345,39 @@ internal object BilibiliSearchPage {
             return if (color == null) (row.resources.configuration.uiMode and 0x30) == 0x20
                 else Color.luminance(color) > .36f
         }
+        // Native result artwork can retint these controls after layout, even without
+        // a night-mode change. Only correct values that diverge from the glass palette.
+        fun ensureContrast() {
+            if (night != s.dark) {
+                night = s.dark
+                backTint = PorterDuffColorFilter(if (s.dark) 0xffabaeb4.toInt() else 0xff454650.toInt(), PorterDuff.Mode.SRC_IN)
+                iconTint = PorterDuffColorFilter(if (s.dark) Color.WHITE else 0xff42434a.toInt(), PorterDuff.Mode.SRC_IN)
+                actionTint = if (s.dark) 0xfffb7299.toInt() else 0xffed5581.toInt()
+            }
+            if (back.colorFilter !== backTint) back.colorFilter = backTint
+            if (icon.colorFilter !== iconTint) icon.colorFilter = iconTint
+            if (action.currentTextColor != actionTint) action.setTextColor(actionTint)
+            if (!row.hasWindowFocus()) return
+            val controller = row.windowInsetsController ?: return
+            val current = controller.systemBarsAppearance and lightStatus
+            val target = if (s.dark) 0 else lightStatus
+            if (current != target) {
+                if (current != appliedStatus) originalStatus = current
+                appliedStatus = target
+                controller.setSystemBarsAppearance(target, lightStatus)
+            }
+        }
         fun update() {
             ensurePlate()
             if (bar.background != null) bar.background = null
-            if (night != s.dark) {
-                night = s.dark
-                back.setColorFilter(if (s.dark) 0xffabaeb4.toInt() else 0xff454650.toInt())
-                icon.setColorFilter(if (s.dark) Color.WHITE else 0xff42434a.toInt())
-                action.setTextColor(if (s.dark) 0xfffb7299.toInt() else 0xffed5581.toInt())
+            // The host reapplies edge margins when reusing the search activity.
+            val start = back.layoutParams as ViewGroup.MarginLayoutParams
+            val end = action.layoutParams as ViewGroup.MarginLayoutParams
+            if (start.leftMargin != side || start.rightMargin != gap || end.rightMargin != side) {
+                start.leftMargin = side
+                start.rightMargin = gap
+                end.rightMargin = side
+                row.requestLayout()
             }
             plate.position(back.left, back.top, back.right, back.bottom,
                 bar.left, back.top, action.right, back.bottom)
@@ -458,18 +505,86 @@ internal object BilibiliSearchPage {
         private val fade = Paint()
         private val listId = s.host.resources.getIdentifier("recycler_view", "id", s.activity.packageName)
         private val pads = WeakHashMap<ViewGroup, Inset>()
+        private val nestedId = s.host.resources.getIdentifier("search_nested_container", "id", s.activity.packageName)
+        private val wordBars = WeakHashMap<ViewGroup, WordOffset>()
+
+        private class WordOffset(val y: Float, val z: Float) {
+            fun restore(bar: ViewGroup) {
+                bar.translationY = y
+                bar.translationZ = z
+            }
+        }
+
+        // The recommendations are a sibling of the scrolling branch. Moving
+        // the native AppBar keeps its horizontal gestures and nested scrolling.
+        private fun wordHeight(list: ViewGroup): Int {
+            if (nestedId == 0) return 0
+            var branch: View = list
+            repeat(6) {
+                val nested = branch.parent as? ViewGroup ?: return 0
+                if (nested.id == nestedId) {
+                    val bar = s.child(nested, "search_appBar") as? ViewGroup ?: return 0
+                    if (bar === branch) return 0
+                    val words = s.child(bar, "search_extra_list") as? ViewGroup
+                    if (words == null || words.visibility != View.VISIBLE || words.height <= 0 ||
+                        bar.visibility != View.VISIBLE || bar.height <= 0 || !hasWordContent(words)) {
+                        wordBars.remove(bar)?.restore(bar)
+                        return 0
+                    }
+                    val offset = wordBars.getOrPut(bar) { WordOffset(bar.translationY, bar.translationZ) }
+                    // Keep the native scroll offset in bar.top. Do not chase it
+                    // with a new window position on every collapse frame.
+                    val y = offset.y + extent
+                    val z = maxOf(offset.z, branch.z - bar.elevation + 1f)
+                    if (bar.translationY != y) bar.translationY = y
+                    if (bar.translationZ != z) bar.translationZ = z
+                    return words.height
+                }
+                if (nested === pager) return 0
+                branch = nested
+            }
+            return 0
+        }
+
+        // The horizontal RecyclerView is the only data-bearing direct child.
+        // Background, gradient and divider can all survive an empty query.
+        private val recyclerType = runCatching {
+            s.activity.classLoader.loadClass("androidx.recyclerview.widget.RecyclerView")
+        }.getOrNull()
+
+        private fun hasWordContent(words: ViewGroup): Boolean {
+            val type = recyclerType ?: return false
+            if (words.childCount > 16) return false
+            var found: ViewGroup? = null
+            for (i in 0 until words.childCount) {
+                val child = words.getChildAt(i) as? ViewGroup ?: continue
+                if (!type.isInstance(child)) continue
+                if (found != null) return false
+                found = child
+            }
+            val rail = found ?: return false
+            if (rail.visibility != View.VISIBLE || rail.height <= 0) return false
+            for (i in 0 until minOf(rail.childCount, 16)) {
+                val item = rail.getChildAt(i)
+                if (item.visibility == View.VISIBLE && item.width > 0 && item.height > 0) return true
+            }
+            return false
+        }
+
         private class Inset(val top: Int, val clip: Boolean) {
             var applied = 0
+            var measuredExtent = -1
+            var measuredWords = -1
             fun apply(v: ViewGroup, amount: Int) {
                 if (amount == applied && v.paddingTop == top + amount && !v.clipToPadding) return
                 val delta = amount - applied
-                val atStart = applied == 0 && v.childCount > 0 && !v.canScrollVertically(-1)
+                val atStart = v.childCount > 0 && !v.canScrollVertically(-1)
                 applied = amount
                 v.clipToPadding = false
                 v.setPadding(v.paddingLeft, top + amount, v.paddingRight, v.paddingBottom)
                 // A populated RecyclerView preserves its anchor when padding changes.
                 // Offset only the initial, unscrolled list, never a restored position.
-                if (atStart && delta > 0) v.scrollBy(0, -delta)
+                if (atStart && delta != 0) v.scrollBy(0, -delta)
             }
             fun restore(v: ViewGroup) {
                 if (v.paddingTop == top + applied) v.setPadding(v.paddingLeft, top, v.paddingRight, v.paddingBottom)
@@ -483,10 +598,25 @@ internal object BilibiliSearchPage {
             fun visit(parent: ViewGroup, depth: Int) {
                 if (depth > 6 || budget-- <= 0 || parent.visibility == View.GONE) return
                 if (parent.id == listId && listId != 0) {
-                    pads.getOrPut(parent) {
+                    val pad = pads.getOrPut(parent) {
                         source.observeList(parent)
                         Inset(parent.paddingTop, parent.clipToPadding)
-                    }.apply(parent, extent)
+                    }
+                    val words = wordHeight(parent)
+                    // Native list origin already includes the AppBar. Subtract
+                    // only its unused space. Re-evaluate when a query adds or
+                    // removes words, without following the scrolling offset.
+                    if (layout.top == margin - extent && top.top == 0 && parent.height > 0 &&
+                        (pad.measuredExtent != extent || pad.measuredWords != words) &&
+                        !parent.canScrollVertically(-1)) {
+                        parent.getLocationInWindow(pos)
+                        val origin = pos[1] + pad.top
+                        pad.apply(parent, (extent + words - origin).coerceIn(0, extent + words))
+                        pad.measuredExtent = extent
+                        pad.measuredWords = words
+                    } else if (pad.measuredExtent < 0) {
+                        pad.apply(parent, extent)
+                    }
                     return
                 }
                 if (parent is HorizontalScrollView || parent.childCount > 20) return
@@ -599,6 +729,8 @@ internal object BilibiliSearchPage {
             if (lineAlpha != null) line?.alpha = lineAlpha
             pads.forEach { (v, inset) -> inset.restore(v) }
             pads.clear()
+            wordBars.forEach { (bar, offset) -> offset.restore(bar) }
+            wordBars.clear()
             source.release()
             gradient.discardDisplayList()
             scene.discardDisplayList()

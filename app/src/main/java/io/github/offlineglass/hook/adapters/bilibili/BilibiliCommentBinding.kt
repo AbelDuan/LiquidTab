@@ -11,9 +11,14 @@ internal object BilibiliCommentBinding {
     var current: Binding? = null; private set
     var viewport: Class<*>? = null; private set
     private var prepared = false
+    private var app: Context? = null
+    fun reportGlassError(message: String) {
+        app?.let { writeHomeReport(it, "liquidtab-comment-glass-error.txt", message) }
+    }
     fun prepare(context: Context, loader: ClassLoader) {
         if (prepared) return
         prepared = true
+        app = context.applicationContext
         runCatching {
             val ref = BilibiliCommentIndex.resolve(context.applicationInfo.sourceDir,
                 java.io.File(context.codeCacheDir, "liquidtab-bilibili-comments-v2.properties").path)
@@ -52,10 +57,10 @@ internal object BilibiliCommentBinding {
                 viewport = host
             }.onFailure { XposedBridge.log("[LiquidTab/BilibiliCommentBinding] native clip retained: $it") }
             XposedBridge.log("[LiquidTab/BilibiliCommentBinding] verified input, color, buttons and list call graph")
-            context.getExternalFilesDir(null)?.resolve("liquidtab-comment-binding.txt")?.writeText(binding.toString())
+            writeHomeReport(context, "liquidtab-comment-binding.txt", binding.toString())
         }.onFailure {
             XposedBridge.log("[LiquidTab/BilibiliCommentBinding] capability mismatch: $it")
-            context.getExternalFilesDir(null)?.resolve("liquidtab-comment-binding.txt")?.writeText(it.stackTraceToString())
+            writeHomeReport(context, "liquidtab-comment-binding.txt", it.stackTraceToString())
         }
     }
 }

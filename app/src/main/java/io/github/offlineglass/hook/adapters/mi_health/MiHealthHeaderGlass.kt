@@ -49,18 +49,26 @@ internal class MiHealthHeaderGlass {
 
     fun update(main: GlassHostLayout, page: Int, controls: List<MiHealthHeaderAction>, scene: View?,
         mineBackdrop: ((GlassHostLayout) -> Unit)? = null) {
-        owner = WeakReference(main)
+        if (owner?.get() !== main) owner = WeakReference(main)
         val parent = main.rootView as? ViewGroup ?: return
-        if (root !== parent) { dispose(); owner = WeakReference(main); attach(parent) }
+        if (root !== parent) { dispose(); attach(parent) }
         val pageChanged = selectedPage != page
         selectedPage = page
         this.mineBackdrop = mineBackdrop
         val now = android.os.SystemClock.uptimeMillis()
-        if (pageChanged || controls.any { action -> buttons.none { it.target === action.view && it.page == page } } ||
+        if (pageChanged || controls.any { action -> buttons.none {
+                it.target === action.view && it.page == page && it.plus == action.plus &&
+                    it.scene === scene && it.config == main.config
+            } } ||
             now - lastBind >= 600L) {
             lastBind = now
-            val old = buttons.filter { !it.plus && !it.target.isAttachedToWindow }
-            old.forEach { it.restore(); overlay?.removeView(it.panel); buttons.remove(it) }
+            for (i in buttons.indices.reversed()) {
+                val button = buttons[i]
+                if (button.plus || button.target.isAttachedToWindow) continue
+                button.restore()
+                overlay?.removeView(button.panel)
+                buttons.removeAt(i)
+            }
             // Roles come from the verified fixed-header binding, not arbitrary screen positions.
             if (controls.isNotEmpty() && controls.all { it.view.isShown && it.view.width > 0 && it.view.height > 0 }) {
                 controls.forEach { action ->
@@ -72,12 +80,19 @@ internal class MiHealthHeaderGlass {
                     if (button.config != main.config) { button.config = main.config; button.panel.refreshAdapterDerivedConfig() }
                 }
             }
-            if (pageChanged) overlay?.postDelayed({ writeDiagnostics() }, 1500L)
+            if (pageChanged) scheduleDiagnostics(1500L)
         }
         updateGeometry()
     }
 
     private var lastDiagnostic = ""
+    private val diagnostics = Runnable { writeDiagnostics() }
+    private fun scheduleDiagnostics(delay: Long) {
+        if (!android.util.Log.isLoggable("MiHealthGlass", android.util.Log.DEBUG)) return
+        val layer = overlay ?: return
+        layer.removeCallbacks(diagnostics)
+        layer.postDelayed(diagnostics, delay)
+    }
     private fun writeDiagnostics() {
         val main = owner?.get() ?: return
         val text = buttons.filter { it.active() }.joinToString("\n") { it.diagnostics() }
@@ -199,7 +214,7 @@ internal class MiHealthHeaderGlass {
                     val delay = if (event.actionMasked == MotionEvent.ACTION_UP)
                         (downAt + 60L - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L) else 0L
                     panel.postDelayed({ if (generation == feedbackGeneration) feedback.animateTo(0f) }, delay)
-                    panel.postDelayed({ writeDiagnostics() }, delay + 600L)
+                    scheduleDiagnostics(delay + 600L)
                 }
             }
         }
@@ -263,7 +278,7 @@ internal class MiHealthHeaderGlass {
             override fun draw(canvas: Canvas, frame: AdapterNavigationFrame) {
                 if (!displayed() && !transitioning) return
                 frames++
-                if (frames == 1) panel.postDelayed({ writeDiagnostics() }, 100L)
+                if (frames == 1) scheduleDiagnostics(100L)
                 lightBounds.set(0f, 0f, frame.width.toFloat(), frame.height.toFloat())
                 lightPath.setBottomBarSquircle(lightBounds, frame.height / 2f, config.cornerSmoothing)
                 val lighting = canvas.save()
@@ -361,6 +376,7 @@ internal class MiHealthHeaderGlass {
     }
 
     fun dispose() {
+        overlay?.removeCallbacks(diagnostics)
         val listener = beforeDraw
         observer?.let { if (it.isAlive && listener != null) it.removeOnPreDrawListener(listener) }
         beforeDraw = null; observer = null

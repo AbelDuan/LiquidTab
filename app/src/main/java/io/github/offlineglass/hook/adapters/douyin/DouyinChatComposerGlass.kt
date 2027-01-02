@@ -134,7 +134,7 @@ internal class DouyinChatComposerGlass private constructor(
         } else {
             header?.let { top ->
                 top.close()
-                if (appliedFeed == null) list.clipToPadding = nativeClipToPadding
+                if (appliedFeed == null) setListClipping(nativeClipToPadding)
             }
             header = null
             headerLayoutChanged = true
@@ -163,7 +163,7 @@ internal class DouyinChatComposerGlass private constructor(
             restoreFeed()
             setFooterTranslation(nativeFooterY)
         }
-        if (header != null) list.clipToPadding = false
+        if (header != null) setListClipping(false)
 
         val material = panel ?: mount(config)
         val params = material.layoutParams as FrameLayout.LayoutParams
@@ -305,6 +305,11 @@ internal class DouyinChatComposerGlass private constructor(
         shell.layoutParams = next
     }
 
+    private fun setListClipping(enabled: Boolean) {
+        // RecyclerView requests layout even for a same-value write after its first layout.
+        if (list.clipToPadding != enabled) list.clipToPadding = enabled
+    }
+
     private fun extendFeed() {
         val current = feed.layoutParams as? LinearLayout.LayoutParams ?: return
         if (current !== appliedFeed) {
@@ -336,7 +341,7 @@ internal class DouyinChatComposerGlass private constructor(
         val bottom = (column.height - footer.y).roundToInt().coerceIn(0, height)
         appliedPadding = paddingBottom + bottom
         if (list.paddingBottom != appliedPadding) setPadding(list, appliedPadding)
-        list.clipToPadding = false
+        setListClipping(false)
         appliedFooterZ = maxOf(nativeFooterZ, feed.z + 1f - footer.elevation)
         if (footer.translationZ != appliedFooterZ) footer.translationZ = appliedFooterZ
     }
@@ -347,7 +352,7 @@ internal class DouyinChatComposerGlass private constructor(
         appliedFeed = null
         nativeFeed = null
         if (list.paddingBottom == appliedPadding) setPadding(list, paddingBottom)
-        list.clipToPadding = if (header != null) false else nativeClipToPadding
+        setListClipping(header == null && nativeClipToPadding)
         if (footer.translationZ == appliedFooterZ) footer.translationZ = nativeFooterZ
         refresh()
     }

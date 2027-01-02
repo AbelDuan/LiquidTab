@@ -1,26 +1,21 @@
 package io.github.offlineglass.hook.adapters.personalassistant
 
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.util.Log
-import android.view.Surface
 import android.view.View
+import io.github.offlineglass.config.DESKTOP_GLASMIO_CURVE_PERCENT
 import io.github.offlineglass.config.GlassConfig
-import io.github.offlineglass.hook.BloomTiltTracker
-import io.github.offlineglass.hook.setBottomBarSquircle
-import io.github.offlineglass.rendering.ContinuousControlOptics
-import io.github.offlineglass.rendering.GlassEdgeHighlight
+import io.github.offlineglass.hook.adapters.mi_home.DESKTOP_GLASMIO_OPTICS
+import io.github.offlineglass.hook.adapters.systemui.SYSTEM_UI_GLASMIO_LIGHT
 import io.github.offlineglass.rendering.NativeBackdropBlur
 import io.github.offlineglass.rendering.PostureGlass
 import io.github.offlineglass.rendering.setFloatUniformExact
 import kotlin.math.floor
-import kotlin.math.sqrt
 
 /** LiquidButton on the pinned header's live HWUI backdrop. Each button owns its shader uniforms. */
 internal class AssistantHeaderOptics {
@@ -30,25 +25,13 @@ internal class AssistantHeaderOptics {
     private val windowBounds = Rect()
     private val buttonToWindow = Matrix()
     private val matrixValues = FloatArray(9)
-    private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val corners = AssistantDesktopWidgetCurve()
     private val lens by lazy(LazyThreadSafetyMode.NONE) {
         try {
-            PostureGlass.shader(ContinuousControlOptics.buttonSource)
+            PostureGlass.shader(SOURCE)
         } catch (e: IllegalArgumentException) {
             Log.w("LiquidTabAssistant", "Header lens unavailable", e)
             null
-        }
-    }
-    private val edge by lazy(LazyThreadSafetyMode.NONE) {
-        runCatching { GlassEdgeHighlight.shader() }.getOrNull()?.apply {
-            setColorUniform("strokeColor", Color.WHITE)
-            setColorUniform("lightColor1", Color.WHITE)
-            setColorUniform("lightColor2", Color.WHITE)
-            setFloatUniform("strokeAlphaMul", .12f)
-            setFloatUniform("lightIntensity1", 1f)
-            setFloatUniform("lightIntensity2", .4f)
-            setFloatUniform("lightDir2", 0f, .19611613f, -.9805807f)
         }
     }
     private var blur: RenderEffect? = null
@@ -56,9 +39,6 @@ internal class AssistantHeaderOptics {
     private var settings: GlassConfig? = null
     private var density = 0f
     private var dark = false
-    private var strength = 0f
-    private var directionX = Float.NaN
-    private var directionY = Float.NaN
 
     fun prepare(view: View, config: GlassConfig, width: Int, height: Int): RenderEffect? {
         if (width <= 0 || height <= 0 || !view.isHardwareAccelerated) return null
@@ -70,10 +50,8 @@ internal class AssistantHeaderOptics {
         if (sizeChanged) {
             rect.set(0f, 0f, width.toFloat(), height.toFloat())
             val r = minOf(width, height) * .5f
-            path.setBottomBarSquircle(rect, r, -1f)
-            ContinuousControlOptics.bind(shader, path, r)
+            corners.setPath(path, rect, r, CURVE)
             shader.setFloatUniform("size", rect.width(), rect.height())
-            shader.setFloatUniform("cornerRadii", r, r, r, r)
             // A size change can precede attach or happen while the button is wholly offscreen.
             updateCrop(0, 0, width, height)
         }
@@ -81,30 +59,31 @@ internal class AssistantHeaderOptics {
         val cropChanged = bounds != null && updateCrop(bounds.left, bounds.top, bounds.right, bounds.bottom)
         val lensChanged = old?.refractionScale != config.refractionScale || scaleChanged
         if (lensChanged || sizeChanged) {
-            shader.setFloatUniform("refractionHeight", minOf(12f * scale, rect.height() * .5f))
-            shader.setFloatUniform("refractionAmount", -24f * scale * config.refractionScale)
+            // Glasmio's regular lens amplitude in pixels, also used by PostureGlass for motion.
+            val depth = minOf(minOf(width, height) * .5f, 60f * scale)
+            shader.setFloatUniform("depthPx", depth)
+            shader.setFloatUniform("refractionAmount", -depth * config.refractionScale)
         }
         val blurChanged = scaleChanged || old?.blurRadius != config.blurRadius
         if (blurChanged) blur = NativeBackdropBlur.effect(config.blurRadius * scale)
         val postureChanged = old?.postureEffectsEnabled != config.postureEffectsEnabled
-        if (postureChanged) {
-            val value = if (config.postureEffectsEnabled) 1f else 0f
-            shader.setFloatUniformExact("flowMotionEnabled", value)
-            shader.setFloatUniformExact("flowingLiquidEnabled", value)
-        }
+        if (postureChanged) shader.setFloatUniformExact("flowMotionEnabled",
+            if (config.postureEffectsEnabled) 1f else 0f)
 
+        val night = AssistantLiveGlass.isDark(view)
+        val finishChanged = scaleChanged || night != dark || old?.outlineEnabled != config.outlineEnabled ||
+            old?.assistantWidgetTintPercent != config.assistantWidgetTintPercent
+        if (finishChanged) {
+            val base = AssistantLiveGlass.widgetTint(night, config.assistantWidgetTintPercent)
+            shader.setFloatUniform("finish", scale, if (night) 1f else 0f, Color.alpha(base) / 255f,
+                if (config.outlineEnabled) 1f else 0f)
+        }
         settings = config
         density = scale
-        dark = AssistantLiveGlass.isDark(view)
-        tintPaint.color = AssistantLiveGlass.widgetTint(dark, config.assistantWidgetTintPercent)
-        strength = GlassEdgeHighlight.panelLightAlpha(dark, config.darkBarHighlightStrength)
-        if (config.outlineEnabled) {
-            edge?.setFloatUniform("halfView", rect.centerX(), rect.centerY())
-            edge?.setFloatUniform("highlightAlpha", strength)
-            edgePaint.strokeWidth = scale
-        }
+        dark = night
         val poseChanged = updatePose(view, config)
-        if (sizeChanged || cropChanged || lensChanged || blurChanged || postureChanged || poseChanged || effect == null)
+        if (sizeChanged || cropChanged || lensChanged || blurChanged || finishChanged ||
+            postureChanged || poseChanged || effect == null)
             effect = snapshot()
         return effect
     }
@@ -176,48 +155,14 @@ internal class AssistantHeaderOptics {
 
     private fun updatePose(view: View, config: GlassConfig): Boolean {
         val shader = lens ?: return false
-        if (config.outlineEnabled) updateLightDirection(view, config.postureEffectsEnabled)
         PostureGlass.sync(shader, view, config.postureEffectsEnabled, config.liquidViscosity,
             config.flowHorizontalStrength, config.flowVerticalStrength)
         return PostureGlass.effectChanged(shader)
     }
 
-    private fun updateLightDirection(view: View, enabled: Boolean) {
-        val light = edge ?: return
-        var gx = if (enabled) BloomTiltTracker.gravityX else 0f
-        var gy = if (enabled) BloomTiltTracker.gravityY else 0f
-        when (view.display?.rotation) {
-            Surface.ROTATION_90 -> { val x = gx; gx = -gy; gy = x }
-            Surface.ROTATION_180 -> { gx = -gx; gy = -gy }
-            Surface.ROTATION_270 -> { val x = gx; gx = gy; gy = -x }
-        }
-        if (gx == directionX && gy == directionY) return
-        directionX = gx
-        directionY = gy
-        val lengthSquared = gx * gx + gy * gy
-        if (lengthSquared > BloomTiltTracker.GRAVITY_DIR_THRESHOLD_SQ) {
-            val inv = 1f / sqrt(lengthSquared)
-            gx *= inv
-            gy *= inv
-        } else {
-            gx = 0f
-            gy = -1f
-        }
-        light.setFloatUniform("lightDir1", .70710677f * (gx + gy), .70710677f * (gy - gx), -.05f)
-    }
-
     private fun snapshot(): RenderEffect {
         val refraction = RenderEffect.createRuntimeShaderEffect(checkNotNull(lens), "content")
         return RenderEffect.createChainEffect(refraction, checkNotNull(blur))
-    }
-
-    fun drawFinish(canvas: Canvas) {
-        val config = settings ?: return
-        if (tintPaint.alpha != 0) canvas.drawPath(path, tintPaint)
-        if (!config.outlineEnabled) return
-        val light = edge ?: return
-        GlassEdgeHighlight.draw(canvas, path, edgePaint, light, density, dark,
-            strength > 0f, config.highlightTransparency)
     }
 
     fun visibilityChanged(view: View) = PostureGlass.visibilityChanged(view)
@@ -227,5 +172,38 @@ internal class AssistantHeaderOptics {
         settings = null
         blur = null
         effect = null
+    }
+
+    private companion object {
+        const val CURVE = DESKTOP_GLASMIO_CURVE_PERCENT / 100f
+
+        // One G2 field for both refraction and Glasmio's CASDF rim. HWUI clips the
+        // completed face to the matching outline. Only the sample is crop-local.
+        const val SOURCE = DESKTOP_GLASMIO_OPTICS + SYSTEM_UI_GLASMIO_LIGHT + """
+            uniform shader content;
+            uniform float4 safeSampleBounds;
+            uniform float2 size;
+            uniform float2 offset;
+            uniform float depthPx;
+            uniform float refractionAmount;
+            uniform float4 finish; // density, night, tint opacity, outline
+
+            half4 main(float2 coord) {
+                float2 extent = size * 0.5;
+                float radius = min(extent.x, extent.y);
+                float3 field = desktopG2(coord + offset - extent, extent, float2(radius), $CURVE).zxy;
+                float dp = finish.x;
+                float ray = glasmioDisplacement(field.x / dp, 2.0 * radius / dp, false);
+                float2 shift = field.yz * (ray * dp * refractionAmount / -depthPx);
+                float4 scene = sampleFilteredScene(coord + postureOffset(coord) + shift);
+                float4 tint = float4(float3(1.0 - finish.y), 1.0);
+                float4 face = mix(scene, tint, finish.z);
+                if (finish.w > 0.5) {
+                    float4 rim = systemUiGlassRim(field, dp, finish.y, 1.0, 1.0);
+                    face = rim + face * (1.0 - rim.a);
+                }
+                return half4(face);
+            }
+        """
     }
 }

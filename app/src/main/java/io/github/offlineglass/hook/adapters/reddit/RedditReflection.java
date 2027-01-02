@@ -21,6 +21,13 @@ public final class RedditReflection {
         if (result != null) result.setAccessible(true);
         return result;
     }
+    public static Field ownerLink(Object node, Object owner) {
+        return field(node.getClass(), f -> {
+            if (!f.getType().isInterface() || !f.getType().isInstance(owner)) return false;
+            try { return f.get(node) == owner; }
+            catch (IllegalAccessException ignored) { return false; }
+        });
+    }
     public static Method method(Class<?> type, Predicate<Method> accept) {
         Method result = null;
         for (Method m : METHODS.get(type)) if (!Modifier.isStatic(m.getModifiers()) && accept.test(m)) {
@@ -49,6 +56,49 @@ public final class RedditReflection {
     }
     public static Method invoke(Class<?> type) {
         return method(type, m -> m.getName().equals("invoke") && m.getParameterCount() == 0);
+    }
+
+    // HomePagerScreen still implements the navigation offset sink, but the
+    // feed calls its padding provider directly after casting the marker API.
+    public static Method homePadding(Class<?> pager) {
+        boolean sink = false;
+        Set<String> providers = new HashSet<>();
+        for (Class<?> api : pager.getInterfaces()) {
+            for (Method m : api.getMethods()) {
+                if (m.getReturnType() == void.class && !Modifier.isStatic(m.getModifiers()) &&
+                        Arrays.equals(m.getParameterTypes(), new Class<?>[]{float.class})) sink = true;
+                if (m.getReturnType() == float.class && !Modifier.isStatic(m.getModifiers()) &&
+                        m.getParameterCount() == 0) providers.add(m.getName());
+            }
+        }
+        if (!providers.isEmpty()) {
+            // Earlier hosts expose the padding role in the pager interface.
+            return method(pager, m -> m.getDeclaringClass() == pager && providers.contains(m.getName()) &&
+                    m.getReturnType() == float.class && m.getParameterCount() == 0);
+        }
+        if (!sink) return null;
+        // Both measured header heights are stored in the same MutableState ABI.
+        Map<Class<?>, Integer> states = new HashMap<>();
+        for (Field field : pager.getDeclaredFields()) {
+            Class<?> type = field.getType();
+            if (type.isInterface() && Modifier.isFinal(field.getModifiers()) &&
+                    !Modifier.isStatic(field.getModifiers())) states.merge(type, 1, Integer::sum);
+        }
+        boolean hasMeasures = false;
+        for (Map.Entry<Class<?>, Integer> entry : states.entrySet()) {
+            if (entry.getValue() < 2) continue;
+            try {
+                Class<?> type = entry.getKey();
+                if (type.getMethod("getValue").getReturnType() == Object.class &&
+                        type.getMethod("setValue", Object.class).getReturnType() == void.class) {
+                    hasMeasures = true;
+                    break;
+                }
+            } catch (NoSuchMethodException ignored) {}
+        }
+        if (!hasMeasures) return null;
+        return method(pager, m -> m.getDeclaringClass() == pager && Modifier.isFinal(m.getModifiers()) &&
+                m.getReturnType() == float.class && m.getParameterCount() == 0);
     }
     /** R8 can erase CanvasHolder's backing field to Object; validate its actual value. */
     public static List<Object> linkedInstances(Object owner, Class<?> role) throws ReflectiveOperationException {

@@ -183,6 +183,7 @@ internal object TiebaTopBar {
         private var channelSizing: TopBarTabLayout? = null
         private val channelContract = TiebaChannelContract()
         private var enabled = false
+        private var nextConfigCheck = 0L
         private var hiddenBackground: Drawable? = null
         private var backgroundAlpha = 255
         private var viewport: ViewGroup? = null
@@ -200,7 +201,11 @@ internal object TiebaTopBar {
         private fun resourcesDensity() = context.resources.displayMetrics.density
 
         private fun bind() {
-            val config = HookConfigReader.read(context, context.packageName)
+            val now = android.os.SystemClock.uptimeMillis()
+            val config = if (now >= nextConfigCheck) {
+                nextConfigCheck = now + 5_000L
+                HookConfigReader.read(context, context.packageName)
+            } else HookConfigReader.cachedSnapshot(context.packageName) ?: return
             enabled = config.enabled
             if (!enabled) {
                 removePanels()
@@ -436,12 +441,13 @@ internal object TiebaTopBar {
 
         fun refreshVisibility() {
             val visible = canUseControls()
+            val searchOpacity = actionOpacity(search)
+            val rightOpacity = actionOpacity(right)
             panels.forEachIndexed { index, panel ->
                 panel.updateAnimatedVisibility(visible &&
-                    (index != 2 || actionOpacity(right) > 0f || actionOpacity(search) > 0f))
+                    (index != 2 || rightOpacity > 0f || searchOpacity > 0f))
             }
-            val searchOpacity = actionOpacity(search)
-            val gameOpacity = gameOpacity(searchOpacity)
+            val gameOpacity = rightOpacity * (1f - searchOpacity)
             val activeRight = rightAction(searchOpacity, gameOpacity)
             mirrors.forEach {
                 when {
@@ -467,7 +473,7 @@ internal object TiebaTopBar {
             if (!needsSideMaterialRestore || !canUseControls() ||
                 !root.hasWindowFocus() || root.windowVisibility != View.VISIBLE) return
             needsSideMaterialRestore = false
-            for (index in listOf(0, 2)) {
+            for (index in 0..2 step 2) {
                 val panel = panels.getOrNull(index)?.takeIf { it.isAttachedToWindow } ?: continue
                 panel.restoreOpticalSceneForAdapter()
                 if (panel.isShown) panel.adapterScheduleBackdropRefresh(0L)

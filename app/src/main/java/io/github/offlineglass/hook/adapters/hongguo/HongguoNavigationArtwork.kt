@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.NavigationLabelLocalization
 import io.github.offlineglass.hook.adapters.localizeNavigationLabel
@@ -22,10 +23,12 @@ internal class HongguoNavigationArtwork {
     private var labels: List<Label>? = null
     private var measuredDensity = 0f
     private var measuredEnglish = false
+    private var measuredLanguage = NavigationLabelLocalization.language
     private var measuredWidth = 0f
     val ready get() = labels != null
 
     fun bind(cells: List<View>?, pages: List<HongguoPage?>?) {
+        recordedInk = null
         labels = cells?.takeIf { it.isNotEmpty() }?.mapIndexed { index, cell ->
             val native = title(cell)
             val value = native?.text?.toString()?.takeIf { it.isNotBlank() }
@@ -50,9 +53,52 @@ internal class HongguoNavigationArtwork {
         measuredDensity = 0f
     }
 
+    private var recordedInk: Any? = null
+    private var inkHome = false
+    private var inkEnglish = false
+    private var inkLanguage = NavigationLabelLocalization.language
+    private var inkScaledDensity = 0f
+    private var inkIndex = -1
+    private var inkColors = IntArray(0)
+
+    // The host records expanded text independently of the live collapse transform.
+    // Never freeze a badge or reuse ink after a native skin/selection change.
+    fun inkKey(host: GlassHostLayout, home: Boolean, nativeSelection: Int?): Any? {
+        val current = labels ?: return null
+        val selected = nativeSelection ?: host.adapterSelectedIndex
+        val density = host.resources.displayMetrics.scaledDensity
+        val english = host.config.localizeNavigationLabels
+        if (inkColors.size != current.size) inkColors = IntArray(current.size)
+        var changed = recordedInk == null || inkHome != home || inkIndex != selected ||
+            inkScaledDensity != density || inkEnglish != english || inkLanguage != NavigationLabelLocalization.language
+        for (i in current.indices) {
+            val label = current[i]
+            if (label.badge?.visibility == View.VISIBLE || label.dot?.visibility == View.VISIBLE) {
+                recordedInk = null
+                return null
+            }
+            val color = label.native?.currentTextColor ?: 0
+            if (inkColors[i] != color) {
+                changed = true
+                inkColors[i] = color
+            }
+        }
+        if (changed) {
+            inkHome = home
+            inkIndex = selected
+            inkScaledDensity = density
+            inkEnglish = english
+            inkLanguage = NavigationLabelLocalization.language
+            recordedInk = Any()
+        }
+        return recordedInk
+    }
+
     fun compactLabelWidth(scaledDensity: Float, english: Boolean): Float? {
         val current = labels ?: return null
-        if (measuredDensity != scaledDensity || measuredEnglish != english) {
+        if (measuredDensity != scaledDensity || measuredEnglish != english ||
+            measuredLanguage != NavigationLabelLocalization.language) {
+            measuredLanguage = NavigationLabelLocalization.language
             val previousSize = paint.textSize
             paint.textSize = TextNavigationStyle.compactTextSize(scaledDensity)
             measuredWidth = current.maxOf { label ->
@@ -65,7 +111,8 @@ internal class HongguoNavigationArtwork {
         return measuredWidth
     }
 
-    fun draw(canvas: Canvas, frame: AdapterNavigationFrame, home: Boolean, nativeSelection: Int?): Unit = with(frame) {
+    fun draw(canvas: Canvas, frame: AdapterNavigationFrame, home: Boolean, nativeSelection: Int?,
+             inkOpacity: Float): Unit = with(frame) {
         val current = labels ?: return
         val selected = nativeSelection ?: selectedIndex
         val masking = navigationOpticalMix > 0f
@@ -94,7 +141,7 @@ internal class HongguoNavigationArtwork {
             val nativeColor = maskColor ?: label.native?.currentTextColor
             paint.color = nativeColor?.takeIf { Color.alpha(it) >= 16 }
                 ?: if (home || darkGlass) Color.WHITE else Color.rgb(40, 40, 40)
-            paint.alpha = (paint.alpha * opacity).toInt()
+            paint.alpha = (paint.alpha * opacity * inkOpacity).toInt()
             val save = canvas.save()
             canvas.scale(scale, scale, x, centerY)
             val text = localizeNavigationLabel(label.text)
@@ -104,8 +151,8 @@ internal class HongguoNavigationArtwork {
             if (badgeOpacity > 0f && label.native != null && (badge != null || dot != null)) {
                 val textRight = x + paint.measureText(text) / 2f
                 val textTop = baseline + metrics.ascent
-                drawBadge(canvas, badge, label.native, textRight, textTop, density, badgeOpacity)
-                drawBadge(canvas, dot, label.native, textRight, textTop, density, badgeOpacity)
+                drawBadge(canvas, badge, label.native, textRight, textTop, density, badgeOpacity * inkOpacity)
+                drawBadge(canvas, dot, label.native, textRight, textTop, density, badgeOpacity * inkOpacity)
             }
             canvas.restoreToCount(save)
         }

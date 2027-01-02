@@ -16,7 +16,12 @@ internal class MeituanMainNavigationState(private val pageHost: GlassHostLayout?
     private val profileSafety = MeituanMainProfileSafety(binding)
     private val profileWindow = MeituanMainProfileWindow()
 
-    private var nativeScene: View? = null
+    private var sceneViews: List<View>? = null
+    private var nativeScene: View?
+        get() = sceneViews?.get(0)
+        set(value) {
+            if (value !== nativeScene) sceneViews = value?.let { listOf(it) }
+        }
 
     private var contentMotionUntil = 0L
     private var scrollObserver: android.view.ViewTreeObserver? = null
@@ -24,7 +29,10 @@ internal class MeituanMainNavigationState(private val pageHost: GlassHostLayout?
     private val backdropState = MeituanMainBackdropState()
     private var lastScene: View? = null
     private var lastSceneRevision = -1
-    private var sceneGeometry = ""
+    private var hostWidth = -1
+    private var hostHeight = -1
+    private var sceneWidth = -1
+    private var sceneHeight = -1
     private val scenePosition = IntArray(2)
     private val hostPosition = IntArray(2)
     private var sceneDx = Int.MIN_VALUE
@@ -62,7 +70,7 @@ internal class MeituanMainNavigationState(private val pageHost: GlassHostLayout?
     override fun onSoftwareBackdropRecorded() = backdropState.recorded()
     override fun onLiveBackdropRecorded(selectedIndex: Int) = backdropState.recorded()
     override fun backdropSceneViews(content: ViewGroup, hostIndex: Int): List<View>? =
-        (nativeScene)?.let { listOf(it) }
+        sceneViews
 
     override fun onHostFrame(host: View) {
         val glass = host as? GlassHostLayout ?: return
@@ -82,11 +90,20 @@ internal class MeituanMainNavigationState(private val pageHost: GlassHostLayout?
         glass.getLocationInWindow(hostPosition)
         val dx = scenePosition[0] - hostPosition[0]
         val dy = scenePosition[1] - hostPosition[1]
-        if (sceneDx == Int.MIN_VALUE || kotlin.math.abs(dx - sceneDx) > 1) sceneDx = dx
-        if (sceneDy == Int.MIN_VALUE || kotlin.math.abs(dy - sceneDy) > 1) sceneDy = dy
-        val geometry = "${glass.width}:${glass.height}:${scene?.width}:${scene?.height}:$sceneDx:$sceneDy"
-        if (scene !== lastScene || lastSceneRevision != index || geometry != sceneGeometry) {
-            lastScene = scene; lastSceneRevision = index; sceneGeometry = geometry
+        val movedX = sceneDx == Int.MIN_VALUE || kotlin.math.abs(dx - sceneDx) > 1
+        val movedY = sceneDy == Int.MIN_VALUE || kotlin.math.abs(dy - sceneDy) > 1
+        val width = scene?.width ?: -1
+        val height = scene?.height ?: -1
+        if (scene !== lastScene || lastSceneRevision != index || movedX || movedY ||
+            hostWidth != glass.width || hostHeight != glass.height || sceneWidth != width || sceneHeight != height) {
+            lastScene = scene
+            lastSceneRevision = index
+            hostWidth = glass.width
+            hostHeight = glass.height
+            sceneWidth = width
+            sceneHeight = height
+            if (movedX) sceneDx = dx
+            if (movedY) sceneDy = dy
             glass.invalidateOpticalSceneForAdapter()
         }
 

@@ -30,13 +30,16 @@ internal class SystemUiStackArtwork(loader: ClassLoader, state: Class<*>, privat
     private val getInvisibleDrawable = icon.getMethod("getInvisibleDrawable", Context::class.java)
         .also { require(it.returnType == Drawable::class.java) }
 
-    private class NativePalette(loader: ClassLoader, state: Class<*>) {
-        private val type = loader.loadClass("miui.systemui.controlcenter.qs.tileview.QSTileItemIconView")
+    private class NativeTint(loader: ClassLoader, state: Class<*>) {
+        val type = loader.loadClass("miui.systemui.controlcenter.qs.tileview.QSTileItemIconView")
         val constructor = type.getConstructor(Context::class.java, Context::class.java)
         val tint = type.getDeclaredMethod("drawableTint", state, Drawable::class.java).apply {
             require(returnType == Void.TYPE)
             isAccessible = true
         }
+    }
+
+    private class NativeGlyph(loader: ClassLoader, type: Class<*>) {
         val size = type.getDeclaredMethod("getProperIconSize", Drawable::class.java).apply {
             require(returnType == Int::class.javaPrimitiveType)
             isAccessible = true
@@ -53,8 +56,11 @@ internal class SystemUiStackArtwork(loader: ClassLoader, state: Class<*>, privat
             .getMethod("forceAnimationOnUI", AnimatedVectorDrawable::class.java).also { require(it.returnType == Void.TYPE) }
     }
 
-    private val native = runCatching { NativePalette(loader, state) }
-        .onFailure { SystemUiGlass.diagnostic("stack native glyph contract: ${it.message}") }.getOrNull()
+    private val colors = Colors(loader, state)
+    private val native = colors.type?.let { type ->
+        runCatching { NativeGlyph(loader, type) }
+            .onFailure { SystemUiGlass.diagnostic("stack native glyph contract: ${it.message}") }.getOrNull()
+    }
 
     fun token(state: Any, status: Int): Token {
         val source = runCatching { (supplierField.get(state) as? Supplier<*>)?.get() }.getOrNull() ?: sourceField.get(state)
@@ -68,8 +74,35 @@ internal class SystemUiStackArtwork(loader: ClassLoader, state: Class<*>, privat
         override fun setTint(tintColor: Int) { value = tintColor }
     }
 
+    /** Cache only the binding. A reader belongs to one themed stack or edit snapshot. */
+    class Colors(loader: ClassLoader, state: Class<*>) {
+        private val native = runCatching { NativeTint(loader, state) }
+            .onFailure { SystemUiGlass.diagnostic("stack native tint contract: ${it.message}") }.getOrNull()
+        val type get() = native?.type
+
+        inner class Reader(private val context: Context, systemUi: Context) {
+            private val probe = TintProbe()
+            val renderer by lazy(LazyThreadSafetyMode.NONE) {
+                runCatching { native?.constructor?.newInstance(context, systemUi) }
+                    .onFailure { SystemUiGlass.diagnostic("stack native glyph palette: ${it.cause?.javaClass?.simpleName ?: it.javaClass.simpleName}") }
+                    .getOrNull()
+            }
+
+            fun activeColor(key: String, state: Any): Int {
+                if (ControlCenterLayout.isNetworkCard(key)) {
+                    val name = if (key == "card:cell") "qs_miui_cellular_icon_enabled_color" else "qs_icon_enabled_color"
+                    val id = context.resources.getIdentifier(name, "color", "miui.systemui.plugin")
+                    if (id != 0) return context.getColor(id)
+                }
+                probe.value = 0xff3383f5.toInt()
+                renderer?.let { native?.tint?.invoke(it, state, probe) }
+                return probe.value
+            }
+        }
+    }
+
     inner class Presenter(private val context: Context, private val systemUi: Context) {
-        private val probe = TintProbe()
+        private val reader = colors.Reader(context, systemUi)
         // One settled frame per member, scoped to this card and configuration.
         // The two ImageViews must own separate drawables but can share their pixels.
         private val frames = HashMap<String, Pair<Token, Glyph>>()
@@ -81,11 +114,6 @@ internal class SystemUiStackArtwork(loader: ClassLoader, state: Class<*>, privat
         private val nativeDiameter = dimension("qs_tile_item_icon_size")
         private val vectorSize = dimension("qs_tile_item_icon_inner_size")
         private val bitmapSize = dimension("qs_tile_item_icon_bitmap_size")
-        private val renderer by lazy(LazyThreadSafetyMode.NONE) {
-            runCatching { native?.constructor?.newInstance(context, systemUi) }
-                .onFailure { SystemUiGlass.diagnostic("stack native glyph palette: ${it.cause?.javaClass?.simpleName ?: it.javaClass.simpleName}") }
-                .getOrNull()
-        }
 
         private fun load(token: Token, method: java.lang.reflect.Method): Drawable? {
             val source = token.source ?: return null
@@ -102,16 +130,7 @@ internal class SystemUiStackArtwork(loader: ClassLoader, state: Class<*>, privat
             }
         }
 
-        fun activeColor(key: String, state: Any): Int {
-            if (ControlCenterLayout.isNetworkCard(key)) {
-                val name = if (key == "card:cell") "qs_miui_cellular_icon_enabled_color" else "qs_icon_enabled_color"
-                val id = context.resources.getIdentifier(name, "color", "miui.systemui.plugin")
-                if (id != 0) return context.getColor(id)
-            }
-            probe.value = 0xff3383f5.toInt()
-            renderer?.let { native?.tint?.invoke(it, state, probe) }
-            return probe.value
-        }
+        fun activeColor(key: String, state: Any): Int = reader.activeColor(key, state)
 
         fun glyph(key: String, token: Token, previous: Token?, visible: Boolean): Glyph? {
             if (previous == null) frames[key]?.let { (saved, glyph) ->
@@ -120,7 +139,7 @@ internal class SystemUiStackArtwork(loader: ClassLoader, state: Class<*>, privat
                     return glyph.copy(drawable = BitmapDrawable(context.resources, pixels))
                 }
             }
-            val palette = renderer
+            val palette = reader.renderer
             val contract = native
             val network = ControlCenterLayout.isNetworkCard(key)
             fun networkArt() = icons.cardIcon(key, token.status == 2, settleAnimation = false)?.drawable
