@@ -19,6 +19,7 @@ internal class QqMusicContentInsets {
     private val tops = WeakHashMap<View, Int>()
     private var activePage: Int? = null
     private var reservedHeight = 0
+    private var mainPager: ViewGroup? = null
 
     fun update(source: ViewGroup, pageIndex: Int?) {
         if (pageIndex == null) {
@@ -29,12 +30,14 @@ internal class QqMusicContentInsets {
             restore()
         }
         activePage = pageIndex
+        val root = source.rootView
+        val pager = mainPager?.takeIf { it.isAttachedToWindow && it.rootView === root }
+            ?: (QqMusicBinding.findEntry(root, "main_desk_fragment_pager") as? ViewGroup ?: return)
+                .also { mainPager = it }
         if (margins.isNotEmpty()) {
             applyInsets()
             return
         }
-        val root = source.rootView
-        val pager = QqMusicBinding.findEntry(root, "main_desk_fragment_pager") as? ViewGroup ?: return
         // The main pager reserve belongs to the old solid navigation on every tab.
         // Internal page corrections below remain specific to Video and Star.
         if (pageIndex != 1 && pageIndex != 3) {
